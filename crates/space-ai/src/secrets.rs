@@ -6,10 +6,10 @@ use anyhow::{Result, bail};
 #[cfg(windows)]
 pub fn protect_secret(plaintext: &str) -> Result<String> {
     use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{
         CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData,
     };
-    use windows_sys::Win32::System::Memory::LocalFree;
 
     if plaintext.is_empty() {
         return Ok(String::new());
@@ -28,7 +28,7 @@ pub fn protect_secret(plaintext: &str) -> Result<String> {
             &in_blob,
             null(),
             null(),
-            null_mut(),
+            null(),
             null(),
             CRYPTPROTECT_UI_FORBIDDEN,
             &mut out_blob,
@@ -48,10 +48,10 @@ pub fn protect_secret(plaintext: &str) -> Result<String> {
 #[cfg(windows)]
 pub fn unprotect_secret(stored: &str) -> Result<String> {
     use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{
         CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData,
     };
-    use windows_sys::Win32::System::Memory::LocalFree;
 
     if stored.is_empty() {
         return Ok(String::new());
@@ -73,7 +73,7 @@ pub fn unprotect_secret(stored: &str) -> Result<String> {
             &in_blob,
             null_mut(),
             null(),
-            null_mut(),
+            null(),
             null(),
             CRYPTPROTECT_UI_FORBIDDEN,
             &mut out_blob,

@@ -16,7 +16,7 @@ permissions:
   contents: write
 
 env:
-  CARGO_TERM_COLOR: always
+  CARGO_TERM_COLOR: never
 
 jobs:
   build-windows:
@@ -34,10 +34,36 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run core & AI unit tests
-        run: cargo test -p space-core -p space-ai
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test -p space-core -p space-ai 2>&1 | Tee-Object -FilePath test.log
+          $rc = $LASTEXITCODE
+          if ($rc -ne 0) {
+            "### ❌ core & AI tests failed" >> $env:GITHUB_STEP_SUMMARY
+            '```text' >> $env:GITHUB_STEP_SUMMARY
+            Get-Content test.log -Tail 80 >> $env:GITHUB_STEP_SUMMARY
+            '```' >> $env:GITHUB_STEP_SUMMARY
+            exit $rc
+          } else {
+            "### ✅ core & AI tests passed" >> $env:GITHUB_STEP_SUMMARY
+          }
 
       - name: Build SpaceCleaner (Release)
-        run: cargo build --release -p space-app
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo build --release -p space-app 2>&1 | Tee-Object -FilePath build.log
+          $rc = $LASTEXITCODE
+          if ($rc -ne 0) {
+            "### ❌ space-app build failed" >> $env:GITHUB_STEP_SUMMARY
+            '```text' >> $env:GITHUB_STEP_SUMMARY
+            Get-Content build.log -Tail 100 >> $env:GITHUB_STEP_SUMMARY
+            '```' >> $env:GITHUB_STEP_SUMMARY
+            exit $rc
+          } else {
+            "### ✅ space-app release build succeeded" >> $env:GITHUB_STEP_SUMMARY
+          }
 
       - name: Stage release binary
         shell: pwsh

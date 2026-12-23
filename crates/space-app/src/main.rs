@@ -26,7 +26,8 @@ fn main() {
         .detach_and_log_err(cx);
         cx.on_window_closed(|cx, _window_id| {
             cx.quit();
-        });
+        })
+        .detach();
         cx.activate(true);
     });
 }

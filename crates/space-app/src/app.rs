@@ -410,6 +410,7 @@ impl SpaceCleanerApp {
     fn handle_canvas_scroll(&mut self, ev: &ScrollWheelEvent, cx: &mut Context<Self>) {
         let delta_y: f32 = match ev.delta {
             gpui::ScrollDelta::Lines(p) => p.y,
+            gpui::ScrollDelta::Pages(p) => p.y * 3.0,
             gpui::ScrollDelta::Pixels(p) => f32::from(p.y) / 20.0,
         };
         if delta_y < -0.2 {
