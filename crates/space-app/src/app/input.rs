@@ -204,10 +204,15 @@ impl SpaceCleanerApp {
     ) {
         let key = ev.keystroke.key.as_str();
         let m = ev.keystroke.modifiers;
-        if self.confirmation.is_some() || self.show_quota || self.context_menu.is_some() {
+        if self.confirmation.is_some()
+            || self.show_quota
+            || self.show_drives
+            || self.context_menu.is_some()
+        {
             if key == "escape" {
                 self.confirmation = None;
                 self.show_quota = false;
+                self.show_drives = false;
                 self.close_context_menu();
                 cx.notify();
             }
@@ -220,9 +225,10 @@ impl SpaceCleanerApp {
                 self.show_model_picker = false;
             } else if self.show_settings {
                 self.close_settings();
+            } else if self.show_filters {
+                self.show_filters = false;
             } else {
                 self.show_result = false;
-                self.show_filters = false;
             }
             cx.notify();
             return;
@@ -240,8 +246,8 @@ impl SpaceCleanerApp {
                 return;
             }
             match key {
-                "backspace" => self.navigate_up(),
-                "up" if m.alt => self.navigate_up(),
+                "backspace" => self.open_parent(),
+                "up" if m.alt => self.open_parent(),
                 "left" if m.alt => self.navigate_back(),
                 "right" if m.alt => self.navigate_forward(),
                 "f5" => self.rescan(),

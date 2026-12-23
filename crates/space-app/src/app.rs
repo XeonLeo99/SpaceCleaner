@@ -146,9 +146,15 @@ pub(crate) struct ContextMenuState {
 }
 
 pub(crate) struct AiProgressState {
-    pub(crate) title: String,
     pub(crate) detail: String,
     pub(crate) started: std::time::Instant,
+}
+
+pub(crate) struct AnalysisTarget {
+    pub(crate) path: PathBuf,
+    // A node ID belongs to one scan only. The report can outlive that scan.
+    pub(crate) node: Option<u32>,
+    pub(crate) single: bool,
 }
 
 pub(crate) enum AsyncAiMsg {
@@ -215,8 +221,7 @@ pub struct SpaceCleanerApp {
     pub(crate) filter_input: String,
     pub(crate) applied_query: String,
     pub(crate) filter_idx: Option<usize>,
-    pub(crate) include_free: bool,
-    pub(crate) include_unknown: bool,
+    pub(crate) show_drives: bool,
     pub(crate) detail: DetailPreset,
     pub(crate) tab: MainTab,
     pub(crate) show_inspector: bool,
@@ -245,7 +250,7 @@ pub struct SpaceCleanerApp {
     pub(crate) quota: QuotaTracker,
     pub(crate) ai_preview_tokens: Option<u64>,
     pub(crate) analysis_id: u64,
-    pub(crate) analysis_target: Option<(u32, bool)>,
+    pub(crate) analysis_target: Option<AnalysisTarget>,
     pub(crate) show_result: bool,
     pub(crate) ai_progress: Option<AiProgressState>,
     pub(crate) ai_last_meta: Option<String>,
@@ -394,8 +399,7 @@ impl SpaceCleanerApp {
             applied_query: String::new(),
             ranking_cache: Default::default(),
             filter_idx: None,
-            include_free: true,
-            include_unknown: true,
+            show_drives: false,
             detail: DetailPreset::Balanced,
             tab: MainTab::Treemap,
             show_inspector: true,
@@ -570,6 +574,9 @@ impl Render for SpaceCleanerApp {
                 el.child(self.render_context_menu(menu, theme, cx))
             })
             .when(self.show_quota, |el| el.child(self.render_quota(theme, cx)))
+            .when(self.show_drives, |el| {
+                el.child(self.render_drives(theme, cx))
+            })
             .when(self.show_settings, |el| {
                 el.child(self.render_settings(theme, cx))
             })

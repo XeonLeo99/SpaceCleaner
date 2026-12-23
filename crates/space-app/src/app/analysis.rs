@@ -50,15 +50,24 @@ impl SpaceCleanerApp {
     }
 
     pub(crate) fn invalidate_analysis(&mut self) {
+        self.detach_analysis();
         self.analysis_id += 1;
         self.analysis_target = None;
         self.ai_progress = None;
         self.ai_last_meta = None;
         self.ai_reply_text = None;
+        self.show_result = false;
+    }
+
+    // Browsing does not switch inspector tabs. Replacing the scan only retires
+    // node-bound actions, so an in-flight answer can still be read by path.
+    pub(super) fn detach_analysis(&mut self) {
+        if let Some(target) = &mut self.analysis_target {
+            target.node = None;
+        }
         self.ai_matches.clear();
         self.ai_manual.clear();
         self.ai_blocked_redlines = 0;
-        self.show_result = false;
         self.ai_only = false;
         for item in &mut self.cleanup_items {
             if item.source == "AI + 本地规则" {
@@ -73,6 +82,7 @@ impl SpaceCleanerApp {
             return;
         }
         if self.ai_progress.is_some() {
+            self.show_inspector = true;
             self.show_result = true;
             self.set_notice("已有分析进行中，可在右侧停止");
             return;
@@ -82,7 +92,6 @@ impl SpaceCleanerApp {
             self.set_settings_notice(true, "请先配置 AI 服务和模型");
             return;
         }
-        self.invalidate_analysis();
         let (Some(tree), Some(vals)) = (&self.tree, &self.full_values) else {
             return;
         };
@@ -92,16 +101,20 @@ impl SpaceCleanerApp {
         let target = tree.path_of(id);
         let tree = tree.clone();
         let vals = vals.clone();
+        self.invalidate_analysis();
         let provider = self.persisted.provider.clone();
         let key = self.saved_key.clone();
         let changes = self.changes.clone();
         let tx = self.async_tx.clone();
         let request = self.analysis_id;
-        self.analysis_target = Some((id, single));
+        self.analysis_target = Some(AnalysisTarget {
+            path: target,
+            node: Some(id),
+            single,
+        });
         self.show_inspector = true;
         self.show_result = true;
         self.ai_progress = Some(AiProgressState {
-            title: target.display().to_string(),
             detail: format!(
                 "{} · {} · 思考 {}",
                 provider.name,
@@ -143,12 +156,13 @@ impl SpaceCleanerApp {
                 if request != self.analysis_id {
                     return;
                 }
-                let (Some((id, _)), Some(progress)) =
-                    (self.analysis_target, self.ai_progress.take())
+                let (Some(target), Some(progress)) =
+                    (self.analysis_target.as_ref(), self.ai_progress.take())
                 else {
                     return;
                 };
                 let secs = progress.started.elapsed().as_secs_f32();
+                let title = target.path.display().to_string();
                 match result {
                     Ok(ans) => {
                         self.ai_last_meta = Some(format!(
@@ -157,13 +171,16 @@ impl SpaceCleanerApp {
                             provider.model
                         ));
                         self.ai_reply_text = Some(ans.summary_markdown);
-                        self.ai_blocked_redlines = ans.blocked_redline_count;
-                        self.accept_suggestions(id, ans.suggestions);
-                        self.set_notice(format!(
-                            "分析完成：{} · {} 项低风险建议",
-                            progress.title,
-                            self.ai_matches.len()
-                        ));
+                        if let Some(id) = target.node {
+                            self.ai_blocked_redlines = ans.blocked_redline_count;
+                            self.accept_suggestions(id, ans.suggestions);
+                            self.set_notice(format!(
+                                "分析完成：{title} · {} 项低风险建议",
+                                self.ai_matches.len()
+                            ));
+                        } else {
+                            self.set_notice(format!("分析完成：{title} · 上次扫描，只读"));
+                        }
                     }
                     Err(e) => {
                         self.ai_reply_text = Some(format!("### 请求失败\n\n{e}"));

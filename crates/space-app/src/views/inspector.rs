@@ -3,15 +3,54 @@ use space_ai::quota::format_tokens;
 
 impl SpaceCleanerApp {
     pub(crate) fn render_inspector(&self, t: AppleTheme, cx: &mut Context<Self>) -> AnyElement {
-        let mut pane = scroll(if self.show_result {
-            "analysis-scroll"
+        let mut panel = column()
+            .flex_none()
+            .w(px(self.inspector_width))
+            .h_full()
+            .gap(px(0.))
+            .bg(t.sidebar_bg);
+        if let Some(target) = &self.analysis_target {
+            let status = if self.ai_progress.is_some() {
+                "AI 分析中"
+            } else if self.ai_last_meta.is_some() {
+                "AI 分析结果"
+            } else {
+                "AI 分析失败"
+            };
+            let tabs = row()
+                .flex_nowrap()
+                .gap(px(3.))
+                .p(px(3.))
+                .rounded(px(9.))
+                .bg(t.card_muted)
+                .child(
+                    btn("details", "选中项详情", t, cx, |a, _| {
+                        a.show_result = false
+                    })
+                    .flex_1()
+                    .text_center()
+                    .when(!self.show_result, |el| {
+                        el.bg(t.card_bg).text_color(t.accent)
+                    }),
+                )
+                .child(
+                    btn("view-analysis", status, t, cx, |a, _| a.show_result = true)
+                        .flex_1()
+                        .text_center()
+                        .tooltip(tooltip(target.path.display().to_string(), t))
+                        .when(self.show_result, |el| el.bg(t.card_bg).text_color(t.accent)),
+                );
+            panel = panel.child(column().px(px(12.)).pt(px(10.)).child(tabs));
+        }
+        panel.child(self.inspector_body(t, cx)).into_any_element()
+    }
+
+    fn inspector_body(&self, t: AppleTheme, cx: &mut Context<Self>) -> AnyElement {
+        let mut pane = if self.show_result {
+            scroll(format!("analysis-scroll-{}", self.analysis_id))
         } else {
-            "selection-scroll"
-        })
-        .flex_none()
-        .w(px(self.inspector_width))
-        .h_full()
-        .bg(t.sidebar_bg);
+            scroll("selection-scroll")
+        };
         let provider = &self.persisted.provider;
         let model = card(t)
             .child(
@@ -33,17 +72,24 @@ impl SpaceCleanerApp {
                         label(format!("思考：{}", provider.reasoning_effort.label()), t)
                             .flex_shrink_0(),
                     )
-                    .when_some(self.ai_preview_tokens, |el, tokens| {
-                        el.child(
-                            label(format!("目录摘要 {}", format_tokens(tokens)), t).flex_shrink_0(),
-                        )
-                    }),
+                    .when_some(
+                        self.ai_preview_tokens
+                            .filter(|_| !self.show_result && self.active_scan.is_none()),
+                        |el, tokens| {
+                            el.child(
+                                label(format!("目录摘要 {}", format_tokens(tokens)), t)
+                                    .flex_shrink_0(),
+                            )
+                        },
+                    ),
             )
             .child(btn("usage", "查看用量与额度", t, cx, |a, _| {
                 a.settings_feedback = None;
                 a.show_quota = true;
             }));
-        if let Some(scan) = &self.active_scan {
+        if !self.show_result
+            && let Some(scan) = &self.active_scan
+        {
             return pane
                 .child(heading("正在扫描", t))
                 .child(note(scan.target.display().to_string(), t))
@@ -64,29 +110,32 @@ impl SpaceCleanerApp {
                 .into_any_element();
         };
         if self.show_result
-            && let Some((id, single)) = self.analysis_target
+            && let Some(target) = &self.analysis_target
         {
-            let path = tree.path_of(id);
-            pane = pane
-                .child(
+            let single = target.single;
+            let current_node = target.node.filter(|_| self.active_scan.is_none());
+            let mut scope = card(t)
+                .child(label(
+                    if target.node.is_none() {
+                        "上次扫描 · 只读"
+                    } else {
+                        "分析对象"
+                    },
+                    t,
+                ))
+                .child(note(target.path.display().to_string(), t));
+            if let Some(id) = current_node {
+                scope = scope.child(
                     row()
-                        .justify_between()
-                        .child(heading("AI 分析结果", t))
-                        .child(btn("details", "返回详情", t, cx, |a, _| {
-                            a.show_result = false
+                        .child(btn("result-open", "定位", t, cx, move |a, _| {
+                            a.ctx_open_folder(id)
+                        }))
+                        .child(btn("result-copy", "复制路径", t, cx, move |a, cx| {
+                            a.ctx_copy_path(id, cx)
                         })),
-                )
-                .child(
-                    card(t).child(note(path.display().to_string(), t)).child(
-                        row()
-                            .child(btn("result-open", "定位", t, cx, move |a, _| {
-                                a.ctx_open_folder(id)
-                            }))
-                            .child(btn("result-copy", "复制路径", t, cx, move |a, cx| {
-                                a.ctx_copy_path(id, cx)
-                            })),
-                    ),
                 );
+            }
+            pane = pane.child(scope);
             if let Some(p) = &self.ai_progress {
                 pane = pane.child(
                     card(t)
@@ -106,7 +155,7 @@ impl SpaceCleanerApp {
                     t,
                     self.inspector_width - 48.,
                 )));
-                if self.ai_last_meta.is_some() {
+                if self.ai_last_meta.is_some() && current_node.is_some() {
                     let quick: Vec<_> = self
                         .cleanup_items
                         .iter()
@@ -197,33 +246,14 @@ impl SpaceCleanerApp {
                     ));
                 }
                 pane = pane
-                    .child(btn("retry", "重新分析", t, cx, move |a, _| {
-                        a.analyze(id, single)
-                    }))
+                    .when_some(current_node, |el, id| {
+                        el.child(btn("retry", "重新分析", t, cx, move |a, _| {
+                            a.analyze(id, single)
+                        }))
+                    })
                     .when_some(self.ai_last_meta.clone(), |el, m| el.child(note(m, t)));
             }
         } else {
-            if let Some((id, _)) = self.analysis_target {
-                pane = pane.child(
-                    btn(
-                        "view-analysis",
-                        format!(
-                            "{} · {}",
-                            if self.ai_progress.is_some() {
-                                "分析中"
-                            } else {
-                                "查看结果"
-                            },
-                            tree.path_of(id).display()
-                        ),
-                        t,
-                        cx,
-                        |a, _| a.show_result = true,
-                    )
-                    .text_ellipsis_middle()
-                    .text_color(t.accent),
-                );
-            }
             let id = self.selected_node.unwrap_or(self.view_root);
             let n = &tree.nodes[id as usize];
             let path = tree.path_of(id);
@@ -289,7 +319,7 @@ impl SpaceCleanerApp {
                 }
                 pane = pane.child(detail);
             } else {
-                pane = pane.child(note("可用空间和无法访问的空间不属于可操作文件。", t));
+                pane = pane.child(note("无法访问的空间不属于可操作文件。", t));
             }
             if id == tree.root {
                 let low = self
@@ -358,7 +388,9 @@ impl SpaceCleanerApp {
                     ));
                 }
             }
-            pane = pane.child(ai);
+            if self.ai_progress.is_none() {
+                pane = pane.child(ai);
+            }
         }
         pane.child(model).into_any_element()
     }

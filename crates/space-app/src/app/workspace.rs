@@ -97,7 +97,8 @@ impl SpaceCleanerApp {
     }
 
     fn install_tree(&mut self, tree: Arc<Tree>, cached: bool) {
-        self.invalidate_analysis();
+        self.detach_analysis();
+        self.show_drives = false;
         self.cancel_dupes();
         self.context_menu = None;
         self.confirmation = None;
@@ -180,6 +181,13 @@ impl SpaceCleanerApp {
         .detach();
     }
     pub(crate) fn open_scope(&mut self, target: PathBuf, analyze: bool) {
+        self.show_drives = false;
+        if analyze && self.ai_progress.is_some() {
+            self.show_inspector = true;
+            self.show_result = true;
+            self.set_notice("已有分析进行中，可在右侧停止");
+            return;
+        }
         if self.cleanup_busy {
             self.set_notice("正在处理文件，请稍后切换");
             return;
@@ -242,7 +250,7 @@ impl SpaceCleanerApp {
             self.set_notice("清理完成后将自动刷新");
             return;
         }
-        self.invalidate_analysis();
+        self.show_drives = false;
         self.cancel_dupes();
         self.context_menu = None;
         self.confirmation = None;
@@ -469,12 +477,8 @@ impl SpaceCleanerApp {
             Filter::parse(active_query, now_unix_secs())
         };
         let Some(tree) = &self.tree else { return };
-        let vals = Arc::new(tree.compute_values(
-            SizeMode::OnDisk,
-            &filter,
-            self.include_free,
-            self.include_unknown,
-        ));
+        // Free space is shown on the drive card, never as a weighted map tile.
+        let vals = Arc::new(tree.compute_values(SizeMode::OnDisk, &filter, false, true));
         self.rank_limit = 50;
         self.vals = Some(vals);
         self.vals_ver = self.vals_ver.wrapping_add(1);
@@ -524,7 +528,6 @@ impl SpaceCleanerApp {
     }
     pub(crate) fn select_node(&mut self, id: u32) {
         self.selected_node = Some(id);
-        self.show_result = false;
         self.context_menu = None;
     }
     pub(crate) fn locate_node(&mut self, id: u32) {
@@ -544,9 +547,13 @@ impl SpaceCleanerApp {
         }
         self.history_back.push(self.view_root);
         self.history_forward.clear();
-        self.show_result = false;
+        self.enter_directory(target);
+    }
+
+    fn enter_directory(&mut self, target: u32) {
         self.view_root = target;
-        self.selected_node = Some(target);
+        self.select_node(target);
+        self.last_click = None;
         self.hovered_node = None;
         self.expanded = Arc::new(HashSet::new());
         self.expanded_ver += 1;
@@ -561,23 +568,30 @@ impl SpaceCleanerApp {
         }
     }
 
+    pub(crate) fn open_parent(&mut self) {
+        let Some(tree) = &self.tree else { return };
+        if self.active_scan.is_some() || self.tab == MainTab::Cleanup {
+            return;
+        }
+        if self.view_root != tree.root {
+            self.navigate_up();
+        } else if let Some(parent) = tree.root_path.parent() {
+            self.open_scope(parent.to_owned(), false);
+        } else {
+            self.show_drives = true;
+        }
+    }
+
     pub(crate) fn navigate_back(&mut self) {
         if let Some(prev) = self.history_back.pop() {
             self.history_forward.push(self.view_root);
-            self.show_result = false;
-            self.view_root = prev;
-            self.selected_node = Some(prev);
-            self.hovered_node = None;
-            self.expanded = Arc::new(HashSet::new());
-            self.expanded_ver += 1;
-            self.refresh_ai_preview_estimate();
+            self.enter_directory(prev);
         }
     }
     pub(crate) fn navigate_forward(&mut self) {
         if let Some(id) = self.history_forward.pop() {
-            let remaining = std::mem::take(&mut self.history_forward);
-            self.navigate_to(id);
-            self.history_forward = remaining;
+            self.history_back.push(self.view_root);
+            self.enter_directory(id);
         }
     }
 

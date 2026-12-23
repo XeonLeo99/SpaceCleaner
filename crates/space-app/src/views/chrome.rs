@@ -305,45 +305,29 @@ impl SpaceCleanerApp {
                 .when(self.detail == preset, |el| primary(el, t)),
             );
         }
-        pane.child(heading("视图细节", t))
-            .child(modes)
-            .child(btn(
-                "free",
-                if self.include_free {
-                    "可用空间 · 显示"
+        pane.child(heading("视图细节", t)).child(modes).child(btn(
+            "speed",
+            if self.elevated {
+                if self.prefer_mft {
+                    "极速扫描 · 开"
                 } else {
-                    "可用空间 · 隐藏"
-                },
-                t,
-                cx,
-                |a, _| {
-                    a.include_free = !a.include_free;
-                    a.recompute_values();
-                },
-            ))
-            .child(btn(
-                "speed",
-                if self.elevated {
-                    if self.prefer_mft {
-                        "极速扫描 · 开"
-                    } else {
-                        "极速扫描 · 关"
-                    }
-                } else if self.elev_busy {
-                    "等待授权…"
-                } else {
-                    "启用极速扫描"
-                },
-                t,
-                cx,
-                |a, _| {
-                    if a.elevated {
-                        a.toggle_mft_mode()
-                    } else if !a.cleanup_busy {
-                        a.trigger_uac_relaunch()
-                    }
-                },
-            ))
+                    "极速扫描 · 关"
+                }
+            } else if self.elev_busy {
+                "等待授权…"
+            } else {
+                "启用极速扫描"
+            },
+            t,
+            cx,
+            |a, _| {
+                if a.elevated {
+                    a.toggle_mft_mode()
+                } else if !a.cleanup_busy {
+                    a.trigger_uac_relaunch()
+                }
+            },
+        ))
     }
     pub(crate) fn render_nav_bar(&self, t: AppleTheme, cx: &mut Context<Self>) -> Div {
         let tree = self.tree.as_ref().unwrap();
@@ -378,7 +362,10 @@ impl SpaceCleanerApp {
                     },
                 ),
             )
-            .child(btn("up", "↑", t, cx, |a, _| a.navigate_up()))
+            .child(
+                btn("up", "↑", t, cx, |a, _| a.open_parent())
+                    .tooltip(tooltip("返回上级".into(), t)),
+            )
             .child(btn("reload", "↻", t, cx, |a, _| a.rescan()));
         let count = (((self.center_width() - 145.) / 125.) as usize).clamp(1, 5);
         for (id, name) in crumbs.into_iter().take(count).rev() {

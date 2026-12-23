@@ -1,6 +1,73 @@
 use super::*;
 
 impl SpaceCleanerApp {
+    pub(crate) fn render_drives(&self, t: AppleTheme, cx: &mut Context<Self>) -> Div {
+        let mut list = column()
+            .id("parent-drives")
+            .max_h(px((self.viewport.1 - 160.).max(120.)))
+            .overflow_y_scroll();
+        for drive in &self.drives {
+            let root = drive.root.clone();
+            let title = format!(
+                "{}:  {}  ·  {}",
+                drive.letter,
+                drive.label,
+                format_bytes(drive.total)
+            );
+            list = list.child(btn(
+                format!("parent-drive-{}", drive.letter),
+                title,
+                t,
+                cx,
+                move |a, _| a.open_scope(root.clone(), false),
+            ));
+        }
+        overlay().child(
+            modal(t)
+                .max_w(px(400.))
+                .child(
+                    row()
+                        .justify_between()
+                        .child(heading("本地磁盘", t))
+                        .child(btn("close-drives", "返回分布图", t, cx, |a, _| {
+                            a.show_drives = false
+                        })),
+                )
+                .child(list),
+        )
+    }
+
+    fn treemap_parent(&self, t: AppleTheme, cx: &mut Context<Self>) -> Stateful<Div> {
+        let tree = self.tree.as_ref().unwrap();
+        let (action, destination) = if self.view_root != tree.root {
+            let parent = tree.nodes[self.view_root as usize].parent;
+            ("返回上级", tree.path_of(parent).display().to_string())
+        } else if let Some(parent) = tree.root_path.parent() {
+            ("扫描上级目录", parent.display().to_string())
+        } else {
+            ("返回上级", "本地磁盘".to_owned())
+        };
+        row()
+            .id("treemap-dotdot")
+            .w_full()
+            .flex_nowrap()
+            .px(px(9.))
+            .py(px(4.))
+            .rounded(px(7.))
+            .bg(t.card_muted)
+            .cursor_pointer()
+            .hover(|s| s.bg(t.accent_soft))
+            .tooltip(tooltip(format!("{action} · {destination}  (Backspace)"), t))
+            .on_click(cx.listener(|app, _, _, cx| {
+                app.active_field = ActiveField::None;
+                app.open_parent();
+                cx.notify();
+            }))
+            .child(heading("..", t).flex_shrink_0().text_color(t.accent))
+            .child(label(action, t).flex_shrink_0().text_color(t.accent))
+            .child(label(destination, t).flex_1().text_ellipsis_middle())
+    }
+
     pub(crate) fn render_main_stage(
         &self,
         theme: AppleTheme,
@@ -153,6 +220,7 @@ impl SpaceCleanerApp {
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
+                    .child(self.treemap_parent(theme, cx))
                     .child(
                         div()
                             .id("treemap-container")
