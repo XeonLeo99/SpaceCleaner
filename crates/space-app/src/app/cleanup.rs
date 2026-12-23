@@ -389,6 +389,10 @@ impl SpaceCleanerApp {
         self.toggle_pending(idx);
     }
     pub(crate) fn review(&mut self, quick: Option<usize>) {
+        if self.scans.restored {
+            self.set_notice("这是缓存的扫描结果，请先按 F5 刷新后复核清理项");
+            return;
+        }
         if self.active_dupes.is_some() {
             self.set_notice("查重仍在进行，请等待副本核验完成");
             return;
@@ -564,7 +568,10 @@ impl SpaceCleanerApp {
         self.close_pending = false;
         let _ =
             std::fs::remove_file(space_core::elevation::app_data_dir().join("operation.pending"));
-        self.cached_tree = None;
+        self.scans = Default::default();
+        if let Some(scan) = self.background_scan.take() {
+            scan.progress.cancel.store(true, Relaxed);
+        }
         self.stale_tree = self.tree.is_some();
         if !self.quit_when_done {
             self.rescan();

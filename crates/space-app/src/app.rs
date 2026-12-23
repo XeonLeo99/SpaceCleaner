@@ -4,7 +4,7 @@ mod cleanup;
 pub(crate) mod explorer;
 mod input;
 mod settings;
-mod workspace;
+pub(crate) mod workspace;
 use crate::theme::{AppleTheme, ThemeMode};
 use crate::treemap::TreemapState;
 pub(crate) use cleanup::{CleanupPage, Confirmation};
@@ -20,7 +20,7 @@ use space_ai::cleaner::{
 use space_ai::client::{
     AiAnalysisResult, RemoteBalanceResult, fetch_remote_models, query_remote_balance,
 };
-use space_ai::context::{build_ai_summary, build_node_question_context};
+use space_ai::context::build_ai_summary;
 use space_ai::discovery::DiscoveredProvider;
 use space_ai::provider::{PROVIDER_PRESETS, ProviderConfig};
 use space_ai::quota::{QuotaSource, QuotaTracker, format_tokens};
@@ -40,7 +40,7 @@ use space_core::model::{
     DriveInfo, SizeMode, Tree, Values, format_bytes, list_windows_drives, now_unix_secs,
     open_file_default, open_in_explorer, show_file_properties,
 };
-use space_core::scan::{ScanProgress, scan_path_with_options};
+use space_core::scan::{ReadErrors, ScanProgress, scan_path_with_options};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -187,7 +187,7 @@ pub struct SpaceCleanerApp {
     pub(crate) close_pending: bool,
     pub(crate) interrupted: Vec<String>,
     pub(crate) quit_when_done: bool,
-    pub(crate) scan_errors: u64,
+    pub(crate) scan_errors: ReadErrors,
     pub(crate) viewport: (f32, f32),
     pub(crate) show_sidebar: bool,
     pub(crate) show_quota: bool,
@@ -203,7 +203,8 @@ pub struct SpaceCleanerApp {
     balance_epoch: u64,
     pub(crate) history_forward: Vec<u32>,
     pub(crate) full_values: Option<Arc<Values>>,
-    pub(crate) cached_tree: Option<workspace::PreparedScan>,
+    pub(crate) scans: workspace::ScanCache,
+    pub(crate) background_scan: Option<ActiveScan>,
     pub(crate) rank_limit: usize,
     pub(crate) rank_desc: bool,
     pub(crate) ranking_cache: RefCell<Option<workspace::Ranking>>,
@@ -365,7 +366,7 @@ impl SpaceCleanerApp {
             close_pending: false,
             interrupted: read_private("operation.pending").unwrap_or_default(),
             quit_when_done: false,
-            scan_errors: 0,
+            scan_errors: Default::default(),
             viewport: (1340., 840.),
             show_sidebar: true,
             show_quota: false,
@@ -381,7 +382,8 @@ impl SpaceCleanerApp {
             balance_epoch: 0,
             history_forward: Vec::new(),
             full_values: None,
-            cached_tree: None,
+            scans: Default::default(),
+            background_scan: None,
             rank_limit: 50,
             rank_desc: true,
             dup_scope: None,

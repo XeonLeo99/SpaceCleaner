@@ -159,13 +159,33 @@ impl SpaceCleanerApp {
             .bg(t.sidebar_bg)
             .child(heading("本地磁盘", t));
         for (i, d) in self.drives.iter().enumerate() {
+            use crate::app::workspace::same_scope;
             let root = d.root.clone();
             let scan = root.clone();
             let diag = root.clone();
             let current = self
-                .tree
+                .active_scan
                 .as_ref()
-                .is_some_and(|tree| tree.root_path == root);
+                .map(|scan| &scan.target)
+                .or_else(|| self.tree.as_ref().map(|tree| &tree.root_path))
+                .is_some_and(|p| same_scope(p, &root));
+            let state = if self
+                .active_scan
+                .as_ref()
+                .is_some_and(|s| same_scope(&s.target, &root))
+            {
+                "扫描中".to_owned()
+            } else if self
+                .background_scan
+                .as_ref()
+                .is_some_and(|s| same_scope(&s.target, &root))
+            {
+                "后台扫描中".to_owned()
+            } else if let Some(time) = self.scans.timestamp(&root) {
+                format!("{}扫描 · 点击复用，↻ 重扫", super::inspector::age(time))
+            } else {
+                "点击扫描".to_owned()
+            };
             let ratio = d.used as f32 / d.total.max(1) as f32;
             let color = if ratio > 0.88 {
                 t.danger
@@ -206,11 +226,11 @@ impl SpaceCleanerApp {
                     .py(px(1.))
                     .tooltip(tooltip("重新扫描".into(), t)),
                 );
-            let usage = if self.sidebar_width >= 222. {
-                format!("可用 {} / {}", format_bytes(d.avail), format_bytes(d.total))
-            } else {
-                format!("可用 {}", format_bytes(d.avail))
-            };
+            let usage = row()
+                .gap(px(3.))
+                .justify_between()
+                .child(label(format!("可用 {}", format_bytes(d.avail)), t).flex_shrink_0())
+                .child(label(format!("共 {}", format_bytes(d.total)), t).flex_shrink_0());
             pane = pane.child(
                 card(t)
                     .gap(px(t.spacing))
@@ -220,7 +240,7 @@ impl SpaceCleanerApp {
                     .cursor_pointer()
                     .tooltip(tooltip(
                         format!(
-                            "{name} ({}:) · {} · 共 {}",
+                            "{name} ({}:) · {} · 共 {}\n{state}",
                             d.letter,
                             d.fs_name,
                             format_bytes(d.total)
@@ -233,7 +253,7 @@ impl SpaceCleanerApp {
                     }))
                     .child(title)
                     .child(meter(ratio, color, t))
-                    .child(label(usage, t)),
+                    .child(usage),
             );
         }
         pane = pane.child(heading("快捷位置", t));

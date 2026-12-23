@@ -82,6 +82,7 @@ impl SpaceCleanerApp {
             let files = scan.progress.files.load(Relaxed);
             let dirs = scan.progress.dirs.load(Relaxed);
             let bytes = scan.progress.bytes.load(Relaxed);
+            let errors = scan.progress.read_errors();
             let current = scan
                 .progress
                 .current_path
@@ -136,6 +137,9 @@ impl SpaceCleanerApp {
                                 .overflow_hidden()
                                 .child(current),
                         )
+                        .when(errors.total > 0, |el| {
+                            el.child(note(errors.to_string(), theme).text_color(theme.warning))
+                        })
                         .child(label(
                             format!(
                                 "耗时 {:.1}s{}",

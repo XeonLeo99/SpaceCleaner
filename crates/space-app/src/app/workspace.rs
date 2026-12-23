@@ -1,16 +1,19 @@
 use super::*;
+use std::{collections::VecDeque, path::Path};
 
+#[derive(Clone)]
 pub(crate) struct PreparedScan {
     tree: Arc<Tree>,
     full: Arc<Values>,
     visible: Arc<Values>,
     report: space_ai::rules::QuickScanReport,
-    errors: u64,
+    errors: ReadErrors,
     mft: bool,
+    finished: i64,
 }
 
 impl PreparedScan {
-    fn build(tree: Arc<Tree>, errors: u64, mft: bool) -> Self {
+    fn build(tree: Arc<Tree>, errors: ReadErrors, mft: bool) -> Self {
         let full =
             Arc::new(tree.compute_values(SizeMode::OnDisk, &Filter::default(), false, false));
         let visible = if tree.is_drive_root {
@@ -26,7 +29,74 @@ impl PreparedScan {
             report,
             errors,
             mft,
+            finished: now_unix_secs(),
         }
+    }
+}
+
+// Keep an unfiltered baseline even when the active view has a size mode or filter.
+// The large allocations (tree and values) are shared with the live view via Arc.
+#[derive(Default)]
+pub(crate) struct ScanCache {
+    current: Option<PreparedScan>,
+    recent: VecDeque<CachedScope>,
+    pub(crate) restored: bool,
+}
+
+struct CachedScope {
+    scan: PreparedScan,
+    view: Option<SavedView>,
+}
+
+struct SavedView {
+    changes: Vec<FolderChange>,
+    previous: Option<i64>,
+    view_root: u32,
+    selected: Option<u32>,
+}
+
+pub(crate) fn same_scope(a: &Path, b: &Path) -> bool {
+    a == b
+        || (space_core::model::is_windows_drive_root(a)
+            && space_core::model::is_windows_drive_root(b)
+            && a.as_os_str().as_encoded_bytes()[0]
+                .eq_ignore_ascii_case(&b.as_os_str().as_encoded_bytes()[0]))
+}
+
+impl ScanCache {
+    fn take(&mut self, path: &Path) -> Option<CachedScope> {
+        let idx = self
+            .recent
+            .iter()
+            .position(|s| same_scope(&s.scan.tree.root_path, path))?;
+        self.recent.remove(idx)
+    }
+    fn remember(&mut self, entry: CachedScope) {
+        self.take(&entry.scan.tree.root_path);
+        self.recent.push_front(entry);
+        // A large system drive must still survive a round trip. Trim older
+        // inactive scans first; never evict the one we just left.
+        let keep = Self::remaining_slots(self.recent.iter().map(|s| s.scan.tree.nodes.len()));
+        self.recent.truncate(keep);
+    }
+    pub(crate) fn timestamp(&self, path: &Path) -> Option<i64> {
+        self.current
+            .iter()
+            .chain(self.recent.iter().map(|c| &c.scan))
+            .find(|s| same_scope(&s.tree.root_path, path))
+            .map(|s| s.finished)
+    }
+
+    fn remaining_slots(sizes: impl Iterator<Item = usize>) -> usize {
+        let mut nodes = 0;
+        sizes
+            .take(4)
+            .take_while(|n| {
+                nodes += n;
+                nodes <= 3_000_000
+            })
+            .count()
+            .max(1)
     }
 }
 
@@ -47,6 +117,20 @@ impl SpaceCleanerApp {
             changed = true;
         }
 
+        if let Some(scan) = &self.background_scan {
+            match scan.rx.try_recv() {
+                Ok(Ok(scan)) => {
+                    self.background_scan = None;
+                    self.scans.remember(CachedScope { scan, view: None });
+                    changed = true;
+                }
+                Ok(Err(_)) | Err(mpsc::TryRecvError::Disconnected) => {
+                    self.background_scan = None;
+                    changed = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
         if let Some(scan) = &self.active_scan {
             match scan.rx.try_recv() {
                 Ok(result) => {
@@ -60,19 +144,23 @@ impl SpaceCleanerApp {
                     } else if let Err(err) = result {
                         self.set_notice(err);
                     } else if let Ok(prepared) = result {
-                        self.install_tree(prepared, false);
+                        self.install_tree(prepared, None);
                         let mode_tag = if self.last_used_mft {
                             "NTFS MFT"
                         } else {
                             "并行遍历"
                         };
                         self.status_notice = Some(format!(
-                            "{} · {} 个文件 · {mode_tag} · {elapsed:.2}s · {} 处读取失败",
+                            "{} · {} 个文件 · {mode_tag} · {elapsed:.2}s{}",
                             target.display(),
                             space_core::model::format_count(
                                 self.full_values.as_ref().unwrap().files[self.view_root as usize]
                             ),
-                            self.scan_errors
+                            if self.scan_errors.total == 0 {
+                                String::new()
+                            } else {
+                                format!(" · {}", self.scan_errors)
+                            }
                         ));
                         self.toast_until = None;
                         if analyze {
@@ -138,7 +226,9 @@ impl SpaceCleanerApp {
         changed
     }
 
-    fn install_tree(&mut self, prepared: PreparedScan, cached: bool) {
+    fn install_tree(&mut self, prepared: PreparedScan, cached: Option<SavedView>) {
+        self.scans.restored = cached.is_some();
+        let previous = self.scans.current.replace(prepared.clone());
         let PreparedScan {
             tree,
             full,
@@ -146,6 +236,7 @@ impl SpaceCleanerApp {
             report,
             errors,
             mft,
+            ..
         } = prepared;
         self.detach_analysis();
         self.assistant.generation += 1;
@@ -161,7 +252,11 @@ impl SpaceCleanerApp {
         self.context_menu = None;
         self.confirmation = None;
         let target = tree.root_path.clone();
-        let same = self.tree.as_ref().is_some_and(|t| t.root_path == target);
+        self.scans.take(&target);
+        let same = self
+            .tree
+            .as_ref()
+            .is_some_and(|t| same_scope(&t.root_path, &target));
         let old_view = if same {
             self.tree.as_ref().map(|t| t.path_of(self.view_root))
         } else {
@@ -181,35 +276,19 @@ impl SpaceCleanerApp {
                     self.parked.insert(old.root_path.clone(), picked);
                 }
             }
-            self.cached_tree = self
-                .tree
-                .take()
-                .filter(|t| !self.stale_tree && t.nodes.len() <= 350_000)
-                .map(|tree| {
-                    let full = self.full_values.take().unwrap();
-                    let report = quick_scan_tree(&tree, &full, 10 * 1024 * 1024);
-                    let visible = if self.applied_query.is_empty()
-                        && self.filter_idx.is_none()
-                        && !self.explorer.logical
-                    {
-                        self.vals.take().unwrap()
-                    } else {
-                        Arc::new(tree.compute_values(
-                            SizeMode::OnDisk,
-                            &Filter::default(),
-                            false,
-                            true,
-                        ))
-                    };
-                    PreparedScan {
-                        tree,
-                        full,
-                        visible,
-                        report,
-                        errors: self.scan_errors,
-                        mft: self.last_used_mft,
-                    }
+            if let Some(scan) = previous.filter(|_| !self.stale_tree)
+                && self.scans.timestamp(&scan.tree.root_path).is_none()
+            {
+                self.scans.remember(CachedScope {
+                    scan,
+                    view: Some(SavedView {
+                        view_root: self.view_root,
+                        selected: self.selected_node,
+                        changes: std::mem::take(&mut self.changes),
+                        previous: self.prev_snapshot_time,
+                    }),
                 });
+            }
             self.cleanup_items = self.parked.remove(&target).unwrap_or_default();
             self.tab = MainTab::Treemap;
             self.filter_input.clear();
@@ -245,7 +324,12 @@ impl SpaceCleanerApp {
             self.recompute_values();
         }
         self.install_candidates(report);
-        if !cached && self.scan_errors == 0 {
+        if let Some(saved) = cached {
+            self.view_root = saved.view_root;
+            self.selected_node = saved.selected;
+            self.changes = saved.changes;
+            self.prev_snapshot_time = saved.previous;
+        } else if self.scan_errors.total == 0 {
             self.update_history_snapshots(&target);
         }
         self.explorer.growth = Arc::new(
@@ -292,26 +376,51 @@ impl SpaceCleanerApp {
             self.set_notice("正在处理文件，请稍后切换");
             return;
         }
-        if self.active_scan.is_none() && !self.stale_tree {
-            if self
-                .cached_tree
-                .as_ref()
-                .is_some_and(|t| t.tree.root_path == target && !self.parked.contains_key(&target))
-            {
-                let cached = self.cached_tree.take().unwrap();
-                self.install_tree(cached, true);
-                self.set_notice("已载入上次扫描结果 · F5 刷新");
+        if let Some(scan) = self.active_scan.as_mut()
+            && same_scope(&scan.target, &target)
+            && !scan.progress.cancel.load(Relaxed)
+        {
+            scan.analyze |= analyze;
+            self.tab = MainTab::Treemap;
+            return;
+        }
+        if self
+            .background_scan
+            .as_ref()
+            .is_some_and(|s| same_scope(&s.target, &target))
+        {
+            let mut resumed = self.background_scan.take().unwrap();
+            self.park_scan();
+            resumed.analyze = analyze;
+            self.active_scan = Some(resumed);
+            self.tab = MainTab::Treemap;
+            return;
+        }
+        let returning = self.active_scan.is_some();
+        self.park_scan();
+        if !self.stale_tree {
+            if let Some(cached) = self.scans.take(&target) {
+                self.install_tree(cached.scan, cached.view);
+                self.set_notice(format!("已载入 {} 的扫描结果 · F5 刷新", target.display()));
+                if analyze {
+                    self.analyze(self.tree.as_ref().unwrap().root, false);
+                }
+                return;
             }
             if let Some(tree) = &self.tree
-                && tree.root_path == target
+                && same_scope(&tree.root_path, &target)
             {
                 let root = tree.root;
                 if analyze {
                     self.analyze(root, false);
                 } else {
-                    self.navigate_to(root);
                     self.tab = MainTab::Treemap;
-                    self.select_node(root);
+                    if !returning {
+                        self.navigate_to(root);
+                        self.select_node(root);
+                    } else {
+                        self.set_notice(format!("已返回 {}", target.display()));
+                    }
                 }
                 return;
             }
@@ -321,8 +430,22 @@ impl SpaceCleanerApp {
             scan.analyze = analyze;
         }
     }
+    // A scan that loses focus may finish in the background. Its channel stays
+    // isolated, so a late result cannot replace the currently displayed tree.
+    fn park_scan(&mut self) {
+        if let Some(mut scan) = self.active_scan.take()
+            && !scan.progress.cancel.load(Relaxed)
+        {
+            scan.analyze = false;
+            if let Some(prev) = self.background_scan.replace(scan) {
+                prev.progress.cancel.store(true, Relaxed);
+            }
+        }
+    }
     pub(crate) fn rescan(&mut self) {
-        if let Some(tree) = &self.tree {
+        if let Some(scan) = &self.active_scan {
+            self.start_scan(scan.target.clone());
+        } else if let Some(tree) = &self.tree {
             self.start_scan(tree.root_path.clone());
         }
     }
@@ -351,6 +474,14 @@ impl SpaceCleanerApp {
             return;
         }
         self.show_drives = false;
+        if self
+            .background_scan
+            .as_ref()
+            .is_some_and(|s| same_scope(&s.target, &target))
+            && let Some(prev) = self.background_scan.take()
+        {
+            prev.progress.cancel.store(true, Relaxed);
+        }
         self.cancel_dupes();
         self.context_menu = None;
         self.confirmation = None;
@@ -372,7 +503,7 @@ impl SpaceCleanerApp {
                 } else if let Some(raw) = res.root {
                     Ok(PreparedScan::build(
                         Arc::new(Tree::from_scan(raw, path_clone)),
-                        p_clone.errors.load(Relaxed),
+                        p_clone.read_errors(),
                         res.used_mft,
                     ))
                 } else {
@@ -823,5 +954,65 @@ impl SpaceCleanerApp {
                 cx.notify();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use space_core::{model::NodeKind, scan::RawNode};
+    fn entry(name: &str) -> CachedScope {
+        let raw = RawNode {
+            name: name.into(),
+            kind: NodeKind::Dir,
+            alloc: 0,
+            apparent: 0,
+            mtime: 0,
+            ctime: 0,
+            atime: 0,
+            flags: 0,
+            children: vec![],
+        };
+        let tree = Arc::new(Tree::from_scan(raw, PathBuf::from(name)));
+        let errors = ReadErrors {
+            total: 3,
+            denied: 2,
+            missing: 1,
+            busy: 0,
+        };
+        CachedScope {
+            scan: PreparedScan::build(tree, errors, false),
+            view: Some(SavedView {
+                changes: vec![],
+                previous: Some(123),
+                view_root: 0,
+                selected: Some(0),
+            }),
+        }
+    }
+    #[test]
+    fn partial_scans_survive_multiple_switches_and_replace_by_scope() {
+        let mut cache = ScanCache::default();
+        let first = entry(r"D:\sample-one");
+        let original = first.scan.tree.clone();
+        cache.remember(first);
+        cache.remember(entry(r"D:\sample-two"));
+        cache.remember(entry(r"D:\sample-three"));
+        let hit = cache.take(r"D:\sample-one".as_ref()).unwrap();
+        assert!(Arc::ptr_eq(&hit.scan.tree, &original));
+        assert_eq!(hit.scan.errors.denied, 2);
+        assert_eq!(hit.view.unwrap().previous, Some(123));
+        cache.remember(entry(r"D:\sample-two"));
+        assert_eq!(cache.recent.len(), 2);
+        assert!(same_scope(Path::new(r"c:\"), Path::new("C:/")));
+    }
+    #[test]
+    fn cache_keeps_the_last_large_drive_but_bounds_older_entries() {
+        assert_eq!(
+            ScanCache::remaining_slots([1_500_000, 900_000, 800_000].into_iter()),
+            2
+        );
+        assert_eq!(ScanCache::remaining_slots([4_000_000, 100].into_iter()), 1);
+        assert_eq!(ScanCache::remaining_slots([100; 10].into_iter()), 4);
     }
 }

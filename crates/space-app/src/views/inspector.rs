@@ -292,14 +292,24 @@ impl SpaceCleanerApp {
                 );
             }
         }
-        if self.scan_errors > 0 {
+        if self.scans.restored
+            && let Some(time) = self.scans.timestamp(&tree.root_path)
+        {
             body = body.child(
-                note(
-                    format!("扫描有 {} 处读取失败，统计可能不完整", self.scan_errors),
-                    t,
-                )
-                .text_color(t.warning),
+                row()
+                    .child(note(format!("缓存 · {}扫描", age(time)), t))
+                    .child(btn("fresh-scan", "刷新", t, cx, |a, _| a.rescan())),
             );
+        }
+        if self.scan_errors.total > 0 {
+            body = body
+                .child(note(format!("扫描不完整：{}", self.scan_errors), t).text_color(t.warning));
+            if self.scan_errors.denied > 0 && !self.elevated {
+                body = body.child(note(
+                    "管理员模式可能读取更多目录。可从左栏启用极速扫描后重扫。",
+                    t,
+                ));
+            }
         }
         if self.ai_progress.is_none() {
             let action = if !self.configured() {
@@ -517,7 +527,7 @@ impl SpaceCleanerApp {
                     ),
             )
             .child(label(item.path.clone(), t).text_ellipsis_middle());
-        if quick {
+        if quick && !self.scans.restored {
             entry = entry.child(note(item.side_effect.clone(), t)).child(
                 row().child(badge(item.tier, t)).child(
                     btn(
@@ -633,6 +643,43 @@ impl SpaceCleanerApp {
         }
         if let Some(err) = &s.error {
             pane = pane.child(note(err.clone(), t).text_color(t.danger));
+        } else if r.chat {
+            pane = pane
+                .child(render_markdown(&r.answer, t, self.inspector_width - 28.))
+                .child(note(r.meta.clone(), t));
+            let answer = r.answer.clone();
+            pane = pane.child(
+                row()
+                    .child(btn("copy-chat", "复制回答", t, cx, move |a, cx| {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(answer.clone()));
+                        a.set_notice("已复制回答");
+                    }))
+                    .when(current, |el| {
+                        el.child(btn("diagnose-chat", "生成清理建议", t, cx, |a, _| {
+                            a.suggest_from_chat()
+                        }))
+                    }),
+            );
+            if !r.context.is_empty() {
+                pane = pane.child(btn(
+                    "chat-history",
+                    if s.expanded {
+                        "▾ 收起对话"
+                    } else {
+                        "▸ 查看对话"
+                    },
+                    t,
+                    cx,
+                    |a, _| a.assistant.expanded = !a.assistant.expanded,
+                ));
+                if s.expanded {
+                    for (question, answer) in &r.context {
+                        pane = pane
+                            .child(heading(question.clone(), t))
+                            .child(note(answer.clone(), t));
+                    }
+                }
+            }
         } else {
             let quick: Vec<_> = self
                 .ai_matches
@@ -691,6 +738,9 @@ impl SpaceCleanerApp {
                             ),
                             t,
                         ));
+                }
+                if self.scans.restored && !quick.is_empty() {
+                    summary = summary.child(note("缓存结果 · 可先加入待清理，再刷新复核", t));
                 }
                 if !quick.is_empty() {
                     summary = summary.child(primary(
@@ -788,9 +838,17 @@ impl SpaceCleanerApp {
             ));
         }
         pane.when(current, |el| {
-            el.child(btn("retry", "重新分析", t, cx, |a, _| {
-                a.retry_analysis()
-            }))
+            el.child(btn(
+                "retry",
+                if r.chat {
+                    "重新回答"
+                } else {
+                    "重新分析"
+                },
+                t,
+                cx,
+                |a, _| a.retry_analysis(),
+            ))
         })
     }
 }

@@ -61,7 +61,7 @@ impl SpaceCleanerApp {
                             50,
                             changes,
                         );
-                        let report = serde_json::json!({"scan_errors":errors,"summary":summary});
+                        let report = serde_json::json!({"scan_errors":errors.total,"read_errors":errors,"summary":summary});
                         match std::fs::File::create_new(&path).and_then(|f| {
                             serde_json::to_writer_pretty(f, &report).map_err(std::io::Error::other)
                         }) {

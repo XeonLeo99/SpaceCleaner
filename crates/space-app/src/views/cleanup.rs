@@ -212,6 +212,15 @@ impl SpaceCleanerApp {
             }
             page => {
                 let pending = page == CleanupPage::Pending;
+                if self.scans.restored && pending && count > 0 {
+                    pane = pane.child(
+                        row()
+                            .child(note("使用缓存结果，请在清理前刷新复核。", t))
+                            .child(btn("refresh-pending", "刷新并复核", t, cx, |a, _| {
+                                a.rescan()
+                            })),
+                    );
+                }
                 if pending {
                     for (i, (scope, items)) in self.parked.iter().enumerate() {
                         let path = scope.clone();
@@ -425,28 +434,34 @@ impl SpaceCleanerApp {
                                 format!("已选 {count} 项 · 约 {}", format_bytes(total)),
                                 t,
                             ))
-                            .when(count > 0 && !locked, |el| {
-                                el.child(primary(
-                                    btn(
-                                        "review",
-                                        if self.cleanup_page == CleanupPage::Pending {
-                                            "检查并清理"
-                                        } else {
-                                            "查看全部已选 →"
-                                        },
-                                        t,
-                                        cx,
-                                        |a, _| {
-                                            if a.cleanup_page == CleanupPage::Pending {
-                                                a.review(None)
+                            .when(
+                                count > 0
+                                    && !locked
+                                    && !(self.cleanup_page == CleanupPage::Pending
+                                        && self.scans.restored),
+                                |el| {
+                                    el.child(primary(
+                                        btn(
+                                            "review",
+                                            if self.cleanup_page == CleanupPage::Pending {
+                                                "检查并清理"
                                             } else {
-                                                a.center(CleanupPage::Pending)
-                                            }
-                                        },
-                                    ),
-                                    t,
-                                ))
-                            }),
+                                                "查看全部已选 →"
+                                            },
+                                            t,
+                                            cx,
+                                            |a, _| {
+                                                if a.cleanup_page == CleanupPage::Pending {
+                                                    a.review(None)
+                                                } else {
+                                                    a.center(CleanupPage::Pending)
+                                                }
+                                            },
+                                        ),
+                                        t,
+                                    ))
+                                },
+                            ),
                     )
                 },
             )

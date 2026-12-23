@@ -25,8 +25,62 @@ pub struct ScanProgress {
     pub dirs: AtomicU64,
     pub bytes: AtomicU64,
     pub errors: AtomicU64,
+    denied: AtomicU64,
+    missing: AtomicU64,
+    busy: AtomicU64,
     pub cancel: AtomicBool,
     pub current_path: Mutex<String>,
+}
+
+#[derive(Clone, Copy, Default, Debug, serde::Serialize, PartialEq, Eq)]
+pub struct ReadErrors {
+    pub total: u64,
+    pub denied: u64,
+    pub missing: u64,
+    pub busy: u64,
+}
+
+impl std::fmt::Display for ReadErrors {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let other = self
+            .total
+            .saturating_sub(self.denied + self.missing + self.busy);
+        let counts = [
+            ("拒绝访问", self.denied),
+            ("已不存在", self.missing),
+            ("被占用", self.busy),
+            ("其他错误", other),
+        ];
+        let mut separator = "";
+        for (name, count) in counts {
+            if count > 0 {
+                write!(f, "{separator}{name} {count} 处")?;
+                separator = " · ";
+            }
+        }
+        Ok(())
+    }
+}
+
+impl ScanProgress {
+    fn record_error(&self, error: &std::io::Error) {
+        self.errors.fetch_add(1, Relaxed);
+        let counter = match (error.raw_os_error(), error.kind()) {
+            (Some(32 | 33), _) => &self.busy, // Windows sharing / lock violation
+            (_, std::io::ErrorKind::PermissionDenied) => &self.denied,
+            (_, std::io::ErrorKind::NotFound) => &self.missing,
+            _ => return,
+        };
+        counter.fetch_add(1, Relaxed);
+    }
+    pub fn read_errors(&self) -> ReadErrors {
+        ReadErrors {
+            total: self.errors.load(Relaxed),
+            denied: self.denied.load(Relaxed),
+            missing: self.missing.load(Relaxed),
+            busy: self.busy.load(Relaxed),
+        }
+    }
 }
 
 pub struct ScanResult {
@@ -35,6 +89,32 @@ pub struct ScanResult {
     pub cancelled: bool,
     pub elapsed_ms: u64,
     pub used_mft: bool,
+}
+
+#[cfg(test)]
+mod error_tests {
+    use super::*;
+    #[test]
+    fn separates_permission_failures_from_transient_io() {
+        let progress = ScanProgress::default();
+        for err in [
+            std::io::ErrorKind::PermissionDenied.into(),
+            std::io::ErrorKind::NotFound.into(),
+            std::io::Error::from_raw_os_error(32),
+            std::io::Error::other("read error"),
+        ] {
+            progress.record_error(&err);
+        }
+        assert_eq!(
+            progress.read_errors(),
+            ReadErrors {
+                total: 4,
+                denied: 1,
+                missing: 1,
+                busy: 1
+            }
+        );
+    }
 }
 
 pub fn scan_path(path: &Path, progress: Arc<ScanProgress>) -> ScanResult {
@@ -179,9 +259,11 @@ fn scan_dir(
 
     let rd = match fs::read_dir(path) {
         Ok(r) => r,
-        Err(_) => {
-            node.flags |= F_DENIED;
-            progress.errors.fetch_add(1, Relaxed);
+        Err(e) => {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                node.flags |= F_DENIED;
+            }
+            progress.record_error(&e);
             return node;
         }
     };
@@ -191,14 +273,20 @@ fn scan_dir(
         if progress.cancel.load(Relaxed) {
             break;
         }
-        let Ok(entry) = entry else {
-            progress.errors.fetch_add(1, Relaxed);
-            continue;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                progress.record_error(&e);
+                continue;
+            }
         };
         let child_name: Box<str> = entry.file_name().to_string_lossy().into();
-        let Ok(emd) = entry.metadata() else {
-            progress.errors.fetch_add(1, Relaxed);
-            continue;
+        let emd = match entry.metadata() {
+            Ok(meta) => meta,
+            Err(e) => {
+                progress.record_error(&e);
+                continue;
+            }
         };
         let child_path = entry.path();
         let cmeta = extract_meta(&child_path, &emd, cluster);

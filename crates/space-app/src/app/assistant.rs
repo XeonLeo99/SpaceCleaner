@@ -1,12 +1,14 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use space_ai::client::{Cancel, stream_answer, system_prompt};
+use space_ai::client::{CHAT_PROMPT, Cancel, stream_answer, system_prompt};
 use std::{collections::BTreeMap, path::Path, time::Instant};
 
 const HISTORY: &str = "analysis.dat";
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Report {
+    #[serde(default)]
+    pub chat: bool,
     pub path: PathBuf,
     pub single: bool,
     pub question: String,
@@ -51,6 +53,7 @@ pub(crate) enum Event {
 
 pub(crate) enum Intent {
     Diagnose,
+    FromChat,
     Ask { follow: bool, preview: bool },
     Batch,
     Plan(u64),
@@ -152,6 +155,18 @@ fn alias_paths(
     }
 }
 
+// Limit automatic context, never the user's actual question. Only insert complete
+// rows, and only allow model actions for paths present in the final request.
+fn compact_history(history: &[(String, String)]) -> Vec<(String, String)> {
+    history
+        .iter()
+        .rev()
+        .take(2)
+        .rev()
+        .map(|(q, a)| (q.chars().take(96).collect(), a.chars().take(220).collect()))
+        .collect()
+}
+
 fn prepare(
     tree: &Tree,
     vals: &Values,
@@ -161,48 +176,150 @@ fn prepare(
     prefs: &space_ai::store::Preferences,
     selection: &[u32],
 ) -> Prompt {
-    let mut data = if !selection.is_empty() {
-        json!({"selected":selection.iter().map(|&node|build_node_question_context(tree,vals,node)).collect::<Vec<_>>()})
-    } else if report.single {
-        json!(build_node_question_context(tree, vals, id))
-    } else {
-        let mut summary = build_ai_summary(tree, vals, id, 10 * 1024 * 1024, 25, 25, changes);
-        for group in [
-            &mut summary.quick_rules.tier0,
-            &mut summary.quick_rules.tier1,
-            &mut summary.quick_rules.tier2,
-        ] {
-            group.truncate(24);
-        }
-        json!(summary)
-    };
-    let mut paths = BTreeMap::new();
     let mut blocked = prefs.protected.clone();
     blocked.extend(prefs.ignored.clone());
-    if let Some(rows) = data.get_mut("recent_growth").and_then(Value::as_array_mut) {
-        rows.retain_mut(|row| {
-            let Some(relative) = row["rel_path"].as_str() else {
-                return false;
-            };
-            let full = tree.root_path.join(relative);
-            if check_hard_redline(&full).is_some() || overlaps(&full, &blocked) {
-                return false;
-            }
-            row["path"] = json!(full);
-            if let Some(obj) = row.as_object_mut() {
-                obj.remove("rel_path");
-                obj.remove("node_id");
-            }
-            true
-        });
+    let mut paths = BTreeMap::new();
+    let mut seen = HashSet::new();
+    let mut remaining = if !selection.is_empty() {
+        5200usize
+    } else if report.chat {
+        1100
+    } else {
+        3600
+    };
+    let mut rows = Vec::new();
+    let mut add = |path: PathBuf, bytes: u64, kind: &str, delta: Option<i64>| {
+        if !seen.insert(path.clone()) {
+            return;
+        }
+        let mut row = json!({"path":path,"B":bytes,"类型":kind});
+        if let Some(delta) = delta {
+            row["变化B"] = json!(delta);
+        }
+        if let Some(rule) = classify_path(&path)
+            && rule.tier != RiskTier::Redline
+        {
+            row["类别"] = json!(rule.title);
+        }
+        alias_paths(&mut row, &mut paths, prefs.share_paths, &blocked);
+        let key = row["path"].as_str().unwrap_or_default();
+        if key == "[受保护]" && kind != "目标" && kind != "选中" {
+            return;
+        }
+        let len = row.to_string().len() + 1;
+        if len > remaining && !matches!(kind, "目标" | "选中") {
+            paths.remove(key);
+            return;
+        }
+        remaining = remaining.saturating_sub(len);
+        rows.push(row);
+    };
+    let targets = if selection.is_empty() {
+        std::slice::from_ref(&id)
+    } else {
+        selection
+    };
+    for &node in targets {
+        add(
+            tree.path_of(node),
+            vals.size[node as usize],
+            if selection.is_empty() {
+                "目标"
+            } else {
+                "选中"
+            },
+            None,
+        );
     }
-    alias_paths(&mut data, &mut paths, prefs.share_paths, &blocked);
-    let mut content = format!(
-        "扫描摘要：{}\n最近对话：{}\n当前问题：{}",
-        data,
-        json!(report.context),
-        report.question
-    );
+    if !report.single && selection.is_empty() {
+        let root = tree.path_of(id);
+        for (path, change) in changes
+            .iter()
+            .map(|c| (tree.root_path.join(&c.rel_path), c))
+            .filter(|(p, _)| p.starts_with(&root))
+            .take(if report.chat { 2 } else { 4 })
+        {
+            add(path, change.now_bytes, "目录", Some(change.delta_bytes));
+        }
+    }
+    if report.chat {
+        // A follow-up should not walk the disk or resend the cleanup inventory.
+        for &node in targets.iter().take(5) {
+            let mut kids: Vec<_> = tree.nodes[node as usize]
+                .children
+                .iter()
+                .copied()
+                .filter(|&n| !tree.nodes[n as usize].is_pseudo() && vals.size[n as usize] > 0)
+                .collect();
+            let limit = if report.context.is_empty() { 5 } else { 3 };
+            let key = |&n: &u32| std::cmp::Reverse(vals.size[n as usize]);
+            if kids.len() > limit {
+                kids.select_nth_unstable_by_key(limit, key);
+                kids.truncate(limit);
+            }
+            kids.sort_unstable_by_key(key);
+            for n in kids {
+                add(
+                    tree.path_of(n),
+                    vals.size[n as usize],
+                    if tree.nodes[n as usize].is_dir() {
+                        "目录"
+                    } else {
+                        "文件"
+                    },
+                    None,
+                );
+            }
+        }
+    } else {
+        for &node in targets {
+            let rules = space_ai::rules::quick_scan_subtree(
+                tree,
+                vals,
+                node,
+                if report.single { 1 << 20 } else { 10 << 20 },
+            );
+            let limit = if selection.is_empty() { 6 } else { 1 };
+            for candidate in rules
+                .tier0
+                .iter()
+                .take(limit)
+                .chain(rules.tier1.iter().take(limit / 2))
+                .chain(rules.tier2.iter().take(limit / 2))
+            {
+                add(
+                    PathBuf::from(&candidate.path),
+                    candidate.bytes,
+                    "候选",
+                    None,
+                );
+            }
+            let top = if selection.is_empty() { 6 } else { 1 };
+            for (dir, size) in tree.top_largest_dirs(node, vals, 1, top) {
+                add(tree.path_of(dir), size, "目录", None);
+            }
+            for (file, size) in tree.top_largest_files(node, SizeMode::OnDisk, top) {
+                add(tree.path_of(file), size, "文件", None);
+            }
+        }
+    }
+    let mut data = json!({"项目":rows});
+    if selection.is_empty() {
+        data["文件数"] = json!(vals.files[id as usize]);
+        data["目录"] = json!(tree.nodes[id as usize].is_dir());
+    }
+    if !report.single
+        && id == tree.root
+        && tree.is_drive_root
+        && let Some(space) = tree.space
+    {
+        data["总量B"] = json!(space.total);
+        data["可用B"] = json!(space.avail);
+    }
+    if !report.context.is_empty() {
+        data["对话"] = json!(compact_history(&report.context));
+    }
+    let mut content = format!("{data}\n{}", report.question);
     if !prefs.share_paths
         && let Ok(home) = std::env::var("USERPROFILE")
         && !home.is_empty()
@@ -212,7 +329,11 @@ fn prepare(
             .replace(&home.replace('\\', "\\\\"), "[用户目录]");
     }
     Prompt {
-        system: system_prompt(report.single),
+        system: if report.chat {
+            CHAT_PROMPT.into()
+        } else {
+            system_prompt(report.single)
+        },
         content,
         paths,
     }
@@ -314,6 +435,18 @@ impl SpaceCleanerApp {
             self.request(id, r.single, r.question, Intent::Retry);
         }
     }
+    pub(crate) fn suggest_from_chat(&mut self) {
+        if let Some(target) = &self.analysis_target
+            && let Some(id) = target.node
+        {
+            self.request(
+                id,
+                target.single,
+                "按刚才的要求生成清理建议。".into(),
+                Intent::FromChat,
+            );
+        }
+    }
     pub(crate) fn request(&mut self, id: u32, single: bool, question: String, intent: Intent) {
         self.context_menu = None;
         self.show_inspector = true;
@@ -337,7 +470,7 @@ impl SpaceCleanerApp {
         let path = tree.path_of(id);
         let provider = &self.persisted.provider;
         let profile = format!("{}|{}", tariff(provider), provider.reasoning_effort.label());
-        let follow = matches!(intent, Intent::Ask { follow: true, .. });
+        let follow = matches!(intent, Intent::Ask { follow: true, .. } | Intent::FromChat);
         let prev = self.assistant.current.as_ref().filter(|_| {
             self.analysis_target.as_ref().and_then(|t| t.node) == Some(id)
                 && (follow || matches!(intent, Intent::Retry))
@@ -396,6 +529,8 @@ impl SpaceCleanerApp {
         };
         let only_safe = prev.map_or(goal > 0 && self.assistant.preference == 0, |r| r.only_safe);
         let report = Report {
+            chat: matches!(intent, Intent::Ask { .. })
+                || (matches!(intent, Intent::Retry) && prev.is_some_and(|r| r.chat)),
             path,
             single,
             question,
@@ -425,7 +560,18 @@ impl SpaceCleanerApp {
         let tx = self.async_tx.clone();
         let seq = self.analysis_id;
         let prefs = self.persisted.prefs.clone();
-        let changes = self.changes.clone();
+        let changes = if single || !selection.is_empty() {
+            Vec::new()
+        } else {
+            self.changes
+                .iter()
+                .filter(|c| {
+                    id == tree.root || tree.root_path.join(&c.rel_path).starts_with(&report.path)
+                })
+                .take(4)
+                .cloned()
+                .collect()
+        };
         std::thread::spawn(move || {
             let prompt = prepare(&tree, &vals, id, &report, changes, &prefs, &selection);
             if !cancel.stopped() {
@@ -554,7 +700,9 @@ impl SpaceCleanerApp {
                 r.answer = ans.summary_markdown;
                 r.time = now_unix_secs();
                 r.blocked = ans.blocked_redline_count;
-                r.hits = ans.suggestions;
+                if !r.chat {
+                    r.hits = ans.suggestions;
+                }
                 r.meta = format!(
                     "{} · {:.1}s · {}{}",
                     p.model,
@@ -583,6 +731,8 @@ impl SpaceCleanerApp {
                     .is_some_and(|t| t.node.is_none())
                 {
                     self.set_notice("上次扫描的报告已完成 · 只读");
+                } else if self.assistant.current.as_ref().is_some_and(|r| r.chat) {
+                    self.set_notice("AI 已回复");
                 } else {
                     self.set_notice(format!(
                         "分析完成 · {} 项通过低风险核验",
@@ -640,7 +790,8 @@ impl SpaceCleanerApp {
         if let (Some(id), Some(report)) = (
             self.analysis_target.as_ref().and_then(|t| t.node),
             &self.assistant.current,
-        ) {
+        ) && !report.chat
+        {
             self.ai_blocked_redlines = report.blocked;
             self.accept_suggestions(id, report.hits.clone());
         }
@@ -672,6 +823,57 @@ impl SpaceCleanerApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn followups_bound_automatic_context_without_truncating_the_question() {
+        use space_core::{model::NodeKind, scan::RawNode};
+        let make = |name: String, kind: NodeKind| RawNode {
+            name: name.into(),
+            kind,
+            alloc: 16 << 20,
+            apparent: 16 << 20,
+            mtime: 0,
+            ctime: 0,
+            atime: 0,
+            flags: 0,
+            children: vec![],
+        };
+        let mut root = make("example".into(), NodeKind::Dir);
+        for i in 0..30 {
+            let mut folder = make(format!("Application{i}"), NodeKind::Dir);
+            let mut child = make("CrashDumps".into(), NodeKind::Dir);
+            child
+                .children
+                .push(make(format!("report-{i}.dmp"), NodeKind::File));
+            folder.children.push(child);
+            root.children.push(folder);
+        }
+        let tree = Tree::from_scan(root, PathBuf::from(r"D:\example"));
+        let vals = tree.compute_values(SizeMode::OnDisk, &Filter::default(), false, false);
+        let mut report = Report {
+            chat: true,
+            question: "为什么会生成这些文件？".into(),
+            context: (1..=4)
+                .map(|i| (format!("问题{i}"), "之前的分析。".repeat(400)))
+                .collect(),
+            ..Default::default()
+        };
+        let prefs = Default::default();
+        let chat = prepare(&tree, &vals, tree.root, &report, vec![], &prefs, &[]);
+        assert!(!chat.system.contains("suggestions"));
+        assert!(chat.content.ends_with(&report.question));
+        assert!(chat.content.contains("问题4") && !chat.content.contains("问题2"));
+        assert!(chat.paths.len() <= 4);
+        assert!(chat.content.len() < 3000);
+        report.chat = false;
+        report.context.clear();
+        let diagnostic = prepare(&tree, &vals, tree.root, &report, vec![], &prefs, &[]);
+        assert!(diagnostic.system.contains("suggestions"));
+        assert!(diagnostic.content.len() < 3800);
+        assert!(diagnostic.paths.values().any(|p| p.ends_with("CrashDumps")));
+        for key in diagnostic.paths.keys() {
+            assert!(diagnostic.content.contains(key));
+        }
+    }
     #[test]
     fn private_prompt_resolves_only_sent_paths() {
         let mut data = json!([{"path":"D:\\Private\\CrashDumps"},{"path":"D:\\Other\\CrashDumps"},{"path":"D:\\Documents\\contracts"}]);
