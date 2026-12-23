@@ -40,6 +40,7 @@ jobs:
           cargo test --locked -p space-core -p space-ai 2>&1 | Tee-Object -FilePath test.log
           $rc = $LASTEXITCODE
           if ($rc -ne 0) {
+            Get-Content test.log | Where-Object { $_ -match '^test .* FAILED$|^error\[E\d+\]|^error:|^thread .*panicked at' } | Select-Object -Last 12 | ForEach-Object { Write-Output "::error::$_" }
             "### ❌ core & AI tests failed" >> $env:GITHUB_STEP_SUMMARY
             '```text' >> $env:GITHUB_STEP_SUMMARY
             Get-Content test.log -Tail 80 >> $env:GITHUB_STEP_SUMMARY
@@ -66,7 +67,14 @@ jobs:
           }
 
       - name: Test application interactions and cleanup policy
-        run: cargo test --locked --release -p space-app
+        shell: pwsh
+        run: |
+          cargo test --locked --release -p space-app 2>&1 | Tee-Object -FilePath app-test.log
+          $rc = $LASTEXITCODE
+          if ($rc -ne 0) {
+            Get-Content app-test.log | Where-Object { $_ -match '^test .* FAILED$|^error\[E\d+\]|^error:|^thread .*panicked at' } | Select-Object -Last 12 | ForEach-Object { Write-Output "::error::$_" }
+            exit $rc
+          }
 
       - name: Stage release binary
         shell: pwsh

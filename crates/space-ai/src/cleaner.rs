@@ -807,7 +807,12 @@ mod tests {
 
     #[test]
     fn backup_clean_and_restore_roundtrip() {
-        let base = std::env::temp_dir().join(format!("sc_cleaner_test_{}", std::process::id()));
+        // GitHub's Windows runners may expose TEMP as an 8.3 path (RUNNER~1).
+        // Give the test the same long absolute paths as a normal scanned tree.
+        let temp = fs::canonicalize(std::env::temp_dir()).unwrap();
+        #[cfg(windows)]
+        let temp = PathBuf::from(temp.to_str().unwrap().trim_start_matches(r"\\?\"));
+        let base = temp.join(format!("sc_cleaner_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let target_dir = base.join("sample_cache");
         let backup_dir = base.join("backup_001");
