@@ -1,7 +1,7 @@
 use crate::theme::{AppleTheme, ThemeMode};
 use crate::treemap::{TreemapRenderProps, TreemapState, treemap_canvas};
 use gpui::{
-    Context, MouseButton, MouseDownEvent, MouseMoveEvent, ScrollWheelEvent, SharedString, Window,
+    Context, MouseButton, MouseDownEvent, MouseMoveEvent, ScrollEvent, SharedString, Window,
     div, prelude::*, px,
 };
 use space_ai::context::build_ai_summary;
@@ -407,10 +407,9 @@ impl SpaceCleanerApp {
         cx.notify();
     }
 
-    fn handle_canvas_scroll(&mut self, ev: &ScrollWheelEvent, cx: &mut Context<Self>) {
+    fn handle_canvas_scroll(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) {
         let delta_y: f32 = match ev.delta {
             gpui::ScrollDelta::Lines(p) => p.y,
-            gpui::ScrollDelta::Pages(p) => p.y * 3.0,
             gpui::ScrollDelta::Pixels(p) => f32::from(p.y) / 20.0,
         };
         if delta_y < -0.2 {
@@ -1073,7 +1072,7 @@ impl SpaceCleanerApp {
                             this.handle_canvas_click(ev, cx);
                         }),
                     )
-                    .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| {
+                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
                         this.handle_canvas_scroll(ev, cx);
                     }))
                     .child(canvas_el)
