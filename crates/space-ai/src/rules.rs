@@ -411,7 +411,7 @@ mod tests {
             vec![
                 mk_dir(
                     "AppA",
-                    vec![mk_dir("Temp", vec![mk_file("a.tmp", 50 * 1024 * 1024)])],
+                    vec![mk_dir("Assets", vec![mk_file("video.bin", 50 * 1024 * 1024)])],
                 ),
                 mk_dir(
                     "AppB",
