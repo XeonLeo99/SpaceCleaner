@@ -1,3 +1,4 @@
+use crate::mft;
 use crate::model::{F_CLOUD_PLACEHOLDER, F_DENIED, F_HIDDEN, F_REPARSE, NodeKind};
 use rayon::prelude::*;
 use std::fs;
@@ -33,10 +34,23 @@ pub struct ScanResult {
     pub error: Option<String>,
     pub cancelled: bool,
     pub elapsed_ms: u64,
+    pub used_mft: bool,
 }
 
 pub fn scan_path(path: &Path, progress: Arc<ScanProgress>) -> ScanResult {
     let started = Instant::now();
+
+    // Fast path: elevated NTFS whole-drive scan via direct $MFT streaming.
+    if let Some(mft_root) = mft::try_scan_ntfs_mft(path, &progress) {
+        return ScanResult {
+            root: Some(mft_root),
+            error: None,
+            cancelled: progress.cancel.load(Relaxed),
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            used_mft: true,
+        };
+    }
+
     let md = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) => {
@@ -45,6 +59,7 @@ pub fn scan_path(path: &Path, progress: Arc<ScanProgress>) -> ScanResult {
                 error: Some(format!("无法访问 {}: {e}", path.display())),
                 cancelled: false,
                 elapsed_ms: started.elapsed().as_millis() as u64,
+                used_mft: false,
             };
         }
     };
@@ -54,6 +69,7 @@ pub fn scan_path(path: &Path, progress: Arc<ScanProgress>) -> ScanResult {
             error: Some(format!("{} 不是目录", path.display())),
             cancelled: false,
             elapsed_ms: started.elapsed().as_millis() as u64,
+            used_mft: false,
         };
     }
 
@@ -72,6 +88,7 @@ pub fn scan_path(path: &Path, progress: Arc<ScanProgress>) -> ScanResult {
                 error: Some(format!("创建扫描线程池失败: {e}")),
                 cancelled: false,
                 elapsed_ms: started.elapsed().as_millis() as u64,
+                used_mft: false,
             };
         }
     };
@@ -83,6 +100,7 @@ pub fn scan_path(path: &Path, progress: Arc<ScanProgress>) -> ScanResult {
         error: None,
         cancelled: progress.cancel.load(Relaxed),
         elapsed_ms: started.elapsed().as_millis() as u64,
+        used_mft: false,
     }
 }
 
@@ -126,7 +144,6 @@ fn scan_dir(progress: &ScanProgress, path: &Path, name: Box<str>, md: &fs::Metad
             continue;
         };
         let child_name: Box<str> = entry.file_name().to_string_lossy().into();
-        // DirEntry::metadata uses FindFirstFile/lstat data and does NOT follow symlinks.
         let Ok(emd) = entry.metadata() else {
             progress.errors.fetch_add(1, Relaxed);
             continue;
@@ -135,7 +152,6 @@ fn scan_dir(progress: &ScanProgress, path: &Path, name: Box<str>, md: &fs::Metad
         let cmeta = extract_meta(&child_path, &emd);
         let ft = emd.file_type();
 
-        // Never follow junctions or directory symlinks on Windows to prevent loops & double counts.
         if ft.is_symlink() || (cmeta.flags & F_REPARSE != 0 && ft.is_dir()) {
             node.children.push(RawNode {
                 name: child_name,

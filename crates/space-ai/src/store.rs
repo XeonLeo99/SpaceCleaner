@@ -1,0 +1,89 @@
+//! Atomic local config & usage persistence with Windows DPAPI API-key encryption.
+
+use crate::provider::{PROVIDER_PRESETS, ProviderConfig};
+use crate::quota::RequestRecord;
+use crate::secrets::{protect_secret, unprotect_secret};
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use space_core::elevation::app_data_dir;
+use std::fs;
+use std::path::PathBuf;
+
+const MAX_STORED_RECORDS: usize = 100;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PersistedConfig {
+    pub active_preset_idx: usize,
+    pub provider: ProviderConfig,
+    /// Always stored encrypted via Windows DPAPI (`dpapi:...`).
+    pub encrypted_api_key: String,
+    pub spent_total: f64,
+    pub recent_records: Vec<RequestRecord>,
+}
+
+impl Default for PersistedConfig {
+    fn default() -> Self {
+        let mut provider = ProviderConfig::from_preset(&PROVIDER_PRESETS[0]);
+        if provider.budget_limit.is_none() {
+            provider.budget_limit = Some(50.0);
+        }
+        Self {
+            active_preset_idx: 0,
+            provider,
+            encrypted_api_key: String::new(),
+            spent_total: 0.0,
+            recent_records: Vec::new(),
+        }
+    }
+}
+
+impl PersistedConfig {
+    pub fn decrypt_api_key(&self) -> String {
+        if self.encrypted_api_key.is_empty() {
+            return String::new();
+        }
+        unprotect_secret(&self.encrypted_api_key).unwrap_or_default()
+    }
+
+    pub fn set_api_key_plaintext(&mut self, plaintext: &str) -> Result<()> {
+        let trimmed = plaintext.trim();
+        if trimmed.is_empty() {
+            self.encrypted_api_key.clear();
+        } else {
+            self.encrypted_api_key = protect_secret(trimmed)?;
+        }
+        Ok(())
+    }
+
+    pub fn trim_records(&mut self) {
+        if self.recent_records.len() > MAX_STORED_RECORDS {
+            let drain_n = self.recent_records.len() - MAX_STORED_RECORDS;
+            self.recent_records.drain(0..drain_n);
+        }
+    }
+}
+
+pub fn config_path() -> PathBuf {
+    app_data_dir().join("config.json")
+}
+
+pub fn load_config() -> PersistedConfig {
+    let path = config_path();
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return PersistedConfig::default();
+    };
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+pub fn save_config(cfg: &PersistedConfig) -> Result<()> {
+    let path = config_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let data = serde_json::to_string_pretty(cfg)?;
+    fs::write(&tmp, data)?;
+    let _ = fs::remove_file(&path);
+    fs::rename(&tmp, &path)?;
+    Ok(())
+}

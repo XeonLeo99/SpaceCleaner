@@ -1,5 +1,6 @@
-use crate::rules::{QuickScanReport, check_hard_redline, quick_scan_tree};
+use crate::rules::{QuickScanReport, check_hard_redline, classify_path, quick_scan_tree};
 use serde::{Deserialize, Serialize};
+use space_core::history::FolderChange;
 use space_core::model::{FsSpace, SizeMode, Tree, Values};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -18,6 +19,7 @@ pub struct AiDiskSummary {
     pub quick_rules: QuickScanReport,
     pub top_dirs: Vec<SummaryEntry>,
     pub top_files: Vec<SummaryEntry>,
+    pub recent_growth: Vec<FolderChange>,
 }
 
 impl AiDiskSummary {
@@ -31,8 +33,18 @@ impl AiDiskSummary {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct NodeQuestionContext {
+    pub path: String,
+    pub is_dir: bool,
+    pub bytes: u64,
+    pub files: u64,
+    pub redline_reason: Option<String>,
+    pub rule_hint: Option<String>,
+    pub top_children: Vec<SummaryEntry>,
+}
+
 /// Builds a compact, token-budgeted disk summary directly from the in-memory Arena tree.
-/// Includes both largest directories and largest single files so GB-sized dumps/models are visible.
 pub fn build_ai_summary(
     tree: &Tree,
     vals: &Values,
@@ -40,6 +52,7 @@ pub fn build_ai_summary(
     min_rule_bytes: u64,
     max_dirs: usize,
     max_files: usize,
+    recent_growth: Vec<FolderChange>,
 ) -> AiDiskSummary {
     let quick_rules = quick_scan_tree(tree, vals, min_rule_bytes);
 
@@ -79,5 +92,46 @@ pub fn build_ai_summary(
         quick_rules,
         top_dirs,
         top_files,
+        recent_growth: recent_growth.into_iter().take(12).collect(),
+    }
+}
+
+/// Builds a minimal context (~200-400 tokens) for "Click -> Ask AI what this is / safe to delete?".
+pub fn build_node_question_context(tree: &Tree, vals: &Values, node_id: u32) -> NodeQuestionContext {
+    let node = &tree.nodes[node_id as usize];
+    let p = tree.path_of(node_id);
+    let redline_reason = check_hard_redline(&p).map(|s| s.to_string());
+    let rule_hint = classify_path(&p).map(|r| format!("{}（{}）", r.title, r.side_effect));
+
+    let mut kids: Vec<(u32, u64)> = node
+        .children
+        .iter()
+        .copied()
+        .map(|c| (c, vals.size[c as usize]))
+        .filter(|&(_, s)| s > 0)
+        .collect();
+    kids.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+    kids.truncate(10);
+
+    let top_children = kids
+        .into_iter()
+        .map(|(c, bytes)| {
+            let cp = tree.path_of(c);
+            SummaryEntry {
+                path: cp.to_string_lossy().into_owned(),
+                bytes,
+                redline: check_hard_redline(&cp).is_some(),
+            }
+        })
+        .collect();
+
+    NodeQuestionContext {
+        path: p.to_string_lossy().into_owned(),
+        is_dir: node.is_dir(),
+        bytes: vals.size[node_id as usize],
+        files: vals.files[node_id as usize],
+        redline_reason,
+        rule_hint,
+        top_children,
     }
 }

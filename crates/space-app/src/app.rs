@@ -1,18 +1,33 @@
 use crate::theme::{AppleTheme, ThemeMode};
-use crate::treemap::{TreemapRenderProps, TreemapState, treemap_canvas};
+use crate::treemap::TreemapState;
 use gpui::{
-    Context, MouseButton, MouseDownEvent, MouseMoveEvent, ScrollEvent, SharedString, Window,
-    div, prelude::*, px,
+    Context, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ScrollEvent,
+    Window, div, prelude::*, px,
 };
-use space_ai::context::build_ai_summary;
-use space_ai::provider::{PROVIDER_PRESETS, ProviderConfig};
-use space_ai::quota::{QuotaSource, QuotaTracker, TokenUsage};
-use space_ai::rules::{QuickScanReport, RiskTier, classify_path, quick_scan_tree};
+use space_ai::cleaner::{
+    BackupManifest, CleanupActionKind, CleanupBatchReport, CleanupJobItem, OfficialCmd,
+    delete_backup, detect_running_blockers, execute_cleanup_batch, list_backups, restore_backup,
+};
+use space_ai::client::{
+    AiAnalysisResult, RemoteBalanceResult, ask_about_node, diagnose_disk, query_remote_balance,
+};
+use space_ai::context::{build_ai_summary, build_node_question_context};
+use space_ai::provider::{Currency, PROVIDER_PRESETS, ProviderConfig};
+use space_ai::quota::{QuotaSource, QuotaTracker};
+use space_ai::rules::{QuickScanReport, RiskTier, quick_scan_tree};
+use space_ai::store::{PersistedConfig, load_config, save_config};
+use space_core::dupes::{
+    DupProgress, DuplicateGroup, collect_candidates, find_duplicates,
+};
+use space_core::elevation::{is_elevated, relaunch_as_admin};
 use space_core::filter::{Filter, PRESET_FILTERS};
+use space_core::history::{
+    FolderChange, capture_snapshot, compute_changes, list_snapshots, load_snapshot, save_snapshot,
+};
 use space_core::layout::{ItemKind, hit_test};
 use space_core::model::{
-    DriveInfo, SizeMode, Tree, Values, format_bytes, format_count, list_windows_drives,
-    now_unix_secs, open_in_explorer,
+    DriveInfo, SizeMode, Tree, Values, format_bytes, list_windows_drives, now_unix_secs,
+    open_in_explorer,
 };
 use space_core::scan::{ScanProgress, ScanResult, scan_path};
 use std::cell::RefCell;
@@ -25,21 +40,23 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum MainTab {
+pub(crate) enum MainTab {
     Treemap,
     Ranking,
-    QuickRules,
+    Changes,
+    Dupes,
+    Cleanup,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum DetailPreset {
+pub(crate) enum DetailPreset {
     Coarse,
     Balanced,
     Fine,
 }
 
 impl DetailPreset {
-    fn min_box(self) -> f32 {
+    pub(crate) fn min_box(self) -> f32 {
         match self {
             Self::Coarse => 22.0,
             Self::Balanced => 12.0,
@@ -47,7 +64,7 @@ impl DetailPreset {
         }
     }
 
-    fn max_depth(self) -> u32 {
+    pub(crate) fn max_depth(self) -> u32 {
         match self {
             Self::Coarse => 3,
             Self::Balanced => 4,
@@ -55,7 +72,7 @@ impl DetailPreset {
         }
     }
 
-    fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Coarse => "简洁",
             Self::Balanced => "均衡",
@@ -64,57 +81,139 @@ impl DetailPreset {
     }
 }
 
-struct ActiveScan {
-    target: PathBuf,
-    progress: Arc<ScanProgress>,
-    rx: Receiver<ScanResult>,
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ActiveField {
+    None,
+    Filter,
+    BaseUrl,
+    ApiKey,
+    Model,
+    Budget,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SelectableCleanupItem {
+    pub(crate) path: String,
+    pub(crate) bytes: u64,
+    pub(crate) tier: RiskTier,
+    pub(crate) title: String,
+    pub(crate) side_effect: String,
+    pub(crate) source: &'static str,
+    pub(crate) action: CleanupActionKind,
+    pub(crate) selected: bool,
+}
+
+pub(crate) struct ActiveScan {
+    pub(crate) target: PathBuf,
+    pub(crate) progress: Arc<ScanProgress>,
+    pub(crate) rx: Receiver<ScanResult>,
+}
+
+pub(crate) struct ActiveDupes {
+    pub(crate) progress: Arc<DupProgress>,
+    pub(crate) rx: Receiver<Vec<DuplicateGroup>>,
+}
+
+pub(crate) enum AsyncAiMsg {
+    NodeAnswer(Result<AiAnalysisResult, String>),
+    DiskDiagnosis(Result<AiAnalysisResult, String>),
+    Balance(Result<RemoteBalanceResult, String>),
+    CleanupDone(CleanupBatchReport),
 }
 
 pub struct SpaceCleanerApp {
-    theme_mode: ThemeMode,
-    drives: Vec<DriveInfo>,
-    tree: Option<Arc<Tree>>,
-    vals: Option<Arc<Values>>,
-    vals_ver: u64,
-    view_root: u32,
-    history_back: Vec<u32>,
-    expanded: Arc<HashSet<u32>>,
-    expanded_ver: u64,
-    hovered_node: Option<u32>,
-    selected_node: Option<u32>,
+    pub(crate) focus_handle: FocusHandle,
+    pub(crate) active_field: ActiveField,
+    pub(crate) theme_mode: ThemeMode,
+    pub(crate) elevated: bool,
+    pub(crate) last_used_mft: bool,
+    pub(crate) drives: Vec<DriveInfo>,
+    pub(crate) tree: Option<Arc<Tree>>,
+    pub(crate) vals: Option<Arc<Values>>,
+    pub(crate) vals_ver: u64,
+    pub(crate) view_root: u32,
+    pub(crate) history_back: Vec<u32>,
+    pub(crate) expanded: Arc<HashSet<u32>>,
+    pub(crate) expanded_ver: u64,
+    pub(crate) hovered_node: Option<u32>,
+    pub(crate) selected_node: Option<u32>,
     last_click: Option<(u32, std::time::Instant)>,
-    filter_idx: Option<usize>,
-    include_free: bool,
-    include_unknown: bool,
-    detail: DetailPreset,
-    tab: MainTab,
-    show_inspector: bool,
-    active_scan: Option<ActiveScan>,
-    status_notice: Option<String>,
-    quick_report: Option<QuickScanReport>,
-    treemap_state: Rc<RefCell<TreemapState>>,
-    // AI Provider & Powertools-inspired Quota Tracker
-    provider_idx: usize,
-    provider: ProviderConfig,
-    quota: QuotaTracker,
-    ai_preview_tokens: Option<u64>,
+    pub(crate) filter_input: String,
+    pub(crate) filter_idx: Option<usize>,
+    pub(crate) include_free: bool,
+    pub(crate) include_unknown: bool,
+    pub(crate) detail: DetailPreset,
+    pub(crate) tab: MainTab,
+    pub(crate) show_inspector: bool,
+    pub(crate) show_settings: bool,
+    pub(crate) active_scan: Option<ActiveScan>,
+    pub(crate) status_notice: Option<String>,
+    pub(crate) treemap_state: Rc<RefCell<TreemapState>>,
+
+    // Phase 2: History diff & Dupes
+    pub(crate) changes: Vec<FolderChange>,
+    pub(crate) prev_snapshot_time: Option<i64>,
+    pub(crate) dup_min_idx: usize,
+    pub(crate) active_dupes: Option<ActiveDupes>,
+    pub(crate) dup_groups: Vec<DuplicateGroup>,
+
+    // Phase 3: Persisted AI provider, DPAPI key, Quota & Responses
+    pub(crate) persisted: PersistedConfig,
+    pub(crate) api_key_draft: String,
+    pub(crate) base_url_draft: String,
+    pub(crate) model_draft: String,
+    pub(crate) budget_draft: String,
+    pub(crate) quota: QuotaTracker,
+    pub(crate) ai_preview_tokens: Option<u64>,
+    pub(crate) ai_busy: bool,
+    pub(crate) ai_reply_text: Option<String>,
+    pub(crate) ai_blocked_redlines: usize,
+    async_rx: Option<Receiver<AsyncAiMsg>>,
+
+    // Phase 4: Safe Cleanup & Backups
+    pub(crate) quick_report: Option<QuickScanReport>,
+    pub(crate) cleanup_items: Vec<SelectableCleanupItem>,
+    pub(crate) confirm_armed: bool,
+    pub(crate) cleanup_busy: bool,
+    pub(crate) running_blockers: Vec<String>,
+    pub(crate) last_cleanup_report: Option<CleanupBatchReport>,
+    pub(crate) backups: Vec<BackupManifest>,
 }
+
+pub(crate) const DUP_MIN_PRESETS: &[(u64, &str)] = &[
+    (1 << 20, "≥ 1 MB"),
+    (10 << 20, "≥ 10 MB"),
+    (100 << 20, "≥ 100 MB"),
+];
 
 impl SpaceCleanerApp {
     pub fn new(cx: &mut Context<Self>) -> Self {
+        let focus_handle = cx.focus_handle();
         let drives = list_windows_drives();
-        let default_preset = &PROVIDER_PRESETS[0]; // DeepSeek preset by default
-        let provider = ProviderConfig::from_preset(default_preset);
+        let elevated = is_elevated();
+        let persisted = load_config();
+        let api_key_draft = persisted.decrypt_api_key();
+        let base_url_draft = persisted.provider.base_url.clone();
+        let model_draft = persisted.provider.model.clone();
+        let budget_val = persisted.provider.budget_limit.unwrap_or(50.0);
+        let budget_draft = format!("{budget_val:.2}");
+
         let quota = QuotaTracker::new(
-            provider.currency,
+            persisted.provider.currency,
             QuotaSource::LocalBudget {
-                total_budget: 50.0,
-                spent_total: 0.0,
+                total_budget: budget_val,
+                spent_total: persisted.spent_total,
             },
         );
+        let running_blockers = detect_running_blockers();
+        let backups = list_backups();
 
         let mut app = Self {
+            focus_handle,
+            active_field: ActiveField::None,
             theme_mode: ThemeMode::Light,
+            elevated,
+            last_used_mft: false,
             drives,
             tree: None,
             vals: None,
@@ -126,46 +225,292 @@ impl SpaceCleanerApp {
             hovered_node: None,
             selected_node: None,
             last_click: None,
+            filter_input: String::new(),
             filter_idx: None,
             include_free: true,
             include_unknown: true,
             detail: DetailPreset::Balanced,
             tab: MainTab::Treemap,
             show_inspector: true,
+            show_settings: false,
             active_scan: None,
             status_notice: Some("选择左侧磁盘或快捷目录开始扫描".into()),
-            quick_report: None,
             treemap_state: Rc::new(RefCell::new(TreemapState::default())),
-            provider_idx: 0,
-            provider,
+            changes: Vec::new(),
+            prev_snapshot_time: None,
+            dup_min_idx: 1,
+            active_dupes: None,
+            dup_groups: Vec::new(),
+            persisted,
+            api_key_draft,
+            base_url_draft,
+            model_draft,
+            budget_draft,
             quota,
             ai_preview_tokens: None,
+            ai_busy: false,
+            ai_reply_text: None,
+            ai_blocked_redlines: 0,
+            async_rx: None,
+            quick_report: None,
+            cleanup_items: Vec::new(),
+            confirm_armed: false,
+            cleanup_busy: false,
+            running_blockers,
+            last_cleanup_report: None,
+            backups,
         };
 
-        // Start a light background poll loop to refresh scanning progress cleanly.
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
                 .timer(Duration::from_millis(80))
                 .await;
-            let keep_going = this.update(cx, |app, cx| {
-                if app.poll_scan() {
+            let keep = this.update(cx, |app, cx| {
+                if app.poll_background_tasks() {
                     cx.notify();
                 }
             });
-            if keep_going.is_err() {
+            if keep.is_err() {
                 break;
             }
         })
         .detach();
 
-        // Automatically scan current working directory on first launch for instant visual feedback.
         if let Ok(cwd) = std::env::current_dir() {
             app.start_scan(cwd);
         }
         app
     }
 
-    fn start_scan(&mut self, target: PathBuf) {
+    fn poll_background_tasks(&mut self) -> bool {
+        let mut changed = false;
+
+        if let Some(scan) = &self.active_scan {
+            match scan.rx.try_recv() {
+                Ok(result) => {
+                    let target = scan.target.clone();
+                    self.active_scan = None;
+                    self.last_used_mft = result.used_mft;
+                    if let Some(err) = result.error {
+                        self.status_notice = Some(err);
+                    } else if let Some(raw) = result.root {
+                        let tree = Arc::new(Tree::from_scan(raw, target.clone()));
+                        self.view_root = tree.root;
+                        self.history_back.clear();
+                        self.expanded = Arc::new(HashSet::new());
+                        self.expanded_ver += 1;
+                        self.hovered_node = None;
+                        self.selected_node = Some(tree.root);
+                        self.dup_groups.clear();
+                        self.tree = Some(tree);
+                        self.recompute_values();
+                        if !result.cancelled {
+                            self.update_history_snapshots(&target);
+                        }
+                        let mode_tag = if result.used_mft { "NTFS MFT" } else { "并行遍历" };
+                        self.status_notice = Some(if result.cancelled {
+                            format!("已中止扫描（耗时 {} ms）", result.elapsed_ms)
+                        } else {
+                            format!(
+                                "扫描完成（{mode_tag}）：{}（耗时 {:.2}s）",
+                                target.display(),
+                                result.elapsed_ms as f64 / 1000.0
+                            )
+                        });
+                    }
+                    changed = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    changed = true;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.active_scan = None;
+                    self.status_notice = Some("扫描线程意外退出".into());
+                    changed = true;
+                }
+            }
+        }
+
+        if let Some(dupes) = &self.active_dupes {
+            match dupes.rx.try_recv() {
+                Ok(groups) => {
+                    self.active_dupes = None;
+                    let total_wasted: u64 = groups.iter().map(|g| g.wasted_bytes()).sum();
+                    self.status_notice = Some(format!(
+                        "查重完成：发现 {} 组重复文件，可节省约 {}",
+                        groups.len(),
+                        format_bytes(total_wasted)
+                    ));
+                    self.dup_groups = groups;
+                    changed = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    changed = true;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.active_dupes = None;
+                    changed = true;
+                }
+            }
+        }
+
+        if let Some(rx) = &self.async_rx {
+            match rx.try_recv() {
+                Ok(msg) => {
+                    self.async_rx = None;
+                    self.handle_async_ai_msg(msg);
+                    changed = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.async_rx = None;
+                    self.ai_busy = false;
+                    self.cleanup_busy = false;
+                    changed = true;
+                }
+            }
+        }
+
+        changed
+    }
+
+    fn update_history_snapshots(&mut self, target: &PathBuf) {
+        let Some(tree) = &self.tree else { return };
+        let unfiltered = tree.compute_values(SizeMode::OnDisk, &Filter::default(), false, false);
+        let prev_list = list_snapshots(target);
+        if let Some(prev_entry) = prev_list.first() {
+            if let Ok(prev_snap) = load_snapshot(&prev_entry.file) {
+                self.changes = compute_changes(tree, &unfiltered, &prev_snap);
+                self.prev_snapshot_time = Some(prev_snap.time);
+            }
+        } else {
+            self.changes.clear();
+            self.prev_snapshot_time = None;
+        }
+        let now_snap = capture_snapshot(tree, &unfiltered, now_unix_secs(), self.elevated);
+        let _ = save_snapshot(target, &now_snap);
+        self.refresh_ai_preview_estimate();
+    }
+
+    fn handle_async_ai_msg(&mut self, msg: AsyncAiMsg) {
+        match msg {
+            AsyncAiMsg::NodeAnswer(res) => {
+                self.ai_busy = false;
+                match res {
+                    Ok(ans) => {
+                        self.record_usage("点选研判", ans.usage);
+                        self.ai_reply_text = Some(ans.summary_markdown);
+                        self.status_notice = Some("AI 单项研判已完成".into());
+                    }
+                    Err(e) => {
+                        self.ai_reply_text = Some(format!("请求失败：{e}"));
+                        self.status_notice = Some(format!("AI 请求失败：{e}"));
+                    }
+                }
+            }
+            AsyncAiMsg::DiskDiagnosis(res) => {
+                self.ai_busy = false;
+                match res {
+                    Ok(ans) => {
+                        self.record_usage("全盘诊断", ans.usage);
+                        self.ai_blocked_redlines = ans.blocked_redline_count;
+                        self.ai_reply_text = Some(ans.summary_markdown);
+                        // Merge sanitized AI suggestions into Cleanup checklist (dedup by path).
+                        for s in ans.suggestions {
+                            let exists = self
+                                .cleanup_items
+                                .iter()
+                                .any(|c| c.path.eq_ignore_ascii_case(&s.path));
+                            if !exists {
+                                let action = match s.action.as_str() {
+                                    "recycle" => CleanupActionKind::RecycleBin,
+                                    "pip_purge" => {
+                                        CleanupActionKind::Official(OfficialCmd::PipCachePurge)
+                                    }
+                                    "npm_clean" => {
+                                        CleanupActionKind::Official(OfficialCmd::NpmCacheClean)
+                                    }
+                                    "dism_cleanup" => CleanupActionKind::Official(
+                                        OfficialCmd::DismComponentCleanup,
+                                    ),
+                                    _ => CleanupActionKind::BackupAndClean,
+                                };
+                                self.cleanup_items.push(SelectableCleanupItem {
+                                    path: s.path,
+                                    bytes: 0,
+                                    tier: s.tier,
+                                    title: s.title,
+                                    side_effect: format!("{} · {}", s.reason, s.side_effect),
+                                    source: "AI 建议",
+                                    action,
+                                    selected: false,
+                                });
+                            }
+                        }
+                        self.tab = MainTab::Cleanup;
+                        self.status_notice = Some(format!(
+                            "AI 全盘诊断完成（红线已强制拦截 {} 条越界建议）",
+                            ans.blocked_redline_count
+                        ));
+                    }
+                    Err(e) => {
+                        self.ai_reply_text = Some(format!("全盘诊断失败：{e}"));
+                        self.status_notice = Some(format!("AI 诊断失败：{e}"));
+                    }
+                }
+            }
+            AsyncAiMsg::Balance(res) => {
+                self.ai_busy = false;
+                match res {
+                    Ok(bal) => {
+                        self.quota
+                            .update_remote_balance(bal.remaining, bal.total, now_unix_secs());
+                        self.status_notice = Some(format!(
+                            "{}：{:.2}",
+                            bal.note, bal.remaining
+                        ));
+                    }
+                    Err(e) => {
+                        self.status_notice = Some(e);
+                    }
+                }
+            }
+            AsyncAiMsg::CleanupDone(report) => {
+                self.cleanup_busy = false;
+                self.confirm_armed = false;
+                self.drives = list_windows_drives();
+                self.backups = list_backups();
+                self.running_blockers = report.running_blockers.clone();
+                let ok_n = report.outcomes.iter().filter(|o| o.ok).count();
+                self.status_notice = Some(format!(
+                    "清理完成：成功 {}/{} 项，实测释放 {}",
+                    ok_n,
+                    report.outcomes.len(),
+                    format_bytes(report.total_freed_bytes)
+                ));
+                self.last_cleanup_report = Some(report);
+            }
+        }
+    }
+
+    fn record_usage(&mut self, label: &str, usage: space_ai::quota::TokenUsage) {
+        let cost = self.quota.record_request(
+            self.persisted.provider.id.clone(),
+            self.persisted.provider.model.clone(),
+            label,
+            usage,
+            &self.persisted.provider.pricing,
+            now_unix_secs(),
+        );
+        self.persisted.spent_total += cost;
+        if let Some(last) = self.quota.records().last() {
+            self.persisted.recent_records.push(last.clone());
+            self.persisted.trim_records();
+        }
+        let _ = save_config(&self.persisted);
+    }
+
+    pub(crate) fn start_scan(&mut self, target: PathBuf) {
         if let Some(prev) = self.active_scan.take() {
             prev.progress.cancel.store(true, Relaxed);
         }
@@ -185,60 +530,55 @@ impl SpaceCleanerApp {
         self.status_notice = Some(format!("正在扫描 {} ...", target.display()));
     }
 
-    fn cancel_scan(&mut self) {
+    pub(crate) fn cancel_scan(&mut self) {
         if let Some(scan) = &self.active_scan {
             scan.progress.cancel.store(true, Relaxed);
             self.status_notice = Some("正在取消扫描...".into());
         }
     }
 
-    fn poll_scan(&mut self) -> bool {
-        let Some(scan) = &self.active_scan else {
-            return false;
-        };
-        match scan.rx.try_recv() {
-            Ok(result) => {
-                let target = scan.target.clone();
-                self.active_scan = None;
-                if let Some(err) = result.error {
-                    self.status_notice = Some(err);
-                } else if let Some(raw) = result.root {
-                    let tree = Arc::new(Tree::from_scan(raw, target.clone()));
-                    self.view_root = tree.root;
-                    self.history_back.clear();
-                    self.expanded = Arc::new(HashSet::new());
-                    self.expanded_ver += 1;
-                    self.hovered_node = None;
-                    self.selected_node = Some(tree.root);
-                    self.tree = Some(tree);
-                    self.recompute_values();
-                    let label = if result.cancelled {
-                        format!("已中止扫描（耗时 {} ms）", result.elapsed_ms)
-                    } else {
-                        format!(
-                            "扫描完成：{}（耗时 {:.2}s）",
-                            target.display(),
-                            result.elapsed_ms as f64 / 1000.0
-                        )
-                    };
-                    self.status_notice = Some(label);
-                }
-                true
+    pub(crate) fn trigger_uac_relaunch(&mut self) {
+        match relaunch_as_admin() {
+            Ok(()) => {
+                self.status_notice = Some("已请求管理员权限重启，请在新窗口中使用 MFT 极速扫描".into());
             }
-            Err(mpsc::TryRecvError::Empty) => true,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.active_scan = None;
-                self.status_notice = Some("扫描线程意外退出".into());
-                true
+            Err(e) => {
+                self.status_notice = Some(format!("提权请求未完成：{e}"));
             }
         }
     }
 
-    fn recompute_values(&mut self) {
+    pub(crate) fn start_dupes_scan(&mut self) {
         let Some(tree) = &self.tree else { return };
-        let filter = match self.filter_idx {
-            Some(i) => Filter::parse(PRESET_FILTERS[i].query, now_unix_secs()),
-            None => Filter::default(),
+        if let Some(prev) = self.active_dupes.take() {
+            prev.progress.cancel.store(true, Relaxed);
+        }
+        let min_bytes = DUP_MIN_PRESETS[self.dup_min_idx].0;
+        let cands = collect_candidates(tree, self.view_root, min_bytes);
+        let progress = Arc::new(DupProgress::default());
+        let p2 = progress.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let groups = find_duplicates(cands, p2);
+            let _ = tx.send(groups);
+        });
+        self.active_dupes = Some(ActiveDupes { progress, rx });
+        self.status_notice = Some("正在执行三阶段 xxh3 重复文件扫描...".into());
+    }
+
+    pub(crate) fn recompute_values(&mut self) {
+        let Some(tree) = &self.tree else { return };
+        let active_query = if !self.filter_input.trim().is_empty() {
+            self.filter_input.as_str()
+        } else if let Some(i) = self.filter_idx {
+            PRESET_FILTERS[i].query
+        } else {
+            ""
+        };
+        let filter = if active_query.is_empty() {
+            Filter::default()
+        } else {
+            Filter::parse(active_query, now_unix_secs())
         };
         let vals = Arc::new(tree.compute_values(
             SizeMode::OnDisk,
@@ -246,16 +586,57 @@ impl SpaceCleanerApp {
             self.include_free,
             self.include_unknown,
         ));
-        // Refresh local rule quick-scan report & estimated AI prompt tokens.
         let report = quick_scan_tree(tree, &vals, 10 * 1024 * 1024);
-        let summary = build_ai_summary(tree, &vals, self.view_root, 10 * 1024 * 1024, 25, 25);
-        self.ai_preview_tokens = Some(summary.estimated_prompt_tokens());
+        self.rebuild_cleanup_items_from_rules(&report);
         self.quick_report = Some(report);
         self.vals = Some(vals);
         self.vals_ver = self.vals_ver.wrapping_add(1);
+        self.refresh_ai_preview_estimate();
     }
 
-    fn navigate_to(&mut self, target: u32) {
+    fn rebuild_cleanup_items_from_rules(&mut self, report: &QuickScanReport) {
+        let mut items = Vec::new();
+        for c in report
+            .tier0
+            .iter()
+            .chain(report.tier1.iter())
+            .chain(report.tier2.iter())
+        {
+            let action = match c.tier {
+                RiskTier::Tier0Safe => CleanupActionKind::RecycleBin,
+                _ => CleanupActionKind::BackupAndClean,
+            };
+            items.push(SelectableCleanupItem {
+                path: c.path.clone(),
+                bytes: c.bytes,
+                tier: c.tier,
+                title: c.title.clone(),
+                side_effect: c.side_effect.clone(),
+                source: "本地规则",
+                action,
+                selected: false,
+            });
+        }
+        self.cleanup_items = items;
+        self.confirm_armed = false;
+    }
+
+    pub(crate) fn refresh_ai_preview_estimate(&mut self) {
+        if let (Some(tree), Some(vals)) = (&self.tree, &self.vals) {
+            let summary = build_ai_summary(
+                tree,
+                vals,
+                self.view_root,
+                10 * 1024 * 1024,
+                25,
+                25,
+                self.changes.clone(),
+            );
+            self.ai_preview_tokens = Some(summary.estimated_prompt_tokens());
+        }
+    }
+
+    pub(crate) fn navigate_to(&mut self, target: u32) {
         let Some(tree) = &self.tree else { return };
         if !tree.nodes[target as usize].is_dir() || target == self.view_root {
             return;
@@ -269,7 +650,7 @@ impl SpaceCleanerApp {
         self.refresh_ai_preview_estimate();
     }
 
-    fn navigate_up(&mut self) {
+    pub(crate) fn navigate_up(&mut self) {
         let Some(tree) = &self.tree else { return };
         let parent = tree.nodes[self.view_root as usize].parent;
         if parent != space_core::model::NONE {
@@ -277,7 +658,7 @@ impl SpaceCleanerApp {
         }
     }
 
-    fn navigate_back(&mut self) {
+    pub(crate) fn navigate_back(&mut self) {
         if let Some(prev) = self.history_back.pop() {
             self.view_root = prev;
             self.selected_node = Some(prev);
@@ -288,59 +669,312 @@ impl SpaceCleanerApp {
         }
     }
 
-    fn refresh_ai_preview_estimate(&mut self) {
-        if let (Some(tree), Some(vals)) = (&self.tree, &self.vals) {
-            let summary = build_ai_summary(tree, vals, self.view_root, 10 * 1024 * 1024, 25, 25);
-            self.ai_preview_tokens = Some(summary.estimated_prompt_tokens());
+    pub(crate) fn select_provider_preset(&mut self, idx: usize) {
+        if idx >= PROVIDER_PRESETS.len() {
+            return;
         }
-    }
-
-    fn cycle_provider(&mut self) {
-        self.provider_idx = (self.provider_idx + 1) % PROVIDER_PRESETS.len();
-        let preset = &PROVIDER_PRESETS[self.provider_idx];
-        self.provider = ProviderConfig::from_preset(preset);
-        let default_budget = if self.provider.currency == space_ai::provider::Currency::Cny {
+        let preset = &PROVIDER_PRESETS[idx];
+        self.persisted.active_preset_idx = idx;
+        self.persisted.provider = ProviderConfig::from_preset(preset);
+        self.base_url_draft = self.persisted.provider.base_url.clone();
+        self.model_draft = self.persisted.provider.model.clone();
+        let default_budget = if self.persisted.provider.currency == Currency::Cny {
             50.0
         } else {
             20.0
         };
+        self.budget_draft = format!("{default_budget:.2}");
+        self.persisted.provider.budget_limit = Some(default_budget);
         self.quota = QuotaTracker::new(
-            self.provider.currency,
+            self.persisted.provider.currency,
             QuotaSource::LocalBudget {
                 total_budget: default_budget,
-                spent_total: 0.0,
+                spent_total: self.persisted.spent_total,
             },
         );
     }
 
-    fn simulate_ai_estimate_check(&mut self) {
-        // Dry-run budget estimation using the real token count of current disk summary.
-        let est_in = self.ai_preview_tokens.unwrap_or(1_200);
-        let usage = TokenUsage {
-            input_tokens: est_in,
-            cache_read_tokens: est_in / 3,
-            output_tokens: 650,
-            reasoning_tokens: 0,
-            ttft_ms: Some(420),
-            duration_ms: Some(1_850),
-        };
-        let cost = self.quota.record_request(
-            self.provider.id.clone(),
-            self.provider.model.clone(),
-            "预估诊断开销（模拟）",
-            usage,
-            &self.provider.pricing,
-            now_unix_secs(),
-        );
-        self.status_notice = Some(format!(
-            "已记录本次预估消耗 {}{:.4}（约 {} tok）",
-            self.provider.currency.symbol(),
-            cost,
-            usage.total_tokens()
-        ));
+    pub(crate) fn save_provider_settings(&mut self) {
+        self.persisted.provider.base_url = self.base_url_draft.trim().to_string();
+        self.persisted.provider.model = self.model_draft.trim().to_string();
+        if let Ok(b) = self.budget_draft.trim().parse::<f64>() {
+            let clean = b.max(0.0);
+            self.persisted.provider.budget_limit = Some(clean);
+            self.quota.set_local_budget(clean, self.persisted.spent_total);
+        }
+        if let Err(e) = self.persisted.set_api_key_plaintext(&self.api_key_draft) {
+            self.status_notice = Some(format!("DPAPI 加密保存 API Key 失败：{e}"));
+            return;
+        }
+        match save_config(&self.persisted) {
+            Ok(()) => {
+                self.status_notice = Some("配置已通过 Windows DPAPI 加密保存".into());
+                self.active_field = ActiveField::None;
+            }
+            Err(e) => {
+                self.status_notice = Some(format!("写入配置文件失败：{e}"));
+            }
+        }
     }
 
-    fn handle_canvas_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+    pub(crate) fn trigger_balance_refresh(&mut self) {
+        if self.ai_busy {
+            return;
+        }
+        let provider = self.persisted.provider.clone();
+        let key = self.api_key_draft.clone();
+        let (tx, rx) = mpsc::channel();
+        self.ai_busy = true;
+        self.async_rx = Some(rx);
+        self.status_notice = Some("正在查询供应商实时余额...".into());
+        std::thread::spawn(move || {
+            let res = query_remote_balance(&provider, &key).map_err(|e| e.to_string());
+            let _ = tx.send(AsyncAiMsg::Balance(res));
+        });
+    }
+
+    pub(crate) fn trigger_ai_disk_diagnosis(&mut self) {
+        if self.ai_busy {
+            return;
+        }
+        let (Some(tree), Some(vals)) = (&self.tree, &self.vals) else {
+            self.status_notice = Some("请先完成磁盘扫描".into());
+            return;
+        };
+        let summary = build_ai_summary(
+            tree,
+            vals,
+            self.view_root,
+            10 * 1024 * 1024,
+            25,
+            25,
+            self.changes.clone(),
+        );
+        let provider = self.persisted.provider.clone();
+        let key = self.api_key_draft.clone();
+        let (tx, rx) = mpsc::channel();
+        self.ai_busy = true;
+        self.async_rx = Some(rx);
+        self.show_inspector = true;
+        self.status_notice = Some("正在调用 AI 进行全盘双层安全诊断...".into());
+        std::thread::spawn(move || {
+            let res = diagnose_disk(&provider, &key, &summary).map_err(|e| e.to_string());
+            let _ = tx.send(AsyncAiMsg::DiskDiagnosis(res));
+        });
+    }
+
+    pub(crate) fn trigger_ai_ask_selected(&mut self) {
+        if self.ai_busy {
+            return;
+        }
+        let (Some(tree), Some(vals), Some(id)) = (&self.tree, &self.vals, self.selected_node)
+        else {
+            self.status_notice = Some("请先在分布图中选中一个文件或目录".into());
+            return;
+        };
+        if tree.nodes[id as usize].is_pseudo() {
+            return;
+        }
+        let ctx = build_node_question_context(tree, vals, id);
+        let provider = self.persisted.provider.clone();
+        let key = self.api_key_draft.clone();
+        let (tx, rx) = mpsc::channel();
+        self.ai_busy = true;
+        self.async_rx = Some(rx);
+        self.status_notice = Some("正在询问 AI 该项用途与清理风险...".into());
+        std::thread::spawn(move || {
+            let res = ask_about_node(&provider, &key, &ctx).map_err(|e| e.to_string());
+            let _ = tx.send(AsyncAiMsg::NodeAnswer(res));
+        });
+    }
+
+    pub(crate) fn execute_selected_cleanup(&mut self) {
+        if self.cleanup_busy {
+            return;
+        }
+        let jobs: Vec<CleanupJobItem> = self
+            .cleanup_items
+            .iter()
+            .filter(|i| i.selected)
+            .map(|i| CleanupJobItem {
+                path: PathBuf::from(&i.path),
+                title: i.title.clone(),
+                estimated_bytes: i.bytes,
+                action: i.action,
+            })
+            .collect();
+        if jobs.is_empty() {
+            self.status_notice = Some("请先勾选至少一条待清理项".into());
+            return;
+        }
+        if !self.confirm_armed {
+            self.confirm_armed = true;
+            self.status_notice = Some(format!(
+                "请再次点击“确认执行”以清理已勾选的 {} 项（将遵守红线与备份策略）",
+                jobs.len()
+            ));
+            return;
+        }
+
+        let (tx, rx) = mpsc::channel();
+        self.cleanup_busy = true;
+        self.async_rx = Some(rx);
+        self.status_notice = Some("正在执行安全清理并计量真实释放空间...".into());
+        std::thread::spawn(move || {
+            let report = execute_cleanup_batch(&jobs);
+            let _ = tx.send(AsyncAiMsg::CleanupDone(report));
+        });
+    }
+
+    pub(crate) fn run_single_official_cmd(&mut self, cmd: OfficialCmd) {
+        if self.cleanup_busy {
+            return;
+        }
+        let job = CleanupJobItem {
+            path: PathBuf::from(r"C:\"),
+            title: cmd.label().to_string(),
+            estimated_bytes: 0,
+            action: CleanupActionKind::Official(cmd),
+        };
+        let (tx, rx) = mpsc::channel();
+        self.cleanup_busy = true;
+        self.async_rx = Some(rx);
+        self.status_notice = Some(format!("正在执行官方清理：{} ...", cmd.label()));
+        std::thread::spawn(move || {
+            let report = execute_cleanup_batch(&[job]);
+            let _ = tx.send(AsyncAiMsg::CleanupDone(report));
+        });
+    }
+
+    pub(crate) fn restore_backup_at(&mut self, idx: usize) {
+        let Some(manifest) = self.backups.get(idx).cloned() else {
+            return;
+        };
+        match restore_backup(&manifest) {
+            Ok(n) => {
+                self.status_notice = Some(format!("已回滚备份 {}（恢复 {} 项）", manifest.id, n));
+            }
+            Err(e) => {
+                self.status_notice = Some(format!("回滚失败：{e}"));
+            }
+        }
+    }
+
+    pub(crate) fn delete_backup_at(&mut self, idx: usize) {
+        let Some(manifest) = self.backups.get(idx).cloned() else {
+            return;
+        };
+        match delete_backup(&manifest) {
+            Ok(()) => {
+                self.backups = list_backups();
+                self.drives = list_windows_drives();
+                self.status_notice = Some(format!("已删除过期备份 {}", manifest.id));
+            }
+            Err(e) => {
+                self.status_notice = Some(format!("删除备份失败：{e}"));
+            }
+        }
+    }
+
+    pub(crate) fn focus_field(
+        &mut self,
+        field: ActiveField,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_field = field;
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn active_field_mut(&mut self) -> Option<&mut String> {
+        match self.active_field {
+            ActiveField::None => None,
+            ActiveField::Filter => Some(&mut self.filter_input),
+            ActiveField::BaseUrl => Some(&mut self.base_url_draft),
+            ActiveField::ApiKey => Some(&mut self.api_key_draft),
+            ActiveField::Model => Some(&mut self.model_draft),
+            ActiveField::Budget => Some(&mut self.budget_draft),
+        }
+    }
+
+    fn handle_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let ks = &ev.keystroke;
+        let key = ks.key.as_str();
+
+        if self.active_field == ActiveField::None {
+            if key == "backspace" || (ks.modifiers.alt && key == "up") {
+                self.navigate_up();
+                cx.notify();
+            } else if key == "escape" && self.show_settings {
+                self.show_settings = false;
+                cx.notify();
+            }
+            return;
+        }
+
+        if key == "escape" {
+            self.active_field = ActiveField::None;
+            cx.notify();
+            return;
+        }
+
+        if key == "enter" {
+            if self.active_field == ActiveField::Filter {
+                self.filter_idx = None;
+                self.recompute_values();
+            } else {
+                self.save_provider_settings();
+            }
+            cx.notify();
+            return;
+        }
+
+        if key == "backspace" {
+            if let Some(buf) = self.active_field_mut() {
+                if ks.modifiers.control {
+                    buf.clear();
+                } else {
+                    buf.pop();
+                }
+            }
+            cx.notify();
+            return;
+        }
+
+        if ks.modifiers.control && key.eq_ignore_ascii_case("v") {
+            if let Some(clip) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                let clean = clip.replace(['\r', '\n'], "").trim().to_string();
+                if let Some(buf) = self.active_field_mut() {
+                    buf.push_str(&clean);
+                }
+                cx.notify();
+            }
+            return;
+        }
+
+        if ks.modifiers.control && (key.eq_ignore_ascii_case("u") || key.eq_ignore_ascii_case("a"))
+        {
+            if let Some(buf) = self.active_field_mut() {
+                buf.clear();
+            }
+            cx.notify();
+            return;
+        }
+
+        if !ks.modifiers.control && !ks.modifiers.alt {
+            if let Some(ch) = ks.key_char.as_deref() {
+                if !ch.chars().any(|c| c.is_control()) {
+                    if let Some(buf) = self.active_field_mut() {
+                        buf.push_str(ch);
+                    }
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn handle_canvas_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
         let st = self.treemap_state.borrow();
         let lx: f32 = f32::from(ev.position.x) - st.origin_x;
         let ly: f32 = f32::from(ev.position.y) - st.origin_y;
@@ -351,7 +985,8 @@ impl SpaceCleanerApp {
         }
     }
 
-    fn handle_canvas_click(&mut self, ev: &MouseDownEvent, cx: &mut Context<Self>) {
+    pub(crate) fn handle_canvas_click(&mut self, ev: &MouseDownEvent, cx: &mut Context<Self>) {
+        self.active_field = ActiveField::None;
         let hit_item = {
             let st = self.treemap_state.borrow();
             let lx: f32 = f32::from(ev.position.x) - st.origin_x;
@@ -407,7 +1042,7 @@ impl SpaceCleanerApp {
         cx.notify();
     }
 
-    fn handle_canvas_scroll(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) {
+    pub(crate) fn handle_canvas_scroll(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) {
         let delta_y: f32 = match ev.delta {
             gpui::ScrollDelta::Lines(p) => p.y,
             gpui::ScrollDelta::Pixels(p) => f32::from(p.y) / 20.0,
@@ -422,1233 +1057,6 @@ impl SpaceCleanerApp {
             }
         }
     }
-
-    fn render_toolbar(&self, theme: AppleTheme, cx: &mut Context<Self>) -> impl IntoElement {
-        let quota_snap = self.quota.snapshot();
-        let health = theme.quota_health_color(quota_snap.remaining_ratio);
-        let can_back = !self.history_back.is_empty();
-        let can_up = self
-            .tree
-            .as_ref()
-            .map(|t| t.nodes[self.view_root as usize].parent != space_core::model::NONE)
-            .unwrap_or(false);
-
-        let crumbs = self
-            .tree
-            .as_ref()
-            .map(|t| t.breadcrumbs(self.view_root))
-            .unwrap_or_default();
-
-        div()
-            .w_full()
-            .h(px(52.0))
-            .px(px(14.0))
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(10.0))
-            .bg(theme.toolbar_bg)
-            .border_b_1()
-            .border_color(theme.border)
-            .child(
-                // Left: Brand + Navigation + Capsule Breadcrumbs
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .min_w_0()
-                    .flex_1()
-                    .child(
-                        div()
-                            .px(px(9.0))
-                            .py(px(4.0))
-                            .rounded(px(8.0))
-                            .bg(theme.accent_soft)
-                            .text_color(theme.accent)
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("SpaceCleaner"),
-                    )
-                    .child(
-                        div()
-                            .id("nav-back")
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .rounded(px(7.0))
-                            .bg(theme.card_muted)
-                            .text_sm()
-                            .text_color(if can_back {
-                                theme.text
-                            } else {
-                                theme.text_tertiary
-                            })
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.navigate_back();
-                                cx.notify();
-                            }))
-                            .child("←"),
-                    )
-                    .child(
-                        div()
-                            .id("nav-up")
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .rounded(px(7.0))
-                            .bg(theme.card_muted)
-                            .text_sm()
-                            .text_color(if can_up {
-                                theme.text
-                            } else {
-                                theme.text_tertiary
-                            })
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.navigate_up();
-                                cx.notify();
-                            }))
-                            .child("↑"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .overflow_hidden()
-                            .children(crumbs.into_iter().rev().take(4).rev().enumerate().map(
-                                |(idx, (id, label))| {
-                                    div()
-                                        .id(SharedString::from(format!("crumb-{idx}-{id}")))
-                                        .px(px(8.0))
-                                        .py(px(3.0))
-                                        .rounded(px(999.0))
-                                        .bg(theme.card_muted)
-                                        .text_xs()
-                                        .text_color(theme.text_secondary)
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.navigate_to(id);
-                                            cx.notify();
-                                        }))
-                                        .child(label)
-                                },
-                            )),
-                    ),
-            )
-            .child(
-                // Center: Apple Segmented Control
-                div()
-                    .p(px(3.0))
-                    .rounded(px(9.0))
-                    .bg(theme.card_muted)
-                    .flex()
-                    .items_center()
-                    .gap(px(2.0))
-                    .children([
-                        (MainTab::Treemap, "分布图"),
-                        (MainTab::Ranking, "大文件排行"),
-                        (MainTab::QuickRules, "安全快筛"),
-                    ].into_iter().map(|(tab, title)| {
-                        let active = self.tab == tab;
-                        div()
-                            .id(SharedString::from(format!("tab-{title}")))
-                            .px(px(10.0))
-                            .py(px(4.0))
-                            .rounded(px(7.0))
-                            .bg(if active { theme.card_bg } else { theme.card_muted })
-                            .text_xs()
-                            .font_weight(if active {
-                                gpui::FontWeight::SEMIBOLD
-                            } else {
-                                gpui::FontWeight::NORMAL
-                            })
-                            .text_color(if active {
-                                theme.text
-                            } else {
-                                theme.text_secondary
-                            })
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.tab = tab;
-                                cx.notify();
-                            }))
-                            .child(title)
-                    })),
-            )
-            .child(
-                // Right: Powertools-inspired Quota Pill + Theme Toggle
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .id("quota-pill")
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(999.0))
-                            .bg(theme.card_bg)
-                            .border_1()
-                            .border_color(theme.border_strong)
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_inspector = !this.show_inspector;
-                                cx.notify();
-                            }))
-                            .child(div().size(px(8.0)).rounded(px(999.0)).bg(health))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.text_secondary)
-                                    .child(format!("本次 {}", quota_snap.format_session_cost())),
-                            )
-                            .child(div().w(px(1.0)).h(px(12.0)).bg(theme.border_strong))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.text)
-                                    .child(format!("剩余 {}", quota_snap.format_remaining())),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("theme-toggle")
-                            .px(px(9.0))
-                            .py(px(5.0))
-                            .rounded(px(8.0))
-                            .bg(theme.card_muted)
-                            .text_xs()
-                            .text_color(theme.text_secondary)
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.theme_mode = match this.theme_mode {
-                                    ThemeMode::Light => ThemeMode::Dark,
-                                    ThemeMode::Dark => ThemeMode::Light,
-                                };
-                                cx.notify();
-                            }))
-                            .child(match self.theme_mode {
-                                ThemeMode::Light => "深色",
-                                ThemeMode::Dark => "浅色",
-                            }),
-                    ),
-            )
-    }
-
-    fn render_sidebar(&self, theme: AppleTheme, cx: &mut Context<Self>) -> impl IntoElement {
-        let user_profile = std::env::var("USERPROFILE").ok().map(PathBuf::from);
-        let cwd = std::env::current_dir().ok();
-
-        div()
-            .w(px(236.0))
-            .h_full()
-            .p(px(12.0))
-            .flex()
-            .flex_col()
-            .gap(px(14.0))
-            .bg(theme.sidebar_bg)
-            .border_r_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.text_tertiary)
-                            .child("本地磁盘"),
-                    )
-                    .children(self.drives.iter().enumerate().map(|(i, drv)| {
-                        let used_ratio = if drv.total > 0 {
-                            (drv.used as f32 / drv.total as f32).clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        };
-                        let bar_color = if used_ratio > 0.88 {
-                            theme.danger
-                        } else if used_ratio > 0.72 {
-                            theme.warning
-                        } else {
-                            theme.accent
-                        };
-                        let root = drv.root.clone();
-                        let title = if drv.label.is_empty() {
-                            format!("本地磁盘 ({}:)", drv.letter)
-                        } else {
-                            format!("{} ({}:)", drv.label, drv.letter)
-                        };
-                        div()
-                            .id(SharedString::from(format!("drive-{i}")))
-                            .p(px(10.0))
-                            .rounded(px(10.0))
-                            .bg(theme.card_bg)
-                            .border_1()
-                            .border_color(theme.border)
-                            .flex()
-                            .flex_col()
-                            .gap(px(5.0))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.start_scan(root.clone());
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(theme.text)
-                                            .child(title),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.text_tertiary)
-                                            .child(drv.fs_name.clone()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .h(px(5.0))
-                                    .rounded(px(999.0))
-                                    .bg(theme.card_muted)
-                                    .child(
-                                        div()
-                                            .h_full()
-                                            .w(px(192.0 * used_ratio))
-                                            .rounded(px(999.0))
-                                            .bg(bar_color),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.text_secondary)
-                                    .child(format!(
-                                        "可用 {} / 共 {}",
-                                        format_bytes(drv.avail),
-                                        format_bytes(drv.total)
-                                    )),
-                            )
-                    })),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.text_tertiary)
-                            .child("快捷扫描"),
-                    )
-                    .when_some(user_profile, |el, up| {
-                        el.child(
-                            div()
-                                .id("quick-user-home")
-                                .px(px(10.0))
-                                .py(px(7.0))
-                                .rounded(px(8.0))
-                                .bg(theme.card_bg)
-                                .border_1()
-                                .border_color(theme.border)
-                                .text_xs()
-                                .text_color(theme.text)
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.start_scan(up.clone());
-                                    cx.notify();
-                                }))
-                                .child("用户主目录 (%USERPROFILE%)"),
-                        )
-                    })
-                    .when_some(cwd, |el, dir| {
-                        el.child(
-                            div()
-                                .id("quick-cwd")
-                                .px(px(10.0))
-                                .py(px(7.0))
-                                .rounded(px(8.0))
-                                .bg(theme.card_bg)
-                                .border_1()
-                                .border_color(theme.border)
-                                .text_xs()
-                                .text_color(theme.text)
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.start_scan(dir.clone());
-                                    cx.notify();
-                                }))
-                                .child("当前工作目录"),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.text_tertiary)
-                            .child("视图细节"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(4.0))
-                            .children(
-                                [
-                                    DetailPreset::Coarse,
-                                    DetailPreset::Balanced,
-                                    DetailPreset::Fine,
-                                ]
-                                .into_iter()
-                                .map(|preset| {
-                                    let active = self.detail == preset;
-                                    div()
-                                        .id(SharedString::from(format!("detail-{}", preset.label())))
-                                        .flex_1()
-                                        .py(px(5.0))
-                                        .rounded(px(7.0))
-                                        .bg(if active {
-                                            theme.accent_soft
-                                        } else {
-                                            theme.card_bg
-                                        })
-                                        .border_1()
-                                        .border_color(if active {
-                                            theme.accent
-                                        } else {
-                                            theme.border
-                                        })
-                                        .flex()
-                                        .justify_center()
-                                        .text_xs()
-                                        .text_color(if active {
-                                            theme.accent
-                                        } else {
-                                            theme.text_secondary
-                                        })
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.detail = preset;
-                                            cx.notify();
-                                        }))
-                                        .child(preset.label())
-                                }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("toggle-free")
-                            .px(px(10.0))
-                            .py(px(6.0))
-                            .rounded(px(8.0))
-                            .bg(theme.card_bg)
-                            .border_1()
-                            .border_color(theme.border)
-                            .flex()
-                            .justify_between()
-                            .text_xs()
-                            .text_color(theme.text_secondary)
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.include_free = !this.include_free;
-                                this.recompute_values();
-                                cx.notify();
-                            }))
-                            .child("显示可用空间")
-                            .child(if self.include_free { "开" } else { "关" }),
-                    ),
-            )
-    }
-
-    fn render_filter_strip(&self, theme: AppleTheme, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .w_full()
-            .px(px(12.0))
-            .py(px(8.0))
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .bg(theme.window_bg)
-            .border_b_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .id("filter-all")
-                    .px(px(10.0))
-                    .py(px(4.0))
-                    .rounded(px(999.0))
-                    .bg(if self.filter_idx.is_none() {
-                        theme.accent
-                    } else {
-                        theme.card_muted
-                    })
-                    .text_xs()
-                    .text_color(if self.filter_idx.is_none() {
-                        gpui::rgb(0xffffff)
-                    } else {
-                        theme.text_secondary
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.filter_idx = None;
-                        this.recompute_values();
-                        cx.notify();
-                    }))
-                    .child("全部"),
-            )
-            .children(PRESET_FILTERS.iter().enumerate().map(|(idx, preset)| {
-                let active = self.filter_idx == Some(idx);
-                div()
-                    .id(SharedString::from(format!("preset-{idx}")))
-                    .px(px(10.0))
-                    .py(px(4.0))
-                    .rounded(px(999.0))
-                    .bg(if active {
-                        theme.accent
-                    } else {
-                        theme.card_muted
-                    })
-                    .text_xs()
-                    .text_color(if active {
-                        gpui::rgb(0xffffff)
-                    } else {
-                        theme.text_secondary
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.filter_idx = Some(idx);
-                        this.recompute_values();
-                        cx.notify();
-                    }))
-                    .child(preset.label)
-            }))
-    }
-
-    fn render_main_stage(&self, theme: AppleTheme, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(scan) = &self.active_scan {
-            let files = scan.progress.files.load(Relaxed);
-            let dirs = scan.progress.dirs.load(Relaxed);
-            let bytes = scan.progress.bytes.load(Relaxed);
-            let current = scan
-                .progress
-                .current_path
-                .lock()
-                .map(|s| s.clone())
-                .unwrap_or_default();
-            return div()
-                .flex_1()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(theme.window_bg)
-                .child(
-                    div()
-                        .w(px(460.0))
-                        .p(px(24.0))
-                        .rounded(px(16.0))
-                        .bg(theme.card_bg)
-                        .border_1()
-                        .border_color(theme.border_strong)
-                        .flex()
-                        .flex_col()
-                        .gap(px(12.0))
-                        .child(
-                            div()
-                                .text_base()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme.text)
-                                .child(format!("正在扫描 {}", scan.target.display())),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(theme.text_secondary)
-                                .child(format!(
-                                    "已发现 {} 个文件 · {} 个目录 · {}",
-                                    format_count(files),
-                                    format_count(dirs),
-                                    format_bytes(bytes)
-                                )),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.text_tertiary)
-                                .overflow_hidden()
-                                .child(current),
-                        )
-                        .child(
-                            div()
-                                .id("cancel-scan")
-                                .w(px(92.0))
-                                .py(px(6.0))
-                                .rounded(px(8.0))
-                                .bg(theme.danger_soft)
-                                .flex()
-                                .justify_center()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme.danger)
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.cancel_scan();
-                                    cx.notify();
-                                }))
-                                .child("停止扫描"),
-                        ),
-                )
-                .into_any_element();
-        }
-
-        let (Some(tree), Some(vals)) = (&self.tree, &self.vals) else {
-            return div()
-                .flex_1()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_sm()
-                .text_color(theme.text_secondary)
-                .child("请选择左侧磁盘或目录开始分析")
-                .into_any_element();
-        };
-
-        match self.tab {
-            MainTab::Treemap => {
-                let canvas_el = treemap_canvas(TreemapRenderProps {
-                    tree: tree.clone(),
-                    vals: vals.clone(),
-                    view_root: self.view_root,
-                    max_depth: self.detail.max_depth(),
-                    min_box: self.detail.min_box(),
-                    vals_ver: self.vals_ver,
-                    expanded: self.expanded.clone(),
-                    expanded_ver: self.expanded_ver,
-                    hovered: self.hovered_node,
-                    selected: self.selected_node,
-                    theme,
-                    state: self.treemap_state.clone(),
-                });
-
-                div()
-                    .id("treemap-container")
-                    .flex_1()
-                    .size_full()
-                    .p(px(10.0))
-                    .bg(theme.window_bg)
-                    .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                        this.handle_canvas_move(ev, cx);
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                            this.handle_canvas_click(ev, cx);
-                        }),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                            this.handle_canvas_click(ev, cx);
-                        }),
-                    )
-                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
-                        this.handle_canvas_scroll(ev, cx);
-                    }))
-                    .child(canvas_el)
-                    .into_any_element()
-            }
-            MainTab::Ranking => {
-                let top_files = tree.top_largest_files(self.view_root, SizeMode::OnDisk, 20);
-                let total = vals.size[self.view_root as usize].max(1);
-                div()
-                    .flex_1()
-                    .size_full()
-                    .p(px(16.0))
-                    .bg(theme.window_bg)
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(theme.text)
-                            .child("当前范围最大单文件（Top 20，防止巨型转储/模型隐身）"),
-                    )
-                    .children(top_files.into_iter().enumerate().map(|(idx, (id, bytes))| {
-                        let path = tree.path_of(id);
-                        let pct = (bytes as f64 / total as f64) * 100.0;
-                        let rule = classify_path(&path);
-                        let badge = rule.as_ref().map(|r| (r.tier, r.title));
-                        div()
-                            .id(SharedString::from(format!("rank-{idx}-{id}")))
-                            .px(px(12.0))
-                            .py(px(8.0))
-                            .rounded(px(10.0))
-                            .bg(theme.card_muted)
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(10.0))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.selected_node = Some(id);
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(theme.text)
-                                            .child(tree.nodes[id as usize].name.to_string()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.text_tertiary)
-                                            .overflow_hidden()
-                                            .child(path.to_string_lossy().into_owned()),
-                                    ),
-                            )
-                            .when_some(badge, |el, (tier, title)| {
-                                let (bg, fg) = match tier {
-                                    RiskTier::Redline => (theme.danger_soft, theme.danger),
-                                    RiskTier::Tier0Safe => (theme.success_soft, theme.success),
-                                    RiskTier::Tier1Caution => (theme.warning_soft, theme.warning),
-                                    RiskTier::Tier2Confirm => (theme.accent_soft, theme.accent),
-                                };
-                                el.child(
-                                    div()
-                                        .px(px(7.0))
-                                        .py(px(2.0))
-                                        .rounded(px(999.0))
-                                        .bg(bg)
-                                        .text_xs()
-                                        .text_color(fg)
-                                        .child(title),
-                                )
-                            })
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.text)
-                                    .child(format!("{} ({pct:.1}%)", format_bytes(bytes))),
-                            )
-                    }))
-                    .into_any_element()
-            }
-            MainTab::QuickRules => {
-                let report = self.quick_report.clone().unwrap_or_default();
-                let total_rec = report.total_reclaimable_bytes();
-                let mut rows = Vec::new();
-                rows.extend(report.tier0.into_iter().take(8));
-                rows.extend(report.tier1.into_iter().take(6));
-                rows.extend(report.tier2.into_iter().take(6));
-
-                div()
-                    .flex_1()
-                    .size_full()
-                    .p(px(16.0))
-                    .bg(theme.window_bg)
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(
-                        div()
-                            .p(px(12.0))
-                            .rounded(px(12.0))
-                            .bg(theme.card_muted)
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.text)
-                                    .child(format!(
-                                        "本地规则初筛（零 Token）：可评估约 {}",
-                                        format_bytes(total_rec)
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .px(px(9.0))
-                                    .py(px(3.0))
-                                    .rounded(px(999.0))
-                                    .bg(theme.danger_soft)
-                                    .text_xs()
-                                    .text_color(theme.danger)
-                                    .child(format!(
-                                        "安全红线已保护 {} 处关键目录",
-                                        report.protected_redline_count
-                                    )),
-                            ),
-                    )
-                    .when(rows.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .p(px(20.0))
-                                .text_xs()
-                                .text_color(theme.text_secondary)
-                                .child("当前范围内未命中 >=10MB 的常见缓存/转储规则；可扫整盘或结合 AI 逐案研判。"),
-                        )
-                    })
-                    .children(rows.into_iter().enumerate().map(|(idx, cand)| {
-                        let (tier_label, bg, fg) = match cand.tier {
-                            RiskTier::Tier0Safe => ("Tier 0 安全缓存", theme.success_soft, theme.success),
-                            RiskTier::Tier1Caution => ("Tier 1 低风险", theme.warning_soft, theme.warning),
-                            RiskTier::Tier2Confirm => ("Tier 2 需确认", theme.accent_soft, theme.accent),
-                            RiskTier::Redline => ("安全红线", theme.danger_soft, theme.danger),
-                        };
-                        div()
-                            .id(SharedString::from(format!("rule-{idx}")))
-                            .p(px(10.0))
-                            .rounded(px(10.0))
-                            .bg(theme.card_muted)
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(8.0))
-                                            .child(
-                                                div()
-                                                    .px(px(7.0))
-                                                    .py(px(2.0))
-                                                    .rounded(px(999.0))
-                                                    .bg(bg)
-                                                    .text_xs()
-                                                    .text_color(fg)
-                                                    .child(tier_label),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_xs()
-                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .text_color(theme.text)
-                                                    .child(cand.title),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(theme.text)
-                                            .child(format_bytes(cand.bytes)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.text_tertiary)
-                                    .child(cand.path),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.text_secondary)
-                                    .child(format!(
-                                        "副作用：{} · 建议：{}",
-                                        cand.side_effect, cand.recommended_action
-                                    )),
-                            )
-                    }))
-                    .into_any_element()
-            }
-        }
-    }
-
-    fn render_inspector(&self, theme: AppleTheme, cx: &mut Context<Self>) -> impl IntoElement {
-        let snap = self.quota.snapshot();
-        let health = theme.quota_health_color(snap.remaining_ratio);
-        let ratio = snap.remaining_ratio.unwrap_or(0.0);
-
-        let selected_card = if let (Some(tree), Some(vals), Some(id)) =
-            (&self.tree, &self.vals, self.selected_node)
-        {
-            let node = &tree.nodes[id as usize];
-            let path = tree.path_of(id);
-            let size = vals.size[id as usize];
-            let files = vals.files[id as usize];
-            let total = vals.size[self.view_root as usize].max(1);
-            let pct = (size as f64 / total as f64) * 100.0;
-            let rule = if node.is_pseudo() {
-                None
-            } else {
-                classify_path(&path)
-            };
-            let open_path = path.clone();
-
-            div()
-                .p(px(12.0))
-                .rounded(px(12.0))
-                .bg(theme.card_bg)
-                .border_1()
-                .border_color(theme.border)
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.text_tertiary)
-                        .child("选中项检查器"),
-                )
-                .child(
-                    div()
-                        .text_sm()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.text)
-                        .child(node.name.to_string()),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.text_secondary)
-                        .child(format!(
-                            "占用 {}（{pct:.1}%）· {} 个文件",
-                            format_bytes(size),
-                            format_count(files)
-                        )),
-                )
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.text_tertiary)
-                        .child(path.to_string_lossy().into_owned()),
-                )
-                .when_some(rule, |el, r| {
-                    let (bg, fg) = match r.tier {
-                        RiskTier::Redline => (theme.danger_soft, theme.danger),
-                        RiskTier::Tier0Safe => (theme.success_soft, theme.success),
-                        RiskTier::Tier1Caution => (theme.warning_soft, theme.warning),
-                        RiskTier::Tier2Confirm => (theme.accent_soft, theme.accent),
-                    };
-                    el.child(
-                        div()
-                            .p(px(8.0))
-                            .rounded(px(8.0))
-                            .bg(bg)
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.0))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(fg)
-                                    .child(r.title),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.text_secondary)
-                                    .child(r.side_effect),
-                            ),
-                    )
-                })
-                .when(!node.is_pseudo(), |el| {
-                    el.child(
-                        div()
-                            .id("open-explorer")
-                            .py(px(6.0))
-                            .rounded(px(8.0))
-                            .bg(theme.card_muted)
-                            .flex()
-                            .justify_center()
-                            .text_xs()
-                            .text_color(theme.text)
-                            .cursor_pointer()
-                            .on_click(move |_, _, _| {
-                                let _ = open_in_explorer(&open_path);
-                            })
-                            .child("在资源管理器中定位"),
-                    )
-                })
-                .into_any_element()
-        } else {
-            div()
-                .p(px(12.0))
-                .rounded(px(12.0))
-                .bg(theme.card_bg)
-                .border_1()
-                .border_color(theme.border)
-                .text_xs()
-                .text_color(theme.text_secondary)
-                .child("点击左侧 Treemap 方块查看详情")
-                .into_any_element()
-        };
-
-        div()
-            .w(px(304.0))
-            .h_full()
-            .p(px(12.0))
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .bg(theme.sidebar_bg)
-            .border_l_1()
-            .border_color(theme.border)
-            .child(
-                // Powertools-inspired Quota & Usage Card
-                div()
-                    .p(px(12.0))
-                    .rounded(px(12.0))
-                    .bg(theme.card_bg)
-                    .border_1()
-                    .border_color(theme.border)
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.text_tertiary)
-                                    .child("AI 额度与本次消耗"),
-                            )
-                            .child(
-                                div()
-                                    .px(px(7.0))
-                                    .py(px(2.0))
-                                    .rounded(px(999.0))
-                                    .bg(theme.card_muted)
-                                    .text_xs()
-                                    .text_color(theme.text_secondary)
-                                    .child(snap.source_label),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .p(px(9.0))
-                                    .rounded(px(9.0))
-                                    .bg(theme.card_muted)
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.text_secondary)
-                                            .child("本次使用额度"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_base()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(theme.text)
-                                            .child(snap.format_session_cost()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.text_tertiary)
-                                            .child(format!(
-                                                "{} · {} 次",
-                                                snap.format_session_tokens(),
-                                                snap.session_requests
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .p(px(9.0))
-                                    .rounded(px(9.0))
-                                    .bg(theme.card_muted)
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.text_secondary)
-                                            .child("剩余额度"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_base()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(health)
-                                            .child(snap.format_remaining()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.text_tertiary)
-                                            .child(match snap.cache_hit_percent {
-                                                Some(p) => format!("缓存命中 {p:.0}%"),
-                                                None => "缓存命中 --".to_string(),
-                                            }),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(6.0))
-                            .rounded(px(999.0))
-                            .bg(theme.card_muted)
-                            .child(
-                                div()
-                                    .h_full()
-                                    .w(px(252.0 * ratio))
-                                    .rounded(px(999.0))
-                                    .bg(health),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("switch-provider")
-                            .px(px(9.0))
-                            .py(px(6.0))
-                            .rounded(px(8.0))
-                            .bg(theme.card_muted)
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.cycle_provider();
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(theme.text)
-                                    .child(format!("{} · {}", self.provider.name, self.provider.model)),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.accent)
-                                    .child("切换 ↻"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.text_tertiary)
-                            .child(format!(
-                                "协议：{} · 当前摘要约 {} tok",
-                                self.provider.protocol.display_name(),
-                                self.ai_preview_tokens.unwrap_or(0)
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id("simulate-cost")
-                            .py(px(7.0))
-                            .rounded(px(8.0))
-                            .bg(theme.accent)
-                            .flex()
-                            .justify_center()
-                            .text_xs()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(gpui::rgb(0xffffff))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.simulate_ai_estimate_check();
-                                cx.notify();
-                            }))
-                            .child("预估本次 AI 诊断消耗（模拟记账）"),
-                    ),
-            )
-            .child(selected_card)
-    }
-
-    fn render_status_bar(&self, theme: AppleTheme) -> impl IntoElement {
-        let hover_text = if let (Some(tree), Some(vals), Some(id)) =
-            (&self.tree, &self.vals, self.hovered_node)
-        {
-            let p = tree.path_of(id);
-            let s = vals.size[id as usize];
-            let total = vals.size[self.view_root as usize].max(1);
-            format!(
-                "{}  ·  {} ({:.1}%)",
-                p.display(),
-                format_bytes(s),
-                (s as f64 / total as f64) * 100.0
-            )
-        } else {
-            self.status_notice
-                .clone()
-                .unwrap_or_else(|| "双击目录钻入 · 滚轮缩放层级 · 右键在资源管理器中定位".into())
-        };
-
-        div()
-            .w_full()
-            .h(px(28.0))
-            .px(px(14.0))
-            .flex()
-            .items_center()
-            .justify_between()
-            .bg(theme.toolbar_bg)
-            .border_t_1()
-            .border_color(theme.border)
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.text_secondary)
-                    .overflow_hidden()
-                    .child(hover_text),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.text_tertiary)
-                    .child("单击选中/展开 · 双击进入 · 右键定位"),
-            )
-    }
 }
 
 impl Render for SpaceCleanerApp {
@@ -1656,6 +1064,9 @@ impl Render for SpaceCleanerApp {
         let theme = AppleTheme::from_mode(self.theme_mode);
 
         div()
+            .id("spacecleaner-root")
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_key_down))
             .size_full()
             .flex()
             .flex_col()
@@ -1679,6 +1090,9 @@ impl Render for SpaceCleanerApp {
                             .flex()
                             .flex_col()
                             .child(self.render_filter_strip(theme, cx))
+                            .when(self.show_settings, |el| {
+                                el.child(self.render_settings_banner(theme, cx))
+                            })
                             .child(self.render_main_stage(theme, cx)),
                     )
                     .when(self.show_inspector, |el| {

@@ -3,6 +3,7 @@
 mod app;
 mod theme;
 mod treemap;
+mod views;
 
 use app::SpaceCleanerApp;
 use gpui::{App, Bounds, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size};
@@ -10,7 +11,7 @@ use gpui_platform::application;
 
 fn main() {
     application().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
+        let bounds = Bounds::centered(None, size(px(1340.0), px(840.0)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
