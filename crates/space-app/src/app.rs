@@ -314,7 +314,10 @@ impl SpaceCleanerApp {
             if !persisted.provider.model.trim().is_empty() {
                 models.push(persisted.provider.model.clone());
             }
-            if let Some(preset) = PROVIDER_PRESETS.get(persisted.active_preset_idx) {
+            if let Some(preset) = PROVIDER_PRESETS
+                .iter()
+                .find(|p| p.id == persisted.provider.id)
+            {
                 for &m in preset.models {
                     if !models.iter().any(|x| x == m) {
                         models.push(m.to_string());

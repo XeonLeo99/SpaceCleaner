@@ -3,8 +3,13 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct TokenUsage {
+    /// Non-cached input, excluding both cache reads and writes.
     pub input_tokens: u64,
     pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
+    #[serde(default)]
+    pub estimated: bool,
     pub output_tokens: u64,
     pub reasoning_tokens: u64,
     pub ttft_ms: Option<u64>,
@@ -12,14 +17,17 @@ pub struct TokenUsage {
 }
 
 impl TokenUsage {
-    pub fn total_tokens(&self) -> u64 {
+    pub fn total_input(&self) -> u64 {
         self.input_tokens
             .saturating_add(self.cache_read_tokens)
-            .saturating_add(self.output_tokens)
+            .saturating_add(self.cache_write_tokens)
+    }
+    pub fn total_tokens(&self) -> u64 {
+        self.total_input().saturating_add(self.output_tokens)
     }
 
     pub fn cache_hit_percent(&self) -> Option<f64> {
-        let total_in = self.input_tokens.saturating_add(self.cache_read_tokens);
+        let total_in = self.total_input();
         if total_in == 0 {
             return None;
         }
@@ -35,11 +43,16 @@ impl TokenUsage {
         Some(self.output_tokens as f64 / (decode_ms as f64 / 1000.0))
     }
 
-    pub fn estimate_cost(&self, pricing: &ModelPricing) -> f64 {
+    pub fn estimate_cost(&self, pricing: &ModelPricing) -> Option<f64> {
+        if !pricing.enabled || self.estimated || self.cache_write_tokens > 0 {
+            return None;
+        }
         const MILLION: f64 = 1_000_000.0;
-        (self.input_tokens as f64 / MILLION) * pricing.input_per_million
-            + (self.cache_read_tokens as f64 / MILLION) * pricing.cache_read_per_million
-            + (self.output_tokens as f64 / MILLION) * pricing.output_per_million
+        Some(
+            (self.input_tokens as f64 / MILLION) * pricing.input_per_million
+                + (self.cache_read_tokens as f64 / MILLION) * pricing.cache_read_per_million
+                + (self.output_tokens as f64 / MILLION) * pricing.output_per_million,
+        )
     }
 }
 
@@ -50,13 +63,13 @@ pub struct RequestRecord {
     pub model: String,
     pub label: String,
     pub usage: TokenUsage,
-    pub estimated_cost: f64,
+    pub estimated_cost: Option<f64>,
     pub currency: Currency,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum QuotaSource {
-    /// Balance queried directly from provider API (e.g. DeepSeek, OpenRouter, SiliconFlow).
+    /// Last balance returned by the provider, independent of local estimates.
     RemoteBalance {
         remaining: f64,
         total: Option<f64>,
@@ -74,6 +87,8 @@ pub enum QuotaSource {
 pub struct QuotaSnapshot {
     pub currency: Currency,
     pub session_requests: u32,
+    pub unpriced_requests: u32,
+    pub has_estimated_usage: bool,
     pub session_input_tokens: u64,
     pub session_cache_read_tokens: u64,
     pub session_output_tokens: u64,
@@ -88,7 +103,19 @@ pub struct QuotaSnapshot {
 
 impl QuotaSnapshot {
     pub fn format_session_cost(&self) -> String {
-        format!("{}{:.4}", self.currency.symbol(), self.session_cost)
+        if self.session_requests == 0 || self.session_requests == self.unpriced_requests {
+            return "未估价".into();
+        }
+        let prefix = if self.unpriced_requests > 0 {
+            "部分估算"
+        } else {
+            "估算"
+        };
+        format!(
+            "{prefix} {}{:.6}",
+            self.currency.symbol(),
+            self.session_cost
+        )
     }
 
     pub fn format_remaining(&self) -> String {
@@ -102,11 +129,15 @@ impl QuotaSnapshot {
     }
 
     pub fn format_session_tokens(&self) -> String {
-        format_tokens(
+        let tokens = format_tokens(
             self.session_input_tokens
-                .saturating_add(self.session_cache_read_tokens)
                 .saturating_add(self.session_output_tokens),
-        )
+        );
+        if self.has_estimated_usage {
+            format!("约 {tokens}")
+        } else {
+            tokens
+        }
     }
 }
 
@@ -125,6 +156,8 @@ pub struct QuotaTracker {
     source: QuotaSource,
     records: Vec<RequestRecord>,
     session_requests: u32,
+    unpriced_requests: u32,
+    has_estimated_usage: bool,
     session_input_tokens: u64,
     session_cache_read_tokens: u64,
     session_output_tokens: u64,
@@ -138,6 +171,8 @@ impl QuotaTracker {
             source,
             records: Vec::new(),
             session_requests: 0,
+            unpriced_requests: 0,
+            has_estimated_usage: false,
             session_input_tokens: 0,
             session_cache_read_tokens: 0,
             session_output_tokens: 0,
@@ -173,26 +208,26 @@ impl QuotaTracker {
         usage: TokenUsage,
         pricing: &ModelPricing,
         timestamp_secs: i64,
-    ) -> f64 {
+    ) -> Option<f64> {
         let cost = usage.estimate_cost(pricing);
         self.session_requests = self.session_requests.saturating_add(1);
-        self.session_input_tokens = self.session_input_tokens.saturating_add(usage.input_tokens);
+        self.has_estimated_usage |= usage.estimated;
+        self.session_input_tokens = self
+            .session_input_tokens
+            .saturating_add(usage.total_input());
         self.session_cache_read_tokens = self
             .session_cache_read_tokens
             .saturating_add(usage.cache_read_tokens);
         self.session_output_tokens = self
             .session_output_tokens
             .saturating_add(usage.output_tokens);
-        self.session_cost += cost;
-
-        match &mut self.source {
-            QuotaSource::LocalBudget { spent_total, .. } => {
-                *spent_total += cost;
+        if let Some(amount) = cost {
+            self.session_cost += amount;
+            if let QuotaSource::LocalBudget { spent_total, .. } = &mut self.source {
+                *spent_total += amount;
             }
-            QuotaSource::RemoteBalance { remaining, .. } => {
-                *remaining = (*remaining - cost).max(0.0);
-            }
-            QuotaSource::Unconfigured => {}
+        } else {
+            self.unpriced_requests += 1;
         }
 
         self.records.push(RequestRecord {
@@ -215,7 +250,7 @@ impl QuotaTracker {
         let (is_unlimited, remaining_amount, total_amount, source_label) = match &self.source {
             QuotaSource::RemoteBalance {
                 remaining, total, ..
-            } => (false, Some(*remaining), *total, "API 实时余额"),
+            } => (false, Some(*remaining), *total, "上次查询余额"),
             QuotaSource::LocalBudget {
                 total_budget,
                 spent_total,
@@ -227,7 +262,7 @@ impl QuotaTracker {
                         false,
                         Some((*total_budget - *spent_total).max(0.0)),
                         Some(*total_budget),
-                        "本地预算扣减",
+                        "本地预算剩余",
                     )
                 }
             }
@@ -244,9 +279,7 @@ impl QuotaTracker {
             }
         };
 
-        let total_in = self
-            .session_input_tokens
-            .saturating_add(self.session_cache_read_tokens);
+        let total_in = self.session_input_tokens;
         let cache_hit_percent = if total_in > 0 {
             Some((self.session_cache_read_tokens as f64 / total_in as f64) * 100.0)
         } else {
@@ -256,6 +289,8 @@ impl QuotaTracker {
         QuotaSnapshot {
             currency: self.currency,
             session_requests: self.session_requests,
+            unpriced_requests: self.unpriced_requests,
+            has_estimated_usage: self.has_estimated_usage,
             session_input_tokens: self.session_input_tokens,
             session_cache_read_tokens: self.session_cache_read_tokens,
             session_output_tokens: self.session_output_tokens,
@@ -273,6 +308,31 @@ impl QuotaTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn estimates_never_change_remote_balance_or_charge_missing_usage() {
+        let mut q = QuotaTracker::new(Currency::Usd, QuotaSource::Unconfigured);
+        q.update_remote_balance(10., Some(20.), 1);
+        let mut u = TokenUsage {
+            input_tokens: 100000,
+            cache_read_tokens: 50000,
+            output_tokens: 30000,
+            ..Default::default()
+        };
+        assert_eq!(
+            q.record_request("relay", "a", "test", u, &ModelPricing::default(), 2),
+            None
+        );
+        let rate = ModelPricing::parse(["2", "5", ""]).unwrap();
+        assert!((q.record_request("relay", "b", "test", u, &rate, 3).unwrap() - 0.45).abs() < 1e-9);
+        u.estimated = true;
+        assert_eq!(q.record_request("relay", "b", "test", u, &rate, 4), None);
+        let snap = q.snapshot();
+        assert_eq!(snap.remaining_amount, Some(10.));
+        assert_eq!(snap.unpriced_requests, 2);
+        assert_eq!(snap.session_input_tokens, 450000);
+        assert_eq!(snap.session_cache_read_tokens, 150000);
+    }
 
     #[test]
     fn quota_tracker_supports_unlimited_zero_and_budget_deduction() {
@@ -295,6 +355,7 @@ mod tests {
             },
         );
         let pricing = ModelPricing {
+            enabled: true,
             input_per_million: 2.0,
             cache_read_per_million: 0.2,
             output_per_million: 8.0,
@@ -306,9 +367,17 @@ mod tests {
             reasoning_tokens: 2_000,
             ttft_ms: Some(400),
             duration_ms: Some(2_400),
+            ..Default::default()
         };
-        let cost = tracker.record_request("deepseek", "deepseek-chat", "全盘诊断", usage, &pricing, 100);
-        assert!((cost - 0.21).abs() < 1e-6);
+        let cost = tracker.record_request(
+            "deepseek",
+            "deepseek-chat",
+            "全盘诊断",
+            usage,
+            &pricing,
+            100,
+        );
+        assert!((cost.unwrap() - 0.21).abs() < 1e-6);
 
         let snap = tracker.snapshot();
         assert!(!snap.is_unlimited);

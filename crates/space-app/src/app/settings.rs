@@ -1,17 +1,52 @@
 use super::*;
 
 impl SpaceCleanerApp {
-    pub(crate) fn load_rates(&mut self) {
+    pub(crate) fn connection_draft(&self) -> ProviderConfig {
         let mut p = self.draft.clone();
         p.model = self.model_draft.trim().into();
         p.base_url = self.base_url_draft.trim().into();
+        p
+    }
+    pub(crate) fn reset_catalog(&mut self) {
+        self.cancel_provider_requests();
+        self.show_model_picker = false;
+        self.model_search.clear();
+        self.settings_feedback = None;
+        self.draft.available_models.clear();
+    }
+    pub(crate) fn load_billing(&mut self) {
+        let p = self.connection_draft();
+        let budget = if account(&p) == account(&self.persisted.provider) {
+            self.persisted.provider.budget_limit.unwrap_or_default()
+        } else {
+            self.persisted
+                .prefs
+                .budgets
+                .get(&account(&p))
+                .map_or(0., |x| x.0)
+        };
+        self.budget_draft = format_budget_input(budget);
+        self.load_rates();
+    }
+    pub(crate) fn load_rates(&mut self) {
+        let p = self.connection_draft();
         let rate = self
             .persisted
             .prefs
             .tariffs
             .get(&tariff(&p))
             .copied()
-            .unwrap_or(p.pricing);
+            .or_else(|| {
+                (tariff(&p) == tariff(&self.persisted.provider))
+                    .then_some(self.persisted.provider.pricing)
+            });
+        self.draft.pricing = rate.unwrap_or_default();
+        let Some(rate) =
+            rate.filter(|r| r.enabled || r.input_per_million > 0. || r.output_per_million > 0.)
+        else {
+            self.prices = Default::default();
+            return;
+        };
         self.prices = [
             rate.input_per_million.to_string(),
             rate.output_per_million.to_string(),
@@ -56,16 +91,17 @@ impl SpaceCleanerApp {
         self.model_draft = provider.model.clone();
         self.base_url_draft = provider.base_url.clone();
         self.api_key_draft = key;
-        self.budget_draft = format_budget_input(provider.budget_limit.unwrap_or(0.));
         self.draft = provider;
-        if let Some((amount, _)) = self.persisted.prefs.budgets.get(&account(&self.draft)) {
-            self.budget_draft = amount.to_string();
-        }
-        self.load_rates();
+        self.load_billing();
         self.model_search.clear();
         self.show_model_picker = false;
     }
     pub(crate) fn save_provider_settings(&mut self) {
+        let provider = self.connection_draft();
+        if let Err(err) = provider.endpoint(&self.api_key_draft) {
+            self.set_settings_notice(true, err);
+            return;
+        }
         let Some(budget) = self
             .budget_draft
             .trim()
@@ -77,15 +113,14 @@ impl SpaceCleanerApp {
             return;
         };
         if self.model_draft.trim().is_empty() {
-            self.set_settings_notice(true, "请填写模型名称");
+            self.set_settings_notice(true, "请先测试连接并选择模型，或手动填写模型 ID");
             return;
         }
-        if let Err(err) = space_ai::provider::validate_endpoint(
-            self.draft.protocol,
-            &self.base_url_draft,
-            &self.api_key_draft,
-        ) {
-            self.set_settings_notice(true, err);
+        if budget > 0. && !provider.pricing.enabled {
+            self.set_settings_notice(
+                true,
+                "此服务已设置预算，请启用当前模型的费用估算，或将预算改为 0",
+            );
             return;
         }
         let mut cfg = self.persisted.clone();
@@ -97,27 +132,24 @@ impl SpaceCleanerApp {
             ),
         );
         cfg.active_preset_idx = self.draft_preset;
-        cfg.provider = self.draft.clone();
+        cfg.provider = provider;
         cfg.provider.budget_limit = Some(budget);
-        cfg.provider.model = self.model_draft.trim().into();
-        cfg.provider.base_url = self.base_url_draft.trim().into();
-        let [Some(input), Some(output), Some(cache)] = self.prices.each_ref().map(|v| {
-            v.trim()
-                .parse::<f64>()
-                .ok()
-                .filter(|n| n.is_finite() && *n >= 0.)
-        }) else {
-            self.set_settings_notice(true, "模型单价必须为非负数");
-            return;
-        };
-        cfg.provider.pricing = space_ai::provider::ModelPricing {
-            input_per_million: input,
-            output_per_million: output,
-            cache_read_per_million: cache,
-        };
-        cfg.prefs
-            .tariffs
-            .insert(tariff(&cfg.provider), cfg.provider.pricing);
+        if cfg.provider.pricing.enabled {
+            let Some(rate) =
+                space_ai::provider::ModelPricing::parse(self.prices.each_ref().map(String::as_str))
+            else {
+                self.set_settings_notice(
+                    true,
+                    "请填写每百万 token 的输入和输出费率，缓存读取可留空；单价须为非负数",
+                );
+                return;
+            };
+            cfg.provider.pricing = rate;
+            cfg.prefs.tariffs.insert(tariff(&cfg.provider), rate);
+        } else {
+            cfg.provider.pricing = Default::default();
+            cfg.prefs.tariffs.remove(&tariff(&cfg.provider));
+        }
         cfg.spent_total = cfg
             .prefs
             .budgets
@@ -152,11 +184,15 @@ impl SpaceCleanerApp {
         self.set_notice("AI 配置已保存");
     }
     pub(crate) fn fetch_models(&mut self) {
+        let provider = self.connection_draft();
+        if let Err(err) = provider.endpoint(&self.api_key_draft) {
+            self.set_settings_notice(true, err);
+            return;
+        }
         self.models_epoch += 1;
         let epoch = self.models_epoch;
         self.models_busy = true;
-        let mut provider = self.draft.clone();
-        provider.base_url = self.base_url_draft.trim().into();
+        self.settings_feedback = None;
         let key = self.api_key_draft.clone();
         let tx = self.async_tx.clone();
         std::thread::spawn(move || {

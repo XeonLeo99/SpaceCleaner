@@ -1,11 +1,9 @@
 //! Multi-protocol HTTP client (`openai`, `openai-responses`, `anthropic`, `gemini`),
-//! remote balance querying (DeepSeek / OpenRouter / SiliconFlow), and structured cleanup
+//! remote balance querying (DeepSeek / OpenRouter), and structured cleanup
 //! plan parsing with mandatory Rust-side hard-redline sanitization.
 
 mod streaming;
-use crate::provider::{
-    AiProtocol, ProviderConfig, ReasoningEffort, sanitize_error_text, validate_endpoint,
-};
+use crate::provider::{AiProtocol, ProviderConfig, ReasoningEffort, sanitize_error_text};
 use crate::quota::TokenUsage;
 use crate::rules::{RiskTier, check_hard_redline};
 use anyhow::{Result, bail};
@@ -237,7 +235,14 @@ fn extract_text_and_usage(protocol: AiProtocol, v: &Value) -> (String, TokenUsag
                 .as_u64()
                 .or_else(|| u["prompt_cache_hit_tokens"].as_u64())
                 .unwrap_or(0);
-            let total_prompt = u["prompt_tokens"].as_u64().unwrap_or(0);
+            let total_prompt = u["prompt_tokens"].as_u64().or_else(|| {
+                u["prompt_cache_miss_tokens"]
+                    .as_u64()
+                    .map(|miss| miss.saturating_add(cache_read))
+            });
+            let incomplete = total_prompt.is_none() || !u["completion_tokens"].is_u64();
+            let total_prompt = total_prompt.unwrap_or(cache_read);
+            let cache_read = cache_read.min(total_prompt);
             let input = total_prompt.saturating_sub(cache_read);
             let output = u["completion_tokens"].as_u64().unwrap_or(0);
             let reasoning = u["completion_tokens_details"]["reasoning_tokens"]
@@ -250,8 +255,8 @@ fn extract_text_and_usage(protocol: AiProtocol, v: &Value) -> (String, TokenUsag
                     cache_read_tokens: cache_read,
                     output_tokens: output,
                     reasoning_tokens: reasoning,
-                    ttft_ms: None,
-                    duration_ms: None,
+                    estimated: incomplete,
+                    ..Default::default()
                 },
             )
         }
@@ -276,10 +281,9 @@ fn extract_text_and_usage(protocol: AiProtocol, v: &Value) -> (String, TokenUsag
             let cache_read = u["input_tokens_details"]["cached_tokens"]
                 .as_u64()
                 .unwrap_or(0);
-            let input = u["input_tokens"]
-                .as_u64()
-                .unwrap_or(0)
-                .saturating_sub(cache_read);
+            let total_input = u["input_tokens"].as_u64().unwrap_or(cache_read);
+            let cache_read = cache_read.min(total_input);
+            let input = total_input - cache_read;
             let output = u["output_tokens"].as_u64().unwrap_or(0);
             (
                 text,
@@ -287,9 +291,11 @@ fn extract_text_and_usage(protocol: AiProtocol, v: &Value) -> (String, TokenUsag
                     input_tokens: input,
                     cache_read_tokens: cache_read,
                     output_tokens: output,
-                    reasoning_tokens: 0,
-                    ttft_ms: None,
-                    duration_ms: None,
+                    reasoning_tokens: u["output_tokens_details"]["reasoning_tokens"]
+                        .as_u64()
+                        .unwrap_or(0),
+                    estimated: !u["input_tokens"].is_u64() || !u["output_tokens"].is_u64(),
+                    ..Default::default()
                 },
             )
         }
@@ -309,10 +315,10 @@ fn extract_text_and_usage(protocol: AiProtocol, v: &Value) -> (String, TokenUsag
                 TokenUsage {
                     input_tokens: u["input_tokens"].as_u64().unwrap_or(0),
                     cache_read_tokens: u["cache_read_input_tokens"].as_u64().unwrap_or(0),
+                    cache_write_tokens: u["cache_creation_input_tokens"].as_u64().unwrap_or(0),
                     output_tokens: u["output_tokens"].as_u64().unwrap_or(0),
-                    reasoning_tokens: 0,
-                    ttft_ms: None,
-                    duration_ms: None,
+                    estimated: !u["input_tokens"].is_u64() || !u["output_tokens"].is_u64(),
+                    ..Default::default()
                 },
             )
         }
@@ -328,10 +334,9 @@ fn extract_text_and_usage(protocol: AiProtocol, v: &Value) -> (String, TokenUsag
                 .unwrap_or_default();
             let u = &v["usageMetadata"];
             let cache_read = u["cachedContentTokenCount"].as_u64().unwrap_or(0);
-            let input = u["promptTokenCount"]
-                .as_u64()
-                .unwrap_or(0)
-                .saturating_sub(cache_read);
+            let total_input = u["promptTokenCount"].as_u64().unwrap_or(cache_read);
+            let cache_read = cache_read.min(total_input);
+            let input = total_input - cache_read;
             let output = u["candidatesTokenCount"]
                 .as_u64()
                 .unwrap_or(0)
@@ -343,8 +348,9 @@ fn extract_text_and_usage(protocol: AiProtocol, v: &Value) -> (String, TokenUsag
                     cache_read_tokens: cache_read,
                     output_tokens: output,
                     reasoning_tokens: u["thoughtsTokenCount"].as_u64().unwrap_or(0),
-                    ttft_ms: None,
-                    duration_ms: None,
+                    estimated: !u["promptTokenCount"].is_u64()
+                        || !u["candidatesTokenCount"].is_u64(),
+                    ..Default::default()
                 },
             )
         }
@@ -353,8 +359,7 @@ fn extract_text_and_usage(protocol: AiProtocol, v: &Value) -> (String, TokenUsag
 
 /// Fetches the live model list (`GET /models`) from the configured endpoint.
 pub fn fetch_remote_models(provider: &ProviderConfig, api_key: &str) -> Result<Vec<String>> {
-    let base = validate_endpoint(provider.protocol, &provider.base_url, api_key)
-        .map_err(|e| anyhow::anyhow!(e))?;
+    let base = provider.endpoint(api_key).map_err(anyhow::Error::msg)?;
     let key = api_key.trim();
     let agent = build_agent();
 
@@ -432,21 +437,23 @@ pub fn fetch_remote_models(provider: &ProviderConfig, api_key: &str) -> Result<V
     Ok(models)
 }
 
-/// Queries remaining balance for supported providers (DeepSeek, OpenRouter, SiliconFlow).
+/// Queries remaining balance for supported providers (DeepSeek and OpenRouter).
 pub fn query_remote_balance(
     provider: &ProviderConfig,
     api_key: &str,
 ) -> Result<RemoteBalanceResult> {
-    let base = validate_endpoint(provider.protocol, &provider.base_url, api_key)
-        .map_err(|e| anyhow::anyhow!(e))?;
+    if !provider.supports_remote_balance || provider.id == "custom" {
+        bail!("当前服务商不支持查询余额");
+    }
+    let base = provider.endpoint(api_key).map_err(anyhow::Error::msg)?;
     let key = api_key.trim();
     if key.is_empty() {
         bail!("请先填写 API Key");
     }
     let agent = build_agent();
-    let lower = base.to_ascii_lowercase();
+    let url = reqwest::Url::parse(&base)?;
 
-    if lower.contains("deepseek.com") {
+    if url.host_str() == Some("api.deepseek.com") {
         let root = base.trim_end_matches("/v1");
         let url = format!("{root}/user/balance");
         let mut resp = agent
@@ -463,10 +470,18 @@ pub fn query_remote_balance(
             );
         }
         let v: Value = serde_json::from_str(&body)?;
-        let rem = v["balance_infos"][0]["total_balance"]
+        let currency = match provider.currency {
+            crate::provider::Currency::Cny => "CNY",
+            crate::provider::Currency::Usd => "USD",
+        };
+        let info = v["balance_infos"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["currency"] == currency))
+            .ok_or_else(|| anyhow::anyhow!("未返回 {currency} 余额"))?;
+        let rem = info["total_balance"]
             .as_str()
             .and_then(|s| s.parse::<f64>().ok())
-            .or_else(|| v["balance_infos"][0]["total_balance"].as_f64())
+            .or_else(|| info["total_balance"].as_f64())
             .ok_or_else(|| anyhow::anyhow!("未在 DeepSeek 响应中解析到余额"))?;
         return Ok(RemoteBalanceResult {
             remaining: rem,
@@ -475,32 +490,7 @@ pub fn query_remote_balance(
         });
     }
 
-    if lower.contains("siliconflow") {
-        let url = format!("{base}/user/info");
-        let mut resp = agent
-            .get(&url)
-            .header("Authorization", &format!("Bearer {key}"))
-            .call()
-            .map_err(|e| anyhow::anyhow!(sanitize_error_text(&e.to_string(), key)))?;
-        let status = resp.status().as_u16();
-        let body = resp.body_mut().read_to_string()?;
-        if !(200..300).contains(&status) {
-            bail!("查询硅基流动余额失败 (HTTP {status})");
-        }
-        let v: Value = serde_json::from_str(&body)?;
-        let rem = v["data"]["totalBalance"]
-            .as_str()
-            .and_then(|s| s.parse::<f64>().ok())
-            .or_else(|| v["data"]["totalBalance"].as_f64())
-            .ok_or_else(|| anyhow::anyhow!("未解析到硅基流动 totalBalance"))?;
-        return Ok(RemoteBalanceResult {
-            remaining: rem,
-            total: None,
-            note: "硅基流动实时余额".into(),
-        });
-    }
-
-    if lower.contains("openrouter.ai") {
+    if url.host_str() == Some("openrouter.ai") {
         let url = format!("{base}/credits");
         let mut resp = agent
             .get(&url)
@@ -513,8 +503,12 @@ pub fn query_remote_balance(
             bail!("查询 OpenRouter 额度失败 (HTTP {status})");
         }
         let v: Value = serde_json::from_str(&body)?;
-        let total = v["data"]["total_credits"].as_f64().unwrap_or(0.0);
-        let usage = v["data"]["total_usage"].as_f64().unwrap_or(0.0);
+        let total = v["data"]["total_credits"]
+            .as_f64()
+            .ok_or_else(|| anyhow::anyhow!("未返回总额度"))?;
+        let usage = v["data"]["total_usage"]
+            .as_f64()
+            .ok_or_else(|| anyhow::anyhow!("未返回已使用额度"))?;
         return Ok(RemoteBalanceResult {
             remaining: (total - usage).max(0.0),
             total: Some(total),
@@ -584,6 +578,63 @@ fn extract_fenced_json(text: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_cache_and_reasoning_are_not_billed_twice() {
+        let rate = crate::provider::ModelPricing::parse(["2", "8", "0.2"]).unwrap();
+        let (_, u) = extract_text_and_usage(
+            AiProtocol::OpenAi,
+            &json!({"usage":{"prompt_tokens":200000,"prompt_tokens_details":{"cached_tokens":150000},"completion_tokens":10000,"completion_tokens_details":{"reasoning_tokens":2000}}}),
+        );
+        assert_eq!(u.total_tokens(), 210000);
+        assert_eq!(u.total_input(), 200000);
+        assert!((u.estimate_cost(&rate).unwrap() - 0.21).abs() < 1e-9);
+        let (_, partial) =
+            extract_text_and_usage(AiProtocol::OpenAi, &json!({"usage":{"prompt_tokens":100}}));
+        assert_eq!(partial.estimate_cost(&rate), None);
+        let (_, anthropic) = extract_text_and_usage(
+            AiProtocol::Anthropic,
+            &json!({"usage":{"input_tokens":10,"cache_read_input_tokens":20,"cache_creation_input_tokens":30,"output_tokens":40}}),
+        );
+        assert_eq!(anthropic.total_tokens(), 100);
+        assert_eq!(anthropic.estimate_cost(&rate), None);
+    }
+
+    #[test]
+    fn custom_relay_model_discovery_with_only_address_and_key() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let custom = crate::provider::PROVIDER_PRESETS
+            .iter()
+            .find(|p| p.id == "custom")
+            .unwrap();
+        let mut p = ProviderConfig::from_preset(custom);
+        p.base_url = format!(
+            "http://{}/relay/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let headers = BufReader::new(&conn)
+                .lines()
+                .map(Result::unwrap)
+                .take_while(|l| !l.is_empty())
+                .collect::<Vec<_>>();
+            assert!(headers[0].starts_with("GET /relay/v1/models "));
+            assert!(
+                headers
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case("authorization: Bearer fixture-key"))
+            );
+            conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"data\":[{\"id\":\"relay-model\"}]}").unwrap();
+        });
+        assert!(p.model.is_empty());
+        assert_eq!(
+            fetch_remote_models(&p, "fixture-key").unwrap(),
+            ["relay-model"]
+        );
+        server.join().unwrap();
+    }
 
     #[test]
     fn ai_suggestions_always_strip_hard_redlines() {

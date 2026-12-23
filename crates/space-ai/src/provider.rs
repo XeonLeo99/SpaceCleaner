@@ -43,8 +43,11 @@ impl Currency {
     }
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct ModelPricing {
+    /// Legacy presets supplied rates even when users had never entered any.
+    #[serde(default)]
+    pub enabled: bool,
     /// Price per 1M input tokens (in provider currency)
     pub input_per_million: f64,
     /// Price per 1M cache-read tokens (in provider currency)
@@ -53,13 +56,25 @@ pub struct ModelPricing {
     pub output_per_million: f64,
 }
 
-impl Default for ModelPricing {
-    fn default() -> Self {
-        Self {
-            input_per_million: 2.0,
-            cache_read_per_million: 0.2,
-            output_per_million: 8.0,
-        }
+impl ModelPricing {
+    pub fn parse([input, output, cache]: [&str; 3]) -> Option<Self> {
+        let number = |s: &str| {
+            s.trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v >= 0.)
+        };
+        let input = number(input)?;
+        Some(Self {
+            enabled: true,
+            input_per_million: input,
+            output_per_million: number(output)?,
+            cache_read_per_million: if cache.trim().is_empty() {
+                input
+            } else {
+                number(cache)?
+            },
+        })
     }
 }
 
@@ -135,7 +150,6 @@ pub struct ProviderPreset {
     pub default_model: &'static str,
     pub models: &'static [&'static str],
     pub currency: Currency,
-    pub pricing: ModelPricing,
     pub supports_remote_balance: bool,
 }
 
@@ -148,11 +162,6 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         default_model: "deepseek-chat",
         models: &["deepseek-chat", "deepseek-reasoner"],
         currency: Currency::Cny,
-        pricing: ModelPricing {
-            input_per_million: 2.0,
-            cache_read_per_million: 0.2,
-            output_per_million: 3.0,
-        },
         supports_remote_balance: true,
     },
     ProviderPreset {
@@ -161,13 +170,14 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         protocol: AiProtocol::OpenAi,
         base_url: "https://api.openai.com/v1",
         default_model: "gpt-4.1-mini",
-        models: &["gpt-4.1-mini", "gpt-4.1", "gpt-4o-mini", "gpt-4o", "o4-mini"],
+        models: &[
+            "gpt-4.1-mini",
+            "gpt-4.1",
+            "gpt-4o-mini",
+            "gpt-4o",
+            "o4-mini",
+        ],
         currency: Currency::Usd,
-        pricing: ModelPricing {
-            input_per_million: 0.4,
-            cache_read_per_million: 0.1,
-            output_per_million: 1.6,
-        },
         supports_remote_balance: false,
     },
     ProviderPreset {
@@ -182,11 +192,6 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
             "claude-3-5-haiku-latest",
         ],
         currency: Currency::Usd,
-        pricing: ModelPricing {
-            input_per_million: 3.0,
-            cache_read_per_million: 0.3,
-            output_per_million: 15.0,
-        },
         supports_remote_balance: false,
     },
     ProviderPreset {
@@ -197,31 +202,17 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         default_model: "gemini-2.5-flash",
         models: &["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"],
         currency: Currency::Usd,
-        pricing: ModelPricing {
-            input_per_million: 0.3,
-            cache_read_per_million: 0.075,
-            output_per_million: 2.5,
-        },
         supports_remote_balance: false,
     },
     ProviderPreset {
-        id: "siliconflow",
-        name: "硅基流动",
+        id: "custom",
+        name: "自定义",
         protocol: AiProtocol::OpenAi,
-        base_url: "https://api.siliconflow.cn/v1",
-        default_model: "Qwen/Qwen2.5-72B-Instruct",
-        models: &[
-            "Qwen/Qwen2.5-72B-Instruct",
-            "deepseek-ai/DeepSeek-V3",
-            "deepseek-ai/DeepSeek-R1",
-        ],
+        base_url: "",
+        default_model: "",
+        models: &[],
         currency: Currency::Cny,
-        pricing: ModelPricing {
-            input_per_million: 4.13,
-            cache_read_per_million: 1.0,
-            output_per_million: 4.13,
-        },
-        supports_remote_balance: true,
+        supports_remote_balance: false,
     },
     ProviderPreset {
         id: "openrouter",
@@ -236,11 +227,6 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
             "deepseek/deepseek-chat-v3-0324",
         ],
         currency: Currency::Usd,
-        pricing: ModelPricing {
-            input_per_million: 3.0,
-            cache_read_per_million: 0.3,
-            output_per_million: 15.0,
-        },
         supports_remote_balance: true,
     },
 ];
@@ -256,10 +242,49 @@ impl ProviderConfig {
             available_models: preset.models.iter().map(|s| s.to_string()).collect(),
             reasoning_effort: ReasoningEffort::Auto,
             currency: preset.currency,
-            pricing: preset.pricing,
+            pricing: ModelPricing::default(),
             budget_limit: Some(0.0), // 0 = unlimited by default
             supports_remote_balance: preset.supports_remote_balance,
         }
+    }
+
+    /// Model discovery and inference must use the same base, including relay prefixes.
+    pub fn endpoint(&self, key: &str) -> Result<String, String> {
+        if self.id == "custom" && self.base_url.trim().trim_end_matches('/').is_empty() {
+            return Err("请输入中转站的 API 地址".into());
+        }
+        validate_endpoint(self.protocol, &self.normalized_base(), key)
+    }
+
+    pub(crate) fn normalized_base(&self) -> String {
+        let base = self.base_url.trim().trim_end_matches('/');
+        if self.id != "custom" {
+            return base.to_owned();
+        }
+        let Some((_, authority_path)) = base.split_once("://") else {
+            return base.to_owned();
+        };
+        if !authority_path.contains('/') {
+            let version = if self.protocol == AiProtocol::Gemini {
+                "v1beta"
+            } else {
+                "v1"
+            };
+            return format!("{base}/{version}");
+        }
+        let suffixes: &[&str] = match self.protocol {
+            AiProtocol::OpenAi | AiProtocol::OpenAiResponses => {
+                &["/chat/completions", "/responses", "/models"]
+            }
+            AiProtocol::Anthropic => &["/messages", "/models"],
+            AiProtocol::Gemini => &["/models"],
+        };
+        for &suffix in suffixes {
+            if let Some(prefix) = base.strip_suffix(suffix) {
+                return prefix.to_owned();
+            }
+        }
+        base.to_owned()
     }
 }
 
@@ -287,12 +312,8 @@ pub fn validate_endpoint(
     if authority.is_empty() || authority.contains('@') {
         return Err("API 地址域名不合法或内嵌了凭据".into());
     }
-    let host = authority
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let is_loopback = host == "localhost" || host == "127.0.0.1" || host == "[::1]";
+    let url = reqwest::Url::parse(raw).map_err(|_| "API 地址格式不正确")?;
+    let is_loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
 
     let clean_key = api_key.trim();
     if clean_key.chars().any(|c| c.is_control()) {
@@ -325,10 +346,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn relay_requires_an_explicit_host_and_keeps_proxy_prefixes() {
+        let mut p = ProviderConfig::from_preset(
+            PROVIDER_PRESETS.iter().find(|p| p.id == "custom").unwrap(),
+        );
+        assert!(p.endpoint("test").is_err());
+        p.base_url = "/".into();
+        assert!(p.endpoint("test").is_err());
+        for (input, expected) in [
+            ("https://relay.example", "https://relay.example/v1"),
+            (
+                "https://relay.example/api/v1/",
+                "https://relay.example/api/v1",
+            ),
+            (
+                "https://relay.example/api/v1/chat/completions",
+                "https://relay.example/api/v1",
+            ),
+            (
+                "https://relay.example/vendor",
+                "https://relay.example/vendor",
+            ),
+        ] {
+            p.base_url = input.into();
+            assert_eq!(p.endpoint("test").unwrap(), expected);
+            assert!(p.endpoint("").is_err());
+        }
+        p.protocol = AiProtocol::Gemini;
+        p.base_url = "https://relay.example/".into();
+        assert_eq!(p.endpoint("test").unwrap(), "https://relay.example/v1beta");
+    }
+
+    #[test]
     fn endpoint_validation_and_redaction() {
         assert!(
-            validate_endpoint(AiProtocol::OpenAi, "https://api.deepseek.com/v1/", "sk-test123")
-                .is_ok()
+            validate_endpoint(
+                AiProtocol::OpenAi,
+                "https://api.deepseek.com/v1/",
+                "sk-test123"
+            )
+            .is_ok()
         );
         assert!(validate_endpoint(AiProtocol::OpenAi, "http://127.0.0.1:11434/v1", "").is_ok());
         assert!(validate_endpoint(AiProtocol::OpenAi, "https://api.openai.com/v1", "").is_err());
@@ -341,7 +398,8 @@ mod tests {
             .is_err()
         );
 
-        let sanitized = sanitize_error_text("auth failed for key sk-secret-9999!", "sk-secret-9999");
+        let sanitized =
+            sanitize_error_text("auth failed for key sk-secret-9999!", "sk-secret-9999");
         assert!(!sanitized.contains("sk-secret-9999"));
         assert!(sanitized.contains("[REDACTED]"));
     }

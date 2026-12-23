@@ -236,9 +236,7 @@ impl SpaceCleanerApp {
     }
     pub(crate) fn configured(&self) -> bool {
         let p = &self.persisted.provider;
-        !p.model.is_empty()
-            && space_ai::provider::validate_endpoint(p.protocol, &p.base_url, &self.saved_key)
-                .is_ok()
+        !p.model.is_empty() && p.endpoint(&self.saved_key).is_ok()
     }
     pub(crate) fn analyze(&mut self, id: u32, single: bool) {
         let question = if single {
@@ -454,11 +452,15 @@ impl SpaceCleanerApp {
         };
         let p = self.persisted.provider.clone();
         let key = self.saved_key.clone();
-        let minimum = prompt.tokens() as f64 * p.pricing.input_per_million / 1_000_000.;
-        if p.budget_limit
-            .is_some_and(|limit| limit > 0. && self.persisted.spent_total + minimum >= limit)
-            || self.quota.snapshot().remaining_amount == Some(0.)
-        {
+        if p.budget_limit.is_some_and(|limit| limit > 0.) && !p.pricing.enabled {
+            self.assistant.preview = Some(prompt);
+            self.set_notice("已设置金额预算，请在费用估算中确认当前模型费率，或将预算设为 0");
+            return;
+        }
+        let estimated_input = prompt.tokens() as f64 * p.pricing.input_per_million / 1_000_000.;
+        if p.budget_limit.is_some_and(|limit| {
+            limit > 0. && self.persisted.spent_total + estimated_input >= limit
+        }) {
             self.assistant.preview = Some(prompt);
             self.set_notice("剩余预算不足，请检查模型价格或预算");
             return;
@@ -554,13 +556,16 @@ impl SpaceCleanerApp {
                 r.blocked = ans.blocked_redline_count;
                 r.hits = ans.suggestions;
                 r.meta = format!(
-                    "{} · {:.1}s · {} · 约 {}{:.4}",
+                    "{} · {:.1}s · {}{}",
                     p.model,
                     ans.usage.duration_ms.unwrap_or_default() as f64 / 1000.,
+                    if ans.usage.estimated { "约 " } else { "" },
                     format_tokens(ans.usage.total_tokens()),
-                    p.currency.symbol(),
-                    ans.usage.estimate_cost(&p.pricing)
                 );
+                if let Some(price) = ans.usage.estimate_cost(&p.pricing) {
+                    r.meta
+                        .push_str(&format!(" · 估算 {}{price:.6}", p.currency.symbol()));
+                }
                 self.sync_report();
                 let report = self.assistant.current.as_mut().unwrap();
                 report.verified_count = self.ai_matches.len();
@@ -601,7 +606,7 @@ impl SpaceCleanerApp {
                 &p.pricing,
                 now_unix_secs(),
             );
-            self.persisted.spent_total += price;
+            self.persisted.spent_total += price.unwrap_or_default();
             self.persisted.prefs.budgets.insert(
                 id,
                 (
@@ -609,7 +614,7 @@ impl SpaceCleanerApp {
                     self.persisted.spent_total,
                 ),
             );
-        } else {
+        } else if let Some(price) = price {
             self.persisted.prefs.budgets.entry(id).or_default().1 += price;
         }
         self.persisted

@@ -26,8 +26,7 @@ pub fn stream_answer(
     cancel: Cancel,
     mut emit: impl FnMut(&str),
 ) -> Result<AiAnalysisResult> {
-    let base = validate_endpoint(provider.protocol, &provider.base_url, key)
-        .map_err(anyhow::Error::msg)?;
+    let base = provider.endpoint(key).map_err(anyhow::Error::msg)?;
     let mut stop = cancel.0.subscribe();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -47,6 +46,7 @@ pub fn stream_answer(
     }
     // Some OpenAI-compatible endpoints omit the streaming usage event.
     if usage.total_tokens() == 0 {
+        usage.estimated = true;
         usage.input_tokens = ((system.len() + prompt.len()) as u64).div_ceil(3);
         usage.output_tokens = (text.len() as u64).div_ceil(3);
     }
@@ -239,7 +239,10 @@ impl Answer {
                 "message_start" => self.usage = extract_text_and_usage(protocol, &v["message"]).1,
                 "content_block_delta" => delta = v["delta"]["text"].as_str().unwrap_or("").into(),
                 "message_delta" => {
-                    self.usage.output_tokens = v["usage"]["output_tokens"].as_u64().unwrap_or(0)
+                    if let Some(output) = v["usage"]["output_tokens"].as_u64() {
+                        self.usage.output_tokens = output;
+                        self.usage.estimated = self.usage.total_input() == 0;
+                    }
                 }
                 "message_stop" => self.finished = true,
                 _ => {}

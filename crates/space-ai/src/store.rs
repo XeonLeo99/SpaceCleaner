@@ -33,12 +33,7 @@ pub struct Preferences {
 }
 
 pub fn account(p: &ProviderConfig) -> String {
-    format!(
-        "{}|{}|{:?}",
-        p.id,
-        p.base_url.trim_end_matches('/'),
-        p.currency
-    )
+    format!("{}|{}|{:?}", p.id, p.normalized_base(), p.currency)
 }
 pub fn tariff(p: &ProviderConfig) -> String {
     format!("{}|{}", account(p), p.model)
@@ -98,6 +93,37 @@ impl Default for PersistedConfig {
 }
 
 impl PersistedConfig {
+    fn migrate_provider(&mut self) {
+        // Slot 4 was retired. Keep the user's endpoint, credentials, models and ledger.
+        if self.provider.id == "siliconflow" {
+            let previous = account(&self.provider);
+            self.provider.id = "custom".into();
+            self.provider.name = "自定义".into();
+            self.provider.supports_remote_balance = false;
+            let current = account(&self.provider);
+            if let Some(budget) = self.prefs.budgets.remove(&previous) {
+                self.prefs.budgets.insert(current.clone(), budget);
+            }
+            let prefix = format!("{previous}|");
+            self.prefs.tariffs = std::mem::take(&mut self.prefs.tariffs)
+                .into_iter()
+                .map(|(id, rate)| {
+                    let key = id
+                        .strip_prefix(&prefix)
+                        .map(|m| format!("{current}|{m}"))
+                        .unwrap_or(id);
+                    (key, rate)
+                })
+                .collect();
+        }
+        if let Some(idx) = PROVIDER_PRESETS
+            .iter()
+            .position(|p| p.id == self.provider.id)
+        {
+            self.active_preset_idx = idx;
+        }
+    }
+
     pub fn decrypt_api_key(&self) -> String {
         if self.encrypted_api_key.is_empty() {
             return String::new();
@@ -132,7 +158,9 @@ pub fn load_config() -> PersistedConfig {
     let Ok(raw) = fs::read_to_string(&path) else {
         return PersistedConfig::default();
     };
-    serde_json::from_str(&raw).unwrap_or_default()
+    let mut cfg: PersistedConfig = serde_json::from_str(&raw).unwrap_or_default();
+    cfg.migrate_provider();
+    cfg
 }
 
 pub fn save_config(cfg: &PersistedConfig) -> Result<()> {
@@ -168,6 +196,26 @@ pub fn read_private<T: DeserializeOwned>(name: &str) -> Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retired_preset_keeps_user_settings_and_does_not_enable_legacy_prices() {
+        let mut data = serde_json::to_value(PersistedConfig::default()).unwrap();
+        data["provider"]["id"] = serde_json::json!("siliconflow");
+        data["provider"]["base_url"] = serde_json::json!("https://relay.example/v1");
+        data["provider"]["pricing"]
+            .as_object_mut()
+            .unwrap()
+            .remove("enabled");
+        data["encrypted_api_key"] = serde_json::json!("encrypted-placeholder");
+        let mut cfg: PersistedConfig = serde_json::from_value(data).unwrap();
+        cfg.prefs.budgets.insert(account(&cfg.provider), (5., 1.));
+        cfg.migrate_provider();
+        assert_eq!(cfg.provider.id, "custom");
+        assert_eq!(cfg.provider.base_url, "https://relay.example/v1");
+        assert_eq!(cfg.encrypted_api_key, "encrypted-placeholder");
+        assert_eq!(cfg.prefs.budgets[&account(&cfg.provider)], (5., 1.));
+        assert!(!cfg.provider.pricing.enabled);
+        assert!(!cfg.provider.supports_remote_balance);
+    }
     #[test]
     fn policy_blocks_ancestors_and_children_not_siblings() {
         let protected = [PathBuf::from(r"D:\Data\Archive")];

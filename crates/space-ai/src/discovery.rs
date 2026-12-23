@@ -63,7 +63,11 @@ pub fn discover_local_providers() -> Vec<DiscoveredProvider> {
         ];
         if let Ok(appdata) = std::env::var("APPDATA") {
             if !appdata.trim().is_empty() {
-                oc_candidates.push(PathBuf::from(appdata).join("opencode").join("opencode.json"));
+                oc_candidates.push(
+                    PathBuf::from(appdata)
+                        .join("opencode")
+                        .join("opencode.json"),
+                );
             }
         }
         for p in oc_candidates {
@@ -79,7 +83,9 @@ pub fn discover_local_providers() -> Vec<DiscoveredProvider> {
     let mut deduped: Vec<DiscoveredProvider> = Vec::new();
     for item in found {
         let dup = deduped.iter().any(|e| {
-            e.config.base_url.eq_ignore_ascii_case(&item.config.base_url)
+            e.config
+                .base_url
+                .eq_ignore_ascii_case(&item.config.base_url)
                 && e.config.model == item.config.model
                 && e.api_key == item.api_key
         });
@@ -90,56 +96,51 @@ pub fn discover_local_providers() -> Vec<DiscoveredProvider> {
     deduped
 }
 
-fn infer_currency_and_pricing(
-    protocol: AiProtocol,
-    base_url: &str,
-) -> (Currency, ModelPricing, bool) {
-    let lower = base_url.to_ascii_lowercase();
-    for preset in PROVIDER_PRESETS {
-        if lower.contains("deepseek.com") && preset.id == "deepseek" {
-            return (preset.currency, preset.pricing, preset.supports_remote_balance);
-        }
-        if lower.contains("siliconflow") && preset.id == "siliconflow" {
-            return (preset.currency, preset.pricing, preset.supports_remote_balance);
-        }
-        if lower.contains("openrouter.ai") && preset.id == "openrouter" {
-            return (preset.currency, preset.pricing, preset.supports_remote_balance);
-        }
-        if lower.contains("anthropic.com") && preset.id == "anthropic" {
-            return (preset.currency, preset.pricing, preset.supports_remote_balance);
-        }
-        if lower.contains("googleapis.com") && preset.id == "gemini" {
-            return (preset.currency, preset.pricing, preset.supports_remote_balance);
-        }
-    }
-    match protocol {
-        AiProtocol::Anthropic => (Currency::Usd, PROVIDER_PRESETS[2].pricing, false),
-        AiProtocol::Gemini => (Currency::Usd, PROVIDER_PRESETS[3].pricing, false),
-        _ => (Currency::Usd, ModelPricing::default(), false),
-    }
+fn billing_defaults(base_url: &str) -> (Currency, ModelPricing, bool) {
+    let preset = PROVIDER_PRESETS.iter().find(|p| {
+        !p.base_url.is_empty()
+            && p.base_url
+                .eq_ignore_ascii_case(base_url.trim_end_matches('/'))
+    });
+    (
+        preset.map_or(Currency::Usd, |p| p.currency),
+        ModelPricing::default(),
+        preset.is_some_and(|p| p.supports_remote_balance),
+    )
 }
 
 fn default_models_for(protocol: AiProtocol, base_url: &str) -> Vec<String> {
     let lower = base_url.to_ascii_lowercase();
     if lower.contains("deepseek.com") {
-        return PROVIDER_PRESETS[0].models.iter().map(|s| s.to_string()).collect();
-    }
-    if lower.contains("siliconflow") {
-        return PROVIDER_PRESETS[4].models.iter().map(|s| s.to_string()).collect();
+        return PROVIDER_PRESETS[0]
+            .models
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
     }
     if lower.contains("openrouter.ai") {
-        return PROVIDER_PRESETS[5].models.iter().map(|s| s.to_string()).collect();
+        return PROVIDER_PRESETS[5]
+            .models
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
     }
     match protocol {
-        AiProtocol::OpenAi | AiProtocol::OpenAiResponses => {
-            PROVIDER_PRESETS[1].models.iter().map(|s| s.to_string()).collect()
-        }
-        AiProtocol::Anthropic => {
-            PROVIDER_PRESETS[2].models.iter().map(|s| s.to_string()).collect()
-        }
-        AiProtocol::Gemini => {
-            PROVIDER_PRESETS[3].models.iter().map(|s| s.to_string()).collect()
-        }
+        AiProtocol::OpenAi | AiProtocol::OpenAiResponses => PROVIDER_PRESETS[1]
+            .models
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+        AiProtocol::Anthropic => PROVIDER_PRESETS[2]
+            .models
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
+        AiProtocol::Gemini => PROVIDER_PRESETS[3]
+            .models
+            .iter()
+            .map(|s| s.to_string())
+            .collect(),
     }
 }
 
@@ -216,8 +217,7 @@ pub fn parse_powertools_providers(raw: &str) -> Vec<DiscoveredProvider> {
             .unwrap_or_else(|| "gpt-4.1-mini".to_string());
         let available_models = merge_model_list(&model, extra_models, fallback);
 
-        let (currency, pricing, supports_remote_balance) =
-            infer_currency_and_pricing(protocol, &base_url);
+        let (currency, pricing, supports_remote_balance) = billing_defaults(&base_url);
         let display = if name.is_empty() {
             protocol.display_name().to_string()
         } else {
@@ -284,8 +284,7 @@ pub fn parse_claude_settings(raw: &str) -> Option<DiscoveredProvider> {
         default_models_for(AiProtocol::Anthropic, &base_url),
     );
 
-    let (currency, pricing, supports_remote_balance) =
-        infer_currency_and_pricing(AiProtocol::Anthropic, &base_url);
+    let (currency, pricing, supports_remote_balance) = billing_defaults(&base_url);
 
     Some(DiscoveredProvider {
         source_label: "Claude Code".into(),
@@ -451,8 +450,7 @@ pub fn parse_codex_files(
         extra_models,
         default_models_for(protocol, &base_url),
     );
-    let (currency, pricing, supports_remote_balance) =
-        infer_currency_and_pricing(protocol, &base_url);
+    let (currency, pricing, supports_remote_balance) = billing_defaults(&base_url);
     let reasoning_effort = ReasoningEffort::from_config_str(&reasoning_effort_raw);
 
     Some(DiscoveredProvider {
@@ -536,8 +534,7 @@ pub fn parse_opencode_config(raw: &str) -> Vec<DiscoveredProvider> {
             .or_else(|| fallback.first().cloned())
             .unwrap_or_else(|| "gpt-4.1-mini".to_string());
         let available_models = merge_model_list(&model, extra_models, fallback);
-        let (currency, pricing, supports_remote_balance) =
-            infer_currency_and_pricing(protocol, &base_url);
+        let (currency, pricing, supports_remote_balance) = billing_defaults(&base_url);
         out.push(DiscoveredProvider {
             source_label: format!("OpenCode · {id}"),
             config: ProviderConfig {
@@ -562,11 +559,20 @@ pub fn parse_opencode_config(raw: &str) -> Vec<DiscoveredProvider> {
 fn discover_env_providers() -> Vec<DiscoveredProvider> {
     let specs: &[(&str, Option<&str>, usize, &str)] = &[
         ("DEEPSEEK_API_KEY", None, 0, "环境变量 · DeepSeek"),
-        ("OPENAI_API_KEY", Some("OPENAI_BASE_URL"), 1, "环境变量 · OpenAI"),
-        ("ANTHROPIC_API_KEY", Some("ANTHROPIC_BASE_URL"), 2, "环境变量 · Anthropic"),
+        (
+            "OPENAI_API_KEY",
+            Some("OPENAI_BASE_URL"),
+            1,
+            "环境变量 · OpenAI",
+        ),
+        (
+            "ANTHROPIC_API_KEY",
+            Some("ANTHROPIC_BASE_URL"),
+            2,
+            "环境变量 · Anthropic",
+        ),
         ("GEMINI_API_KEY", None, 3, "环境变量 · Gemini"),
         ("GOOGLE_API_KEY", None, 3, "环境变量 · Gemini"),
-        ("SILICONFLOW_API_KEY", None, 4, "环境变量 · 硅基流动"),
         ("OPENROUTER_API_KEY", None, 5, "环境变量 · OpenRouter"),
     ];
     let mut out = Vec::new();
@@ -619,7 +625,12 @@ mod tests {
         let pt = parse_powertools_providers(pt_json);
         assert_eq!(pt.len(), 1);
         assert_eq!(pt[0].config.model, "deepseek-reasoner");
-        assert!(pt[0].config.available_models.contains(&"deepseek-chat".to_string()));
+        assert!(
+            pt[0]
+                .config
+                .available_models
+                .contains(&"deepseek-chat".to_string())
+        );
         assert_eq!(pt[0].config.budget_limit, Some(0.0));
 
         let claude_json = r#"{

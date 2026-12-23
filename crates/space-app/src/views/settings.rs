@@ -1,8 +1,9 @@
 use super::*;
+use space_ai::provider::{AiProtocol, Currency};
 
 impl SpaceCleanerApp {
     pub(crate) fn render_settings(&self, t: AppleTheme, cx: &mut Context<Self>) -> Div {
-        let mut content = scroll("settings-body").p(px(2.));
+        let mut preferences = column();
         use space_ai::store::Density;
         let mut layout = row().child(label("信息密度", t));
         for (d, title) in [
@@ -18,9 +19,12 @@ impl SpaceCleanerApp {
                 .when(d == self.persisted.prefs.density, |el| primary(el, t)),
             );
         }
-        content = content
+        preferences = preferences
             .child(layout)
-            .child(note("外观和保护规则即时保存；AI 配置需点击保存。", t))
+            .child(note(
+                "外观、隐私和保护规则即时保存；服务商配置需点击保存。",
+                t,
+            ))
             .child(btn(
                 "privacy",
                 if self.persisted.prefs.share_paths {
@@ -43,7 +47,7 @@ impl SpaceCleanerApp {
                 &self.persisted.prefs.ignored
             };
             for (i, path) in list.iter().enumerate() {
-                content = content.child(
+                preferences = preferences.child(
                     row()
                         .flex_nowrap()
                         .child(
@@ -76,7 +80,7 @@ impl SpaceCleanerApp {
                 );
             }
         }
-        content = content.child(btn(
+        preferences = preferences.child(btn(
             "always-preview",
             if self.assistant.preview_first {
                 "发送前预览：开"
@@ -126,11 +130,16 @@ impl SpaceCleanerApp {
                     t,
                     cx,
                     move |a, _| {
+                        if a.draft.id == preset.id && a.active_discovered_label.is_none() {
+                            return;
+                        }
                         a.draft_preset = idx;
                         a.active_discovered_label = None;
-                        let mut cfg = ProviderConfig::from_preset(&PROVIDER_PRESETS[idx]);
-                        cfg.budget_limit = Some(0.);
-                        a.load_draft(cfg, String::new());
+                        if a.persisted.provider.id == preset.id {
+                            a.load_draft(a.persisted.provider.clone(), a.saved_key.clone());
+                        } else {
+                            a.load_draft(ProviderConfig::from_preset(preset), String::new());
+                        }
                     },
                 )
                 .when(
@@ -139,18 +148,54 @@ impl SpaceCleanerApp {
                 ),
             );
         }
-        content = content
-            .child(discovered)
+        let mut content = scroll("settings-body")
+            .p(px(2.))
             .child(heading("服务商预设", t))
             .child(presets);
+        if self.draft.id == "custom" {
+            let mut protocols = row().child(label("接口协议", t));
+            for proto in [
+                AiProtocol::OpenAi,
+                AiProtocol::OpenAiResponses,
+                AiProtocol::Anthropic,
+                AiProtocol::Gemini,
+            ] {
+                protocols = protocols.child(
+                    btn(
+                        format!("protocol-{proto:?}"),
+                        proto.display_name(),
+                        t,
+                        cx,
+                        move |a, _| {
+                            if a.draft.protocol != proto {
+                                a.reset_catalog();
+                                a.draft.protocol = proto;
+                                a.load_billing();
+                            }
+                        },
+                    )
+                    .when(proto == self.draft.protocol, |el| primary(el, t)),
+                );
+            }
+            let version = if self.draft.protocol == AiProtocol::Gemini {
+                "v1beta"
+            } else {
+                "v1"
+            };
+            content=content.child(protocols).child(note(format!("填中转站地址和 Key 即可获取模型。只填域名会补 /{version}，自定义路径请填写到版本号。"),t));
+        }
         for (field, title, hint) in [
-            (ActiveField::BaseUrl, "API 地址", "https://…"),
+            (
+                ActiveField::BaseUrl,
+                "API 地址",
+                if self.draft.protocol == AiProtocol::Gemini {
+                    "https://example.com/v1beta"
+                } else {
+                    "https://example.com/v1"
+                },
+            ),
             (ActiveField::ApiKey, "API Key", "仅在本机加密保存"),
             (ActiveField::Model, "模型", "手动输入或从列表选择"),
-            (ActiveField::Budget, "预算上限", "0 表示无限"),
-            (ActiveField::InputPrice, "输入单价", "每百万 token"),
-            (ActiveField::OutputPrice, "输出单价", "每百万 token"),
-            (ActiveField::CachePrice, "缓存单价", "每百万 token"),
         ] {
             content = content.child(
                 row()
@@ -238,16 +283,64 @@ impl SpaceCleanerApp {
                 .when(value == self.draft.reasoning_effort, |el| primary(el, t)),
             );
         }
-        content = content
-            .child(effort)
-            .child(note(
-                format!(
-                    "单价按每百万 token（{}）。预算为本地估算，耗尽后停止新请求，0 表示无限。",
-                    self.draft.currency.symbol()
-                ),
+        content = content.child(effort).child(btn(
+            "pricing-toggle",
+            if self.draft.pricing.enabled {
+                "费用估算：开 · 点击关闭"
+            } else {
+                "费用估算：关 · 默认只统计 token"
+            },
+            t,
+            cx,
+            |a, _| a.draft.pricing.enabled = !a.draft.pricing.enabled,
+        ));
+        if self.draft.pricing.enabled {
+            let mut currency = row().child(note("每百万 token 的价格", t));
+            for (unit, name) in [(Currency::Cny, "人民币 ¥"), (Currency::Usd, "美元 $")] {
+                currency = currency.child(
+                    btn(name, name, t, cx, move |a, _| {
+                        if a.draft.currency != unit {
+                            a.draft.currency = unit;
+                            a.load_billing();
+                            a.draft.pricing.enabled = true;
+                        }
+                    })
+                    .when(unit == self.draft.currency, |el| primary(el, t)),
+                );
+            }
+            content = content.child(currency).child(note(
+                "按所选模型在服务商处的费率填写。转发倍率、套餐和阶梯定价请以账单为准。",
                 t,
-            ))
-            .child(row().child(btn(
+            ));
+            for (field, title, hint) in [
+                (ActiveField::InputPrice, "普通输入", "发给模型的内容"),
+                (ActiveField::OutputPrice, "模型输出", "模型生成的内容"),
+                (ActiveField::CachePrice, "缓存读取", "留空按普通输入计算"),
+            ] {
+                content = content.child(
+                    row()
+                        .flex_nowrap()
+                        .child(label(title, t).w(px(90.)))
+                        .child(self.field(field, hint, t, cx)),
+                );
+            }
+        }
+        if self.draft.pricing.enabled || self.budget_draft != "0" {
+            content = content
+                .child(
+                    row()
+                        .flex_nowrap()
+                        .child(label("本地预算", t).w(px(90.)))
+                        .child(self.field(ActiveField::Budget, "0 表示不限", t, cx)),
+                )
+                .child(note(
+                    "金额预算需要当前模型的费率。用量不完整时不扣估算费用。",
+                    t,
+                ));
+        }
+        content = content.child(discovered);
+        if self.draft.supports_remote_balance {
+            content = content.child(row().child(btn(
                 "test-balance",
                 if self.balance_busy {
                     "停止查询"
@@ -264,6 +357,8 @@ impl SpaceCleanerApp {
                     }
                 },
             )));
+        }
+        content = content.child(heading("外观与隐私", t)).child(preferences);
         overlay().child(
             modal(t)
                 .h_full()
@@ -325,30 +420,41 @@ impl SpaceCleanerApp {
                 .child(note(format!("思考强度：{}", p.reasoning_effort.label()), t))
                 .child(heading(
                     format!(
-                        "本次 {} · 剩余 {}",
-                        snap.format_session_cost(),
-                        snap.format_remaining()
-                    ),
-                    t,
-                ))
-                .when_some(snap.remaining_ratio, |el, r| {
-                    el.child(meter(r, t.quota_health_color(Some(r)), t))
-                })
-                .child(note(
-                    format!(
-                        "{} · {} 次请求 · {}",
-                        snap.source_label,
+                        "本次 {} 次请求 · {}",
                         snap.session_requests,
                         snap.format_session_tokens()
                     ),
                     t,
                 ))
+                .when(snap.session_requests > snap.unpriced_requests, |el| {
+                    el.child(note(snap.format_session_cost(), t))
+                })
+                .when(snap.unpriced_requests > 0, |el| {
+                    el.child(note(
+                        format!(
+                            "{} 次仅统计用量（未设费率、缺少用量或有额外缓存写入）",
+                            snap.unpriced_requests
+                        ),
+                        t,
+                    ))
+                })
+                .when(!snap.is_unlimited, |el| {
+                    el.child(note(
+                        format!("{} · {}", snap.source_label, snap.format_remaining()),
+                        t,
+                    ))
+                })
+                .when_some(
+                    snap.remaining_ratio
+                        .filter(|_| !snap.is_unlimited && snap.total_amount.is_some()),
+                    |el, r| el.child(meter(r, t.quota_health_color(Some(r)), t)),
+                )
                 .child(note(
                     format!(
-                        "输入 {} · 输出 {} · 缓存命中 {:.0}%",
+                        "输入 {}（含缓存命中 {}）· 输出 {}",
                         snap.session_input_tokens,
+                        snap.session_cache_read_tokens,
                         snap.session_output_tokens,
-                        snap.cache_hit_percent.unwrap_or(0.)
                     ),
                     t,
                 ))
@@ -357,23 +463,25 @@ impl SpaceCleanerApp {
                 })
                 .child(
                     row()
-                        .child(btn(
-                            "balance",
-                            if self.balance_busy {
-                                "取消查询"
-                            } else {
-                                "刷新余额"
-                            },
-                            t,
-                            cx,
-                            |a, _| {
-                                if a.balance_busy {
-                                    a.stop_balance()
+                        .when(p.supports_remote_balance, |el| {
+                            el.child(btn(
+                                "balance",
+                                if self.balance_busy {
+                                    "取消查询"
                                 } else {
-                                    a.trigger_balance_refresh()
-                                }
-                            },
-                        ))
+                                    "刷新余额"
+                                },
+                                t,
+                                cx,
+                                |a, _| {
+                                    if a.balance_busy {
+                                        a.stop_balance()
+                                    } else {
+                                        a.trigger_balance_refresh()
+                                    }
+                                },
+                            ))
+                        })
                         .child(btn("quota-settings", "模型设置", t, cx, |a, _| {
                             a.open_settings()
                         })),

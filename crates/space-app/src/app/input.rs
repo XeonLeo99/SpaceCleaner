@@ -428,7 +428,7 @@ impl EntityInputHandler for SpaceCleanerApp {
             self.active_field,
             ActiveField::BaseUrl | ActiveField::ApiKey
         ) {
-            self.cancel_provider_requests();
+            self.reset_catalog();
         }
         let value = text.replace(['\n', '\r'], "");
         let end = r.start + value.len();
@@ -438,6 +438,8 @@ impl EntityInputHandler for SpaceCleanerApp {
             self.edit.anchor = end;
             if self.active_field == ActiveField::Model {
                 self.load_rates();
+            } else if self.active_field == ActiveField::BaseUrl {
+                self.load_billing();
             }
         }
         w.notify_text_input_changed(&self.focus_handle);

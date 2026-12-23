@@ -50,16 +50,23 @@ impl SpaceCleanerApp {
                 self.models_busy = false;
                 match result {
                     Ok(models) => {
+                        if self.model_draft.trim().is_empty() && models.len() == 1 {
+                            self.model_draft = models[0].clone();
+                            self.load_rates();
+                        }
                         self.set_settings_notice(
                             false,
-                            format!("连接成功 · {} 个模型", models.len()),
+                            format!("连接成功 · {} 个模型，请确认所用模型后保存", models.len()),
                         );
                         self.draft.available_models = models;
                         self.show_model_picker = true;
                         self.model_search.clear();
                         self.active_field = ActiveField::None;
                     }
-                    Err(e) => self.set_settings_notice(true, e),
+                    Err(e) => self.set_settings_notice(
+                        true,
+                        format!("若中转站不提供模型列表，可手填模型 ID。{e}"),
+                    ),
                 }
             }
             AsyncAiMsg::Balance(epoch, draft, result) => {
@@ -73,7 +80,15 @@ impl SpaceCleanerApp {
                             self.quota
                                 .update_remote_balance(b.remaining, b.total, now_unix_secs());
                         }
-                        self.set_settings_notice(false, format!("{}：{:.2}", b.note, b.remaining));
+                        let currency = if draft {
+                            self.draft.currency
+                        } else {
+                            self.persisted.provider.currency
+                        };
+                        self.set_settings_notice(
+                            false,
+                            format!("{}：{}{:.2}", b.note, currency.symbol(), b.remaining),
+                        );
                     }
                     Err(e) => self.set_settings_notice(true, e),
                 }

@@ -201,7 +201,7 @@ impl SpaceCleanerApp {
                 .child(
                     btn(
                         "cost",
-                        self.quota.snapshot().format_session_cost(),
+                        self.quota.snapshot().format_session_tokens(),
                         t,
                         cx,
                         |a, _| {
@@ -211,7 +211,7 @@ impl SpaceCleanerApp {
                     )
                     .px(px(4.))
                     .text_color(t.accent)
-                    .tooltip(tooltip("本次估算费用 · 查看额度".into(), t)),
+                    .tooltip(tooltip("本次用量 · 查看费用与额度".into(), t)),
                 ),
         );
         panel.child(footer).into_any_element()
@@ -616,15 +616,18 @@ impl SpaceCleanerApp {
                             a.invalidate_analysis()
                         })),
                 )
-                .child(note(
-                    format!(
-                        "预计输入费用 {}{:.4} · 不含输出",
-                        self.persisted.provider.currency.symbol(),
-                        prompt.tokens() as f64 * self.persisted.provider.pricing.input_per_million
-                            / 1_000_000.
-                    ),
-                    t,
-                ))
+                .when(self.persisted.provider.pricing.enabled, |el| {
+                    el.child(note(
+                        format!(
+                            "按未缓存输入估算 {}{:.6} · 不含输出",
+                            self.persisted.provider.currency.symbol(),
+                            prompt.tokens() as f64
+                                * self.persisted.provider.pricing.input_per_million
+                                / 1_000_000.
+                        ),
+                        t,
+                    ))
+                })
                 .child(note(prompt.system.clone(), t))
                 .child(note(prompt.content.clone(), t));
         }
