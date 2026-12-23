@@ -1,6 +1,8 @@
+use crate::knowledge;
 use serde::{Deserialize, Serialize};
-use space_core::model::{Tree, Values};
-use std::path::Path;
+use space_core::model::{F_CLOUD_PLACEHOLDER, F_DENIED, F_REPARSE, Node, NodeKind, Tree, Values};
+use space_core::scan::F_INCOMPLETE;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum RiskTier {
@@ -22,39 +24,16 @@ pub struct RuleMatch {
     pub recommended_action: &'static str,
 }
 
-struct PatternSpec {
-    needle: &'static str,
-    tier: RiskTier,
-    title: &'static str,
-    side_effect: &'static str,
-    recommended_action: &'static str,
-}
-
-const REDLINE_PATTERNS: &[(&str, &str)] = &[
-    ("\\spacecleanerbackups\\", "清理备份，请从备份管理操作"),
-    (
-        "\\windows\\winsxs",
-        "Windows 组件存储（含大量硬链接，仅能通过官方 DISM 维护）",
-    ),
-    ("\\windows\\system32", "Windows 系统核心目录"),
-    ("\\windows\\syswow64", "Windows 32位系统兼容层"),
-    ("\\windows\\installer", "已安装软件修复与卸载依赖库"),
-    ("\\program files\\", "已安装应用程序主目录"),
-    ("\\program files (x86)\\", "已安装 32 位应用程序主目录"),
-    ("\\programdata\\microsoft\\windows\\", "系统核心运行数据"),
+// These conservative substring guards predate the inventory. Keep them separate
+// from its exact, anchored matches: no data file can weaken a redline.
+const PROTECTED_NAMES: &[(&str, &str)] = &[
     ("system volume information", "系统还原点与卷影副本"),
-    ("\\driverstore\\", "Windows 现役驱动仓库"),
     ("$recycle.bin", "系统回收站元数据目录"),
     (
         "package cache",
         "安装包修复缓存（删除将导致软件无法修复/卸载）",
     ),
     ("installercache", "安装器缓存（删除将影响卸载与修复）"),
-    ("\\documents\\", "用户文档目录"),
-    ("\\desktop\\", "用户桌面目录"),
-    ("\\pictures\\", "用户图片目录"),
-    ("\\videos\\", "用户视频目录"),
-    ("\\onedrive", "OneDrive 同步目录"),
     ("tencent files", "QQ 接收文件与聊天数据"),
     ("xwechat_files", "微信接收文件与聊天数据"),
     ("wechat files", "微信接收文件与聊天数据"),
@@ -62,165 +41,92 @@ const REDLINE_PATTERNS: &[(&str, &str)] = &[
         "jianyingpro user data",
         "剪映草稿与工程数据（绝不可手动删除）",
     ),
-    ("\\.ssh\\", "SSH 密钥与配置"),
-    ("\\.gnupg\\", "GPG 密钥目录"),
-    ("\\.aws\\", "云服务凭据配置"),
-    ("\\.kube\\", "Kubernetes 集群凭据"),
 ];
 
-const CLEANABLE_SPECS: &[PatternSpec] = &[
-    // Tier 0: safe caches & diagnostic dumps
-    PatternSpec {
-        needle: "\\livekernelreports\\",
-        tier: RiskTier::Tier0Safe,
-        title: "Windows 内核崩溃转储",
-        side_effect: "仅移除历史蓝屏/卡死诊断快照，不影响系统运行",
-        recommended_action: "直接删除或移入回收站",
-    },
-    PatternSpec {
-        needle: "\\minidump\\",
-        tier: RiskTier::Tier0Safe,
-        title: "蓝屏小转储",
-        side_effect: "仅移除历史诊断快照",
-        recommended_action: "直接删除或移入回收站",
-    },
-    PatternSpec {
-        needle: "\\crashdumps\\",
-        tier: RiskTier::Tier0Safe,
-        title: "应用程序崩溃转储",
-        side_effect: "仅移除崩溃调试文件",
-        recommended_action: "直接删除或移入回收站",
-    },
-    PatternSpec {
-        needle: "\\softwaredistribution\\download\\",
-        tier: RiskTier::Tier0Safe,
-        title: "Windows 更新下载缓存",
-        side_effect: "删除已下载的更新安装包，必要时系统会自动重下",
-        recommended_action: "清理目录内容（保留目录本身）",
-    },
-    PatternSpec {
-        needle: "\\pip\\cache\\",
-        tier: RiskTier::Tier0Safe,
-        title: "Python pip 缓存",
-        side_effect: "下次安装 Python 包需重新下载",
-        recommended_action: "优先运行 pip cache purge",
-    },
-    PatternSpec {
-        needle: "\\npm-cache\\",
-        tier: RiskTier::Tier0Safe,
-        title: "npm 包缓存",
-        side_effect: "下次安装依赖需重新拉取",
-        recommended_action: "优先运行 npm cache clean --force",
-    },
-    PatternSpec {
-        needle: "\\electron\\cache\\",
-        tier: RiskTier::Tier0Safe,
-        title: "Electron 构建缓存",
-        side_effect: "下次构建 Electron 应用时重新下载",
-        recommended_action: "清空缓存目录",
-    },
-    PatternSpec {
-        needle: "\\temp\\",
-        tier: RiskTier::Tier0Safe,
-        title: "系统/用户临时目录",
-        side_effect: "正在被程序占用的文件会自动跳过",
-        recommended_action: "跳过占用文件并清理其余临时文件",
-    },
-    // Tier 1: low risk with explicit side effects
-    PatternSpec {
-        needle: "\\optguideondevicemodel\\",
-        tier: RiskTier::Tier1Caution,
-        title: "Chrome 端侧 AI 模型",
-        side_effect: "通常占 3~4GB；删除后若未在 chrome://flags 关闭 optimization-guide-on-device-model，Chrome 会自动重下",
-        recommended_action: "关闭 Chrome 后清理并提示关闭对应 Flag",
-    },
-    PatternSpec {
-        needle: "\\$winreagent\\",
-        tier: RiskTier::Tier1Caution,
-        title: "Windows 更新恢复暂存",
-        side_effect: "仅建议在最近一次系统更新稳定运行超过 10 天后清理",
-        recommended_action: "确认系统更新稳定后清理",
-    },
-    PatternSpec {
-        needle: "\\shadercache\\",
-        tier: RiskTier::Tier1Caution,
-        title: "GPU 着色器缓存",
-        side_effect: "删除后首次启动游戏或图形软件会重新编译着色器，略有卡顿",
-        recommended_action: "关闭相关应用后清理",
-    },
-    PatternSpec {
-        needle: "\\gpucache\\",
-        tier: RiskTier::Tier1Caution,
-        title: "浏览器/应用 GPU 缓存",
-        side_effect: "自动重建，无数据丢失",
-        recommended_action: "关闭宿主应用后清理",
-    },
-    PatternSpec {
-        needle: "\\code cache\\",
-        tier: RiskTier::Tier1Caution,
-        title: "应用脚本代码缓存",
-        side_effect: "首次启动略变慢，随后自动重建",
-        recommended_action: "关闭宿主应用后清理",
-    },
-    // Tier 2: requires explicit user decision
-    PatternSpec {
-        needle: "\\.gradle\\caches\\",
-        tier: RiskTier::Tier2Confirm,
-        title: "Gradle 构建缓存",
-        side_effect: "下次编译 Java/Android 项目需重新下载依赖",
-        recommended_action: "确认无 Gradle 守护进程后清理",
-    },
-    PatternSpec {
-        needle: "\\.cargo\\registry\\",
-        tier: RiskTier::Tier2Confirm,
-        title: "Cargo Crate 缓存",
-        side_effect: "下次编译 Rust 项目需重新拉取 crate",
-        recommended_action: "用户确认后清理",
-    },
-    PatternSpec {
-        needle: "\\.nuget\\packages\\",
-        tier: RiskTier::Tier2Confirm,
-        title: "NuGet 包缓存",
-        side_effect: "下次还原 .NET 项目需重新下载",
-        recommended_action: "用户确认后清理",
-    },
-    PatternSpec {
-        needle: "\\ms-playwright\\",
-        tier: RiskTier::Tier2Confirm,
-        title: "Playwright 测试浏览器内核",
-        side_effect: "可随时通过 npx playwright install 重新安装",
-        recommended_action: "用户确认后清理",
-    },
-];
+#[derive(Default, Clone, Copy)]
+enum Parent {
+    Windows,
+    ProgramData,
+    ProgramDataMicrosoft,
+    #[default]
+    Other,
+}
 
-fn normalize_win_lower(path: &Path) -> String {
-    path.to_string_lossy().replace('/', "\\").to_lowercase()
+impl Parent {
+    fn descend(self, name: &str) -> Result<Self, &'static str> {
+        let name = name.trim_end_matches(' ');
+        if name == ".." {
+            return Err("路径包含上级目录跳转（..），已强制拦截");
+        }
+        let name = name.trim_end_matches(['.', ' ']);
+        if name.is_empty() {
+            return Ok(self);
+        }
+        let reason = match name {
+            "spacecleanerbackups" => "清理备份，请从备份管理操作",
+            "program files" => "已安装应用程序主目录",
+            "program files (x86)" => "已安装 32 位应用程序主目录",
+            "driverstore" => "Windows 现役驱动仓库",
+            "documents" => "用户文档目录",
+            "desktop" => "用户桌面目录",
+            "pictures" => "用户图片目录",
+            "videos" => "用户视频目录",
+            "saved games" => "用户游戏存档",
+            ".ssh" => "SSH 密钥与配置",
+            ".gnupg" => "GPG 密钥目录",
+            ".aws" => "云服务凭据配置",
+            ".kube" => "Kubernetes 集群凭据",
+            "windows" if matches!(self, Self::ProgramDataMicrosoft) => "系统核心运行数据",
+            "windows" => return Ok(Self::Windows),
+            "programdata" => return Ok(Self::ProgramData),
+            "microsoft" if matches!(self, Self::ProgramData) => {
+                return Ok(Self::ProgramDataMicrosoft);
+            }
+            _ if name.starts_with("onedrive") => "OneDrive 同步目录",
+            _ if matches!(self, Self::Windows) && name.starts_with("winsxs") => {
+                "Windows 组件存储（含大量硬链接，仅能通过官方 DISM 维护）"
+            }
+            _ if matches!(self, Self::Windows) && name.starts_with("system32") => {
+                "Windows 系统核心目录"
+            }
+            _ if matches!(self, Self::Windows) && name.starts_with("syswow64") => {
+                "Windows 32位系统兼容层"
+            }
+            _ if matches!(self, Self::Windows) && name.starts_with("installer") => {
+                "已安装软件修复与卸载依赖库"
+            }
+            _ => {
+                for &(needle, reason) in PROTECTED_NAMES {
+                    if name.contains(needle) {
+                        return Err(reason);
+                    }
+                }
+                return Ok(Self::Other);
+            }
+        };
+        Err(reason)
+    }
+
+    fn at(lower: &str) -> Result<Self, &'static str> {
+        let parts = if lower.as_bytes().get(1) == Some(&b':') {
+            &lower[2..]
+        } else {
+            lower
+        };
+        parts
+            .split(['/', '\\'])
+            .try_fold(Self::Other, Self::descend)
+    }
 }
 
 /// Unbypassable redline check. Also rejects parent traversal (`..`) segments.
 pub fn check_hard_redline(path: &Path) -> Option<&'static str> {
-    if path
-        .components()
-        .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return Some("路径包含上级目录跳转（..），已强制拦截");
-    }
-    let norm = normalize_win_lower(path);
-    let with_slash = if norm.ends_with('\\') {
-        norm.clone()
-    } else {
-        format!("{norm}\\")
-    };
-    for &(needle, reason) in REDLINE_PATTERNS {
-        if norm.contains(needle) || with_slash.contains(needle) {
-            return Some(reason);
-        }
-    }
-    None
+    Parent::at(&path.to_string_lossy().to_lowercase()).err()
 }
 
 pub fn classify_path(path: &Path) -> Option<RuleMatch> {
-    if let Some(reason) = check_hard_redline(path) {
+    let lower = path.to_string_lossy().to_lowercase();
+    if let Err(reason) = Parent::at(&lower) {
         return Some(RuleMatch {
             tier: RiskTier::Redline,
             title: "安全红线保护目录",
@@ -228,30 +134,8 @@ pub fn classify_path(path: &Path) -> Option<RuleMatch> {
             recommended_action: "禁止自动清理",
         });
     }
-    let norm = normalize_win_lower(path);
-    let with_slash = if norm.ends_with('\\') {
-        norm.clone()
-    } else {
-        format!("{norm}\\")
-    };
-    for spec in CLEANABLE_SPECS {
-        if with_slash.contains(spec.needle) {
-            // A user project named Temp is not a Windows temporary directory.
-            if spec.needle == "\\temp\\"
-                && !with_slash.contains("\\appdata\\local\\temp\\")
-                && !with_slash.contains("\\windows\\temp\\")
-            {
-                continue;
-            }
-            return Some(RuleMatch {
-                tier: spec.tier,
-                title: spec.title,
-                side_effect: spec.side_effect,
-                recommended_action: spec.recommended_action,
-            });
-        }
-    }
-    None
+    path.to_str()?;
+    knowledge::cleanup_rule(&lower)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -283,25 +167,94 @@ impl QuickScanReport {
     }
 }
 
-fn is_under(child: &str, parent: &str) -> bool {
-    let prefix = if parent.ends_with('\\') {
-        parent.to_string()
-    } else {
-        format!("{parent}\\")
-    };
-    child != parent && child.starts_with(&prefix)
+fn ordinary(node: &Node) -> bool {
+    matches!(node.kind, NodeKind::Dir | NodeKind::File)
+        && node.flags & (F_REPARSE | F_DENIED | F_CLOUD_PLACEHOLDER) == 0
 }
 
-fn push_deduped(list: &mut Vec<QuickCandidate>, cand: QuickCandidate) {
-    let lower_new = cand.path.to_lowercase();
-    if list
-        .iter()
-        .any(|existing| is_under(&lower_new, &existing.path.to_lowercase()))
-    {
-        return;
+// Validate the ancestry before assembling a path. A focused scan may start
+// *below* a junction, an unavailable directory, or a cloud placeholder.
+fn available_path(tree: &Tree, mut id: u32) -> bool {
+    for _ in 0..tree.nodes.len() {
+        let Some(node) = tree.nodes.get(id as usize) else {
+            return false;
+        };
+        if !ordinary(node) {
+            return false;
+        }
+        if id == tree.root {
+            return true;
+        }
+        if !knowledge::valid_component(&node.name) {
+            return false;
+        }
+        id = node.parent;
+        if !tree.nodes.get(id as usize).is_some_and(Node::is_dir) {
+            return false;
+        }
     }
-    list.retain(|existing| !is_under(&existing.path.to_lowercase(), &lower_new));
-    list.push(cand);
+    false
+}
+
+// A cache containing a protected descendant cannot be offered as a single job.
+// Check the scan in memory, even below min_bytes. The cleaner still verifies
+// the live filesystem independently before execution.
+fn subtree_blocked(tree: &Tree, root: u32) -> bool {
+    let mut stack = vec![(root, Parent::Other)];
+    while let Some((id, parent)) = stack.pop() {
+        let node = &tree.nodes[id as usize];
+        if !ordinary(node)
+            || node.flags & F_INCOMPLETE != 0
+            || !knowledge::valid_component(&node.name)
+        {
+            return true;
+        }
+        let Ok(state) = parent.descend(&node.lname) else {
+            return true;
+        };
+        stack.extend(node.children.iter().map(|&child| (child, state)));
+    }
+    false
+}
+
+/// Shared scan-time eligibility for manual and AI selections. Unknown regular
+/// files are eligible for manual review only; this does not assign them a tier.
+/// The caller still chooses the action using `classify_path` and checks live file identity.
+pub fn eligible_node(tree: &Tree, id: u32) -> bool {
+    checked_target(tree, id).is_some()
+}
+
+pub(crate) fn checked_target(tree: &Tree, id: u32) -> Option<(PathBuf, Option<RuleMatch>)> {
+    if id == tree.root || !available_path(tree, id) {
+        return None;
+    }
+    let node = &tree.nodes[id as usize];
+    if node.flags & F_INCOMPLETE != 0 {
+        return None;
+    }
+    let path = tree.path_of(id);
+    let rule = classify_path(&path);
+    if rule.as_ref().is_some_and(|m| m.tier == RiskTier::Redline) {
+        return None;
+    }
+    if node.is_dir() {
+        if rule.is_none() || subtree_blocked(tree, id) {
+            return None;
+        }
+    } else {
+        // All catalog anchors describe directories. A file can inherit its
+        // parent's rule, but its own name must never introduce a new one.
+        if knowledge::cursor(&path).is_some_and(|hit| hit.is_scope_root()) {
+            return None;
+        }
+        if let Some(m) = &rule {
+            let parent = classify_path(&tree.path_of(node.parent))?;
+            if parent.tier != m.tier || parent.title != m.title {
+                return None;
+            }
+        }
+    }
+    Some((path, rule))
 }
 
 pub fn quick_scan_tree(tree: &Tree, vals: &Values, min_bytes: u64) -> QuickScanReport {
@@ -315,24 +268,26 @@ pub fn quick_scan_subtree(
     min_bytes: u64,
 ) -> QuickScanReport {
     let mut report = QuickScanReport::default();
-    let mut stack = vec![start];
-    while let Some(id) = stack.pop() {
+    if !available_path(tree, start) || vals.size.len() != tree.nodes.len() {
+        return report;
+    }
+    let path = tree.path_of(start);
+    let Ok(parent) = Parent::at(&path.to_string_lossy().to_lowercase()) else {
+        report.protected_redline_count = 1;
+        return report;
+    };
+    let mut stack = vec![(start, parent, knowledge::cursor(&path))];
+    while let Some((id, state, hit)) = stack.pop() {
         let node = &tree.nodes[id as usize];
-        if node.is_pseudo() {
+        if !ordinary(node) {
             continue;
         }
         let bytes = vals.size[id as usize];
-        if bytes < min_bytes {
+        if bytes == 0 || bytes < min_bytes {
             continue;
         }
-        if id != start {
-            let p = tree.path_of(id);
-            if let Some(m) = classify_path(&p) {
-                if m.tier == RiskTier::Redline {
-                    report.protected_redline_count += 1;
-                    // Do not descend into redline subtrees for cleanup candidates.
-                    continue;
-                }
+        if id != start && hit.is_some_and(|h| h.actionable()) {
+            if let Some((p, Some(m))) = checked_target(tree, id) {
                 let cand = QuickCandidate {
                     path: p.to_string_lossy().into_owned(),
                     bytes,
@@ -342,16 +297,33 @@ pub fn quick_scan_subtree(
                     recommended_action: m.recommended_action.to_string(),
                 };
                 match m.tier {
-                    RiskTier::Tier0Safe => push_deduped(&mut report.tier0, cand),
-                    RiskTier::Tier1Caution => push_deduped(&mut report.tier1, cand),
-                    RiskTier::Tier2Confirm => push_deduped(&mut report.tier2, cand),
+                    RiskTier::Tier0Safe => report.tier0.push(cand),
+                    RiskTier::Tier1Caution => report.tier1.push(cand),
+                    RiskTier::Tier2Confirm => report.tier2.push(cand),
                     RiskTier::Redline => {}
                 }
-                continue;
+            } else {
+                report.protected_redline_count += 1;
             }
+            // Stopping here deduplicates parent/child candidates across all tiers.
+            continue;
         }
         if node.is_dir() {
-            stack.extend_from_slice(&node.children);
+            for &child in &node.children {
+                let n = &tree.nodes[child as usize];
+                if vals.size[child as usize] < min_bytes || n.is_pseudo() {
+                    continue;
+                }
+                let Ok(next) = state.descend(&n.lname) else {
+                    report.protected_redline_count += 1;
+                    continue;
+                };
+                // Catalog paths name directories. A file can inherit a cache
+                // scope (when focused inside one), but never start such a scope.
+                if n.is_dir() || hit.is_some_and(|h| h.actionable()) {
+                    stack.push((child, next, hit.map(|h| h.child(&n.lname))));
+                }
+            }
         }
     }
     report.tier0.sort_by(|a, b| b.bytes.cmp(&a.bytes));
@@ -369,6 +341,17 @@ mod tests {
         for path in [
             r"D:\work\Temp\project",
             r"D:\work\CrashDumpsArchive",
+            r"D:\Projects\MyGame\CrashDumps",
+            r"D:\Projects\MyGame\ShaderCache",
+            r"C:\Projects\AppData\Local\Temp",
+            r"C:\Projects\Windows\Minidump",
+            r"D:\Projects\pip\Cache",
+            r"D:\Projects\npm-cache",
+            r"C:\Users\Bob\AppData\Local\CrashDumps-old",
+            r"C:\Users\Bob\AppData\Local\Temp.\file",
+            r"C:\Users\Bob\AppData\Local\Temp\secret:stream",
+            r"\\server\Users\Bob\AppData\Local\Temp",
+            r"Users\Bob\AppData\Local\Temp",
             r"C:\npm-cache-old",
             r"C:\MyMinidump",
         ] {
@@ -408,15 +391,40 @@ mod tests {
             RiskTier::Tier1Caution
         );
         assert!(check_hard_redline(Path::new(r"C:\Temp\..\Windows\System32")).is_some());
+        for path in [
+            r"C:\Users\Bob\AppData\Local\Temp\Documents\x",
+            r"C:\Users\Bob\AppData\Local\CrashDumps\.ssh",
+            r"C:\Users\Bob\AppData\Local\Temp\..\data",
+            r"C:\Users\Bob\AppData\Local\Temp\Windows\\System32",
+            r"C:\ProgramData\Microsoft\Windows",
+            r"C:\Program Files (x86)\Steam\steamapps\shadercache",
+            r"D:\SpaceCleanerBackups\Temp",
+            r"C:\Users\Bob\AppData\Local\Temp\OneDrive - Family",
+        ] {
+            assert_eq!(
+                classify_path(Path::new(path)).unwrap().tier,
+                RiskTier::Redline,
+                "{path}"
+            );
+        }
     }
 
     #[test]
-    fn quick_scan_subtree_scopes_to_focus_dir() {
-        use space_core::filter::Filter;
-        use space_core::model::{NodeKind, SizeMode};
-        use space_core::scan::RawNode;
-        use std::path::PathBuf;
+    fn official_cache_actions_only_target_cache_roots() {
+        for name in [r"pip\Cache", "npm-cache"] {
+            let root = format!(r"C:\Users\A\AppData\Local\{name}");
+            assert_eq!(
+                classify_path(Path::new(&root)).unwrap().tier,
+                RiskTier::Tier0Safe
+            );
+            let child = format!(r"{root}\packages\files");
+            assert!(knowledge::identify(Path::new(&child)).is_some());
+            assert!(classify_path(Path::new(&child)).is_none());
+        }
+    }
 
+    fn fixture() -> Tree {
+        use space_core::scan::RawNode;
         let mk_file = |name: &str, bytes: u64| RawNode {
             name: name.into(),
             kind: NodeKind::File,
@@ -441,12 +449,12 @@ mod tests {
         };
 
         let raw = mk_dir(
-            r"D:\",
+            "Users",
             vec![
                 mk_dir(
                     "AppA",
                     vec![mk_dir(
-                        "Assets",
+                        "CrashDumps",
                         vec![mk_file("video.bin", 50 * 1024 * 1024)],
                     )],
                 ),
@@ -456,19 +464,102 @@ mod tests {
                         "AppData",
                         vec![mk_dir(
                             "Local",
-                            vec![mk_dir("Temp", vec![mk_file("b.tmp", 60 * 1024 * 1024)])],
+                            vec![
+                                mk_dir("Temp", vec![mk_file("b.tmp", 60 * 1024 * 1024)]),
+                                mk_dir(
+                                    "CrashDumps",
+                                    vec![mk_file("a.dmp", 4096), mk_file(".ssh", 1)],
+                                ),
+                                mk_file("npm-cache", 4096),
+                                mk_file("notes.txt", 256),
+                                mk_dir("pip", vec![mk_file("Cache", 2048)]),
+                                mk_dir("Google", vec![mk_file("Chrome", 2048)]),
+                            ],
                         )],
                     )],
                 ),
             ],
         );
-        let tree = Tree::from_scan(raw, PathBuf::from(r"D:\"));
+        Tree::from_scan(raw, PathBuf::from(r"D:\Users"))
+    }
+
+    #[test]
+    fn eligible_node_requires_real_directories_and_preserves_manual_files() {
+        let tree = fixture();
+        let id = |tail: &str| {
+            tree.find_node_by_path(Path::new(&format!(r"D:\Users\AppB\AppData\Local\{tail}")))
+                .unwrap()
+        };
+        assert!(eligible_node(&tree, id("notes.txt")));
+        assert!(eligible_node(&tree, id("Temp")));
+        assert!(eligible_node(&tree, id(r"Temp\b.tmp")));
+        assert!(!eligible_node(&tree, tree.root));
+        assert!(!eligible_node(&tree, u32::MAX));
+        for file in ["npm-cache", r"pip\Cache"] {
+            let target = id(file);
+            assert_eq!(
+                classify_path(&tree.path_of(target)).unwrap().tier,
+                RiskTier::Tier0Safe
+            );
+            assert!(!eligible_node(&tree, target), "{file}");
+        }
+        assert!(!eligible_node(&tree, id(r"Google\Chrome")));
+        assert!(!eligible_node(&tree, id(r"CrashDumps\.ssh")));
+        assert!(!eligible_node(&tree, id("CrashDumps")));
+    }
+
+    #[test]
+    fn unavailable_ancestors_and_descendants_block_manual_ai_and_focused_scan() {
+        use space_core::{filter::Filter, model::SizeMode};
+        let mut tree = fixture();
+        let vals = tree.compute_values(SizeMode::OnDisk, &Filter::default(), false, false);
+        let cache = tree
+            .find_node_by_path(Path::new(r"D:\Users\AppB\AppData\Local\Temp"))
+            .unwrap();
+        let file = tree.nodes[cache as usize].children[0];
+        let local = tree.nodes[cache as usize].parent;
+        let ancestor = tree.nodes[local as usize].parent;
+        tree.nodes[file as usize].flags = F_INCOMPLETE;
+        assert!(!eligible_node(&tree, cache));
+        assert!(!eligible_node(&tree, file));
+        assert!(quick_scan_tree(&tree, &vals, 1).tier0.is_empty());
+        tree.nodes[file as usize].flags = 0;
+        for blocked in [ancestor, cache, file] {
+            for flag in [F_REPARSE, F_DENIED, F_CLOUD_PLACEHOLDER] {
+                tree.nodes[blocked as usize].flags = flag;
+                assert!(!eligible_node(&tree, cache));
+                assert!(!eligible_node(&tree, file));
+                assert!(quick_scan_subtree(&tree, &vals, local, 1).tier0.is_empty());
+                assert!(
+                    knowledge::summarize(&tree, &vals, local)
+                        .iter()
+                        .all(|u| u.low_risk_bytes == 0)
+                );
+                tree.nodes[blocked as usize].flags = 0;
+            }
+        }
+        for kind in [
+            NodeKind::Link,
+            NodeKind::Other,
+            NodeKind::Free,
+            NodeKind::Unknown,
+        ] {
+            tree.nodes[file as usize].kind = kind;
+            assert!(!eligible_node(&tree, file));
+            assert!(!eligible_node(&tree, cache));
+        }
+    }
+
+    #[test]
+    fn quick_scan_subtree_scopes_to_focus_dir() {
+        use space_core::{filter::Filter, model::SizeMode};
+        let tree = fixture();
         let vals = tree.compute_values(SizeMode::OnDisk, &Filter::default(), false, false);
         let app_a = tree
-            .find_node_by_path(Path::new(r"D:\AppA"))
+            .find_node_by_path(Path::new(r"D:\Users\AppA"))
             .expect("AppA node");
         let app_b = tree
-            .find_node_by_path(Path::new(r"D:\AppB"))
+            .find_node_by_path(Path::new(r"D:\Users\AppB"))
             .expect("AppB node");
 
         let sub_a = quick_scan_subtree(&tree, &vals, app_a, 1024);
@@ -476,6 +567,15 @@ mod tests {
 
         let sub_b = quick_scan_subtree(&tree, &vals, app_b, 1024);
         assert_eq!(sub_b.tier0.len(), 1);
+        assert_eq!(sub_b.protected_redline_count, 1);
         assert!(sub_b.tier0[0].path.to_lowercase().contains("appb"));
+        assert_eq!(
+            quick_scan_tree(&tree, &vals, 1024).total_reclaimable_bytes(),
+            60 << 20
+        );
+        assert_eq!(
+            knowledge::summarize(&tree, &vals, tree.root)[0].low_risk_bytes,
+            60 << 20
+        );
     }
 }

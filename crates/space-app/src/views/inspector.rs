@@ -327,12 +327,21 @@ impl SpaceCleanerApp {
                 .text_center()
                 .py(px(t.spacing + 3.)),
             );
-            let mut options = row().child(
-                btn("plan", "按容量规划", t, cx, |a, _| {
-                    a.assistant.planning = !a.assistant.planning
-                })
-                .text_color(t.accent),
-            );
+            let mut options = row()
+                .child(
+                    btn("plan", "离线规划", t, cx, |a, _| {
+                        a.center(CleanupPage::Plan)
+                    })
+                    .text_color(t.accent),
+                )
+                .child(btn("usage", "软件占用", t, cx, |a, _| {
+                    a.tab = MainTab::Software
+                }));
+            if self.prev_snapshot_time.is_some() {
+                options = options.child(btn("growth", "空间变化", t, cx, |a, _| {
+                    a.tab = MainTab::Changes
+                }));
+            }
             if id != self.view_root {
                 options = options.child(btn("scope", "诊断当前目录", t, cx, |a, _| {
                     a.analyze(a.view_root, false)
@@ -346,44 +355,49 @@ impl SpaceCleanerApp {
                     }));
             }
             body = body.child(options);
-            if self.assistant.planning {
-                let mut plan = card(t)
-                    .child(label("当前浏览目录 · 希望腾出多少 GB？", t))
-                    .child(row().child(self.field(ActiveField::Goal, "自定义 GB", t, cx)));
-                let mut goals = row();
-                for gb in [5, 10, 20, 50] {
-                    goals = goals.child(btn(
-                        format!("goal-{gb}"),
-                        gb.to_string(),
-                        t,
-                        cx,
-                        move |a, _| a.assistant.goal = gb.to_string(),
-                    ));
-                }
-                let mut prefs = row();
-                for (i, name) in ["保守", "均衡", "深度"].iter().enumerate() {
-                    prefs = prefs.child(
-                        btn(format!("strategy-{i}"), *name, t, cx, move |a, _| {
-                            a.assistant.preference = i
-                        })
-                        .when(self.assistant.preference == i, |el| primary(el, t)),
-                    );
-                }
-                plan = plan
-                    .child(goals)
-                    .child(prefs)
-                    .child(note(
-                        "可在下方补充保留要求。只生成方案，清理前逐项确认。",
-                        t,
-                    ))
-                    .child(primary(
-                        btn("make-plan", "生成清理方案", t, cx, |a, _| a.plan()),
-                        t,
-                    ));
-                body = body.child(plan);
-            }
         }
-        if let Some(rule) = classify_path(&path) {
+        if let Some(entry) = space_ai::knowledge::identify(&path) {
+            let mut info = card(t)
+                .child(heading(
+                    format!("{} · {}", entry.software, entry.category),
+                    t,
+                ))
+                .child(note(entry.description.clone(), t));
+            if let Some(rule) = classify_path(&path) {
+                info = info.child(row().child(badge(rule.tier, t)).child(note(
+                    if entry.regenerable {
+                        "可重新生成"
+                    } else {
+                        "可能无法重建"
+                    },
+                    t,
+                )));
+            }
+            info = info.child(note(entry.side_effect.clone(), t));
+            if !entry.related_processes.is_empty() {
+                let running: Vec<_> = entry
+                    .related_processes
+                    .iter()
+                    .filter(|name| {
+                        self.insights.inventory.as_ref().is_some_and(|inv| {
+                            inv.running
+                                .iter()
+                                .any(|proc| proc.eq_ignore_ascii_case(name))
+                        })
+                    })
+                    .cloned()
+                    .collect();
+                info = info.child(if running.is_empty() {
+                    note(
+                        format!("相关进程：{}", entry.related_processes.join("、")),
+                        t,
+                    )
+                } else {
+                    note(format!("扫描时正在运行：{}", running.join("、")), t).text_color(t.warning)
+                });
+            }
+            body = body.child(info);
+        } else if let Some(rule) = classify_path(&path) {
             body = body
                 .child(row().child(badge(rule.tier, t)).child(note(rule.title, t)))
                 .child(note(rule.side_effect, t));
@@ -654,7 +668,7 @@ impl SpaceCleanerApp {
                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(answer.clone()));
                         a.set_notice("已复制回答");
                     }))
-                    .when(current, |el| {
+                    .when(current && r.goal == 0, |el| {
                         el.child(btn("diagnose-chat", "生成清理建议", t, cx, |a, _| {
                             a.suggest_from_chat()
                         }))
@@ -716,28 +730,6 @@ impl SpaceCleanerApp {
                         )
                         .text_color(t.warning),
                     );
-                }
-                if r.goal > 0 {
-                    let direct: u64 = quick
-                        .iter()
-                        .filter(|&&idx| {
-                            matches!(
-                                self.cleanup_items[idx].action,
-                                CleanupActionKind::Official(_)
-                            )
-                        })
-                        .map(|&i| self.cleanup_items[i].bytes)
-                        .sum();
-                    summary = summary
-                        .child(meter(direct as f32 / r.goal as f32, t.accent, t))
-                        .child(note(
-                            format!(
-                                "目标 {} · 不计回收站及备份，预计仍差 {}",
-                                format_bytes(r.goal),
-                                format_bytes(r.goal.saturating_sub(direct))
-                            ),
-                            t,
-                        ));
                 }
                 if self.scans.restored && !quick.is_empty() {
                     summary = summary.child(note("缓存结果 · 可先加入待清理，再刷新复核", t));

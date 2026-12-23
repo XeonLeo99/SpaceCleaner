@@ -34,6 +34,11 @@ impl SpaceCleanerApp {
     }
     pub(super) fn handle_async_ai_msg(&mut self, msg: AsyncAiMsg, cx: &mut Context<Self>) {
         match msg {
+            AsyncAiMsg::Software(epoch, inventory) => {
+                if self.insights.epoch == epoch {
+                    self.insights.inventory = Some(inventory);
+                }
+            }
             AsyncAiMsg::CleanupRejected(err) => {
                 self.cleanup_busy = false;
                 self.close_pending = false;

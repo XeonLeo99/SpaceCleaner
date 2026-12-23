@@ -1,0 +1,83 @@
+{
+  "category": "通讯与协作",
+  "entries": [
+    {
+      "software": "微信",
+      "paths": ["%USERPROFILE%/Documents/WeChat Files", "%USERPROFILE%/Documents/xwechat_files", "%USERPROFILE%/xwechat_files", "%DRIVE%/WeChat Files", "%DRIVE%/xwechat_files", "%APPDATA%/Tencent/WeChat", "%APPDATA%/Tencent/xwechat", "%LOCALAPPDATA%/Tencent/WeChat", "%ProgramFiles%/Tencent/Weixin", "%ProgramFiles(x86)%/Tencent/WeChat"],
+      "description": "微信客户端、账号配置、本地聊天数据库及接收的文件。",
+      "side_effect": "聊天记录和附件可能没有云端副本，请先备份并通过微信存储管理操作。",
+      "regenerable": false, "related_processes": ["WeChat.exe", "Weixin.exe"]
+    },
+    {
+      "software": "QQ",
+      "paths": ["%USERPROFILE%/Documents/Tencent Files", "%DRIVE%/Tencent Files", "%APPDATA%/Tencent/QQ", "%APPDATA%/QQ", "%LOCALAPPDATA%/Tencent/QQ", "%ProgramFiles%/Tencent/QQNT", "%ProgramFiles(x86)%/Tencent/QQ"],
+      "description": "QQ 客户端、账号、聊天记录和接收文件。",
+      "side_effect": "历史消息与附件可能无法重新下载，请通过 QQ 管理本地数据。",
+      "regenerable": false, "related_processes": ["QQ.exe"]
+    },
+    {
+      "software": "企业微信",
+      "paths": ["%USERPROFILE%/Documents/WXWork", "%APPDATA%/Tencent/WeWork", "%LOCALAPPDATA%/WXWork", "%ProgramFiles(x86)%/WXWork"],
+      "description": "企业微信的组织账号、会话、工作文件和本地配置。",
+      "side_effect": "移除可能损坏工作数据，请在客户端内管理。",
+      "regenerable": false, "related_processes": ["WXWork.exe"]
+    },
+    {
+      "software": "钉钉",
+      "paths": ["%APPDATA%/DingTalk", "%LOCALAPPDATA%/DingTalk", "%USERPROFILE%/Documents/DingTalk", "%ProgramFiles(x86)%/DingDing"],
+      "description": "钉钉客户端、会话、接收文件和工作区数据。",
+      "side_effect": "删除可能影响登录和未同步文件，请使用钉钉内置清理。",
+      "regenerable": false, "related_processes": ["DingTalk.exe"]
+    },
+    {
+      "software": "飞书",
+      "paths": ["%APPDATA%/LarkShell", "%LOCALAPPDATA%/Feishu", "%LOCALAPPDATA%/LarkShell"],
+      "description": "飞书客户端、文档离线数据与消息附件。",
+      "side_effect": "请通过客户端管理存储，避免丢失本地文件和未同步更改。",
+      "regenerable": false, "related_processes": ["Feishu.exe", "Lark.exe"]
+    },
+    {
+      "software": "Microsoft Teams",
+      "paths": ["%APPDATA%/Microsoft/Teams", "%LOCALAPPDATA%/Microsoft/Teams", "%LOCALAPPDATA%/Packages/MSTeams_8wekyb3d8bbwe"],
+      "description": "Teams 客户端、消息、会议和账号数据。",
+      "side_effect": "移除可能重置会话、配置和未同步数据。",
+      "regenerable": false, "related_processes": ["Teams.exe", "ms-teams.exe"]
+    },
+    {
+      "software": "Telegram Desktop",
+      "paths": ["%APPDATA%/Telegram Desktop", "%USERPROFILE%/Downloads/Telegram Desktop"],
+      "description": "Telegram 本地会话、下载文件和媒体数据。",
+      "side_effect": "移除 tdata 可能丢失会话，请在应用内管理媒体缓存。",
+      "regenerable": false, "related_processes": ["Telegram.exe"]
+    },
+    {
+      "software": "Discord",
+      "paths": ["%APPDATA%/discord", "%LOCALAPPDATA%/Discord"],
+      "description": "Discord 客户端、账号会话和用户配置。",
+      "side_effect": "移除用户目录可能重置设置并退出登录。",
+      "regenerable": false, "related_processes": ["Discord.exe"]
+    },
+    {
+      "software": "Discord",
+      "paths": ["%APPDATA%/discord/GPUCache", "%APPDATA%/discord/Code Cache"],
+      "description": "Discord 的图形和脚本编译缓存。",
+      "side_effect": "下次启动可能稍慢，缓存会重新生成。",
+      "regenerable": true, "related_processes": ["Discord.exe"],
+      "cleanup": {"tier": "Tier1Caution", "title": "Discord 脚本与图形缓存", "action": "退出 Discord 后备份清理"}
+    },
+    {
+      "software": "Slack",
+      "paths": ["%APPDATA%/Slack", "%LOCALAPPDATA%/slack"],
+      "description": "Slack 工作区、账号及客户端数据。",
+      "side_effect": "直接删除会重置本机登录和配置，请在应用内管理。",
+      "regenerable": false, "related_processes": ["slack.exe"]
+    },
+    {
+      "software": "Microsoft Outlook",
+      "paths": ["%LOCALAPPDATA%/Microsoft/Outlook", "%APPDATA%/Microsoft/Outlook", "%USERPROFILE%/Documents/Outlook Files"],
+      "description": "Outlook 邮件、离线数据和本地归档。",
+      "side_effect": "本地 PST 归档和未同步邮件可能无法恢复，请在 Outlook 内管理。",
+      "regenerable": false, "related_processes": ["OUTLOOK.EXE", "olk.exe"]
+    }
+  ]
+}

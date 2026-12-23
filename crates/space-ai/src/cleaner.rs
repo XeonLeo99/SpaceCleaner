@@ -1,7 +1,7 @@
 //! Safe cleanup executor:
 //! - Mandatory hard-redline & symlink/canonicalize escape guard
 //! - Running process blocker detection (Win32 ToolHelp32)
-//! - Tier 0: Windows Recycle Bin (`SHFileOperationW` with `FOF_ALLOWUNDO`)
+//! - Tier 0: Windows Recycle Bin only (`ITransferSource::RecycleItem`)
 //! - Tier 1/2: Cross-drive backup with `manifest.json` (aborts deletion if backup fails)
 //! - Whitelisted official cleanup commands (never executes arbitrary LLM shell strings)
 //! - Real volume free-space delta measurement & 7-day rollback management
@@ -68,9 +68,99 @@ pub struct ScannedTarget {
     pub is_dir: bool,
     pub modified: i64,
     pub len: u64,
+    pub identity: Option<FileIdentity>,
+}
+
+/// Volume-scoped identity of a file or directory, independent of its name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileIdentity {
+    volume: u64,
+    id: [u8; 16],
+}
+
+/// Capture when adding the target to the cleanup list. Never follow a final link.
+pub fn file_identity(path: &Path) -> Result<FileIdentity> {
+    inspect_target(path).map(|(identity, _)| identity)
+}
+
+fn reject_link(meta: &fs::Metadata) -> Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            bail!("包含重解析点，已跳过");
+        }
+    }
+    if meta.is_symlink() {
+        bail!("包含符号链接，已跳过");
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn inspect_target(path: &Path) -> Result<(FileIdentity, fs::Metadata)> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
+        FILE_READ_ATTRIBUTES, FileIdInfo, GetFileInformationByHandleEx,
+    };
+
+    // Read attributes and the full 128-bit ID (including on ReFS) from one handle.
+    let file = fs::File::options()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    let meta = file.metadata()?;
+    reject_link(&meta)?;
+    let mut info = std::mem::MaybeUninit::<FILE_ID_INFO>::uninit();
+    // SAFETY: the handle stays open, and the buffer matches FileIdInfo exactly.
+    let info = unsafe {
+        if GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            info.as_mut_ptr().cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        ) == 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        info.assume_init()
+    };
+    let identity = FileIdentity {
+        volume: info.VolumeSerialNumber,
+        id: info.FileId.Identifier,
+    };
+    if identity.id == [0; 16] || identity.id == [0xff; 16] {
+        bail!("无法获取有效的文件标识");
+    }
+    Ok((identity, meta))
+}
+
+#[cfg(unix)]
+fn inspect_target(path: &Path) -> Result<(FileIdentity, fs::Metadata)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(path)?;
+    reject_link(&meta)?;
+    let identity = FileIdentity {
+        volume: meta.dev(),
+        id: u128::from(meta.ino()).to_le_bytes(),
+    };
+    Ok((identity, meta))
+}
+
+#[cfg(not(any(windows, unix)))]
+fn inspect_target(_path: &Path) -> Result<(FileIdentity, fs::Metadata)> {
+    bail!("当前平台不支持文件标识校验")
 }
 
 impl CleanupJobItem {
+    fn expected_identity(&self) -> Result<FileIdentity> {
+        self.scanned
+            .and_then(|s| s.identity)
+            .ok_or_else(|| anyhow::anyhow!("缺少文件标识，请重新扫描"))
+    }
+
     fn recheck(&self) -> Result<()> {
         let Some(expected) = self.scanned else {
             if matches!(self.action, CleanupActionKind::Official(_)) && self.path.parent().is_none()
@@ -79,12 +169,14 @@ impl CleanupJobItem {
             }
             bail!("没有有效的扫描记录");
         };
-        let meta = fs::symlink_metadata(&self.path)?;
+        let expected_id = self.expected_identity()?;
+        let (identity, meta) = inspect_target(&self.path)?;
         let changed = meta
             .modified()?
             .duration_since(std::time::UNIX_EPOCH)?
             .as_secs() as i64;
-        if expected.is_dir != meta.is_dir()
+        if expected_id != identity
+            || expected.is_dir != meta.is_dir()
             || (!meta.is_dir() && expected.len != meta.len())
             || (expected.modified > 0 && expected.modified != changed)
         {
@@ -133,16 +225,6 @@ pub struct CleanupBatchReport {
     pub running_blockers: Vec<String>,
 }
 
-const KNOWN_CACHE_PROCESSES: &[(&str, &str)] = &[
-    ("chrome.exe", "Chrome 浏览器"),
-    ("msedge.exe", "Edge 浏览器"),
-    ("code.exe", "VS Code"),
-    ("java.exe", "Java / Gradle 守护进程"),
-    ("wechat.exe", "微信"),
-    ("qq.exe", "QQ"),
-    ("jianyingpro.exe", "剪映专业版"),
-];
-
 #[cfg(windows)]
 pub fn detect_running_blockers() -> Vec<String> {
     use std::mem::size_of;
@@ -152,7 +234,10 @@ pub fn detect_running_blockers() -> Vec<String> {
         TH32CS_SNAPPROCESS,
     };
 
-    let mut found: HashSet<&'static str> = HashSet::new();
+    let mut found = HashSet::new();
+    let known: HashSet<_> = crate::knowledge::related_processes()
+        .map(str::to_ascii_lowercase)
+        .collect();
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap == INVALID_HANDLE_VALUE {
@@ -168,10 +253,8 @@ pub fn detect_running_blockers() -> Vec<String> {
                     .position(|&c| c == 0)
                     .unwrap_or(entry.szExeFile.len());
                 let name = String::from_utf16_lossy(&entry.szExeFile[..end]).to_ascii_lowercase();
-                for &(exe, label) in KNOWN_CACHE_PROCESSES {
-                    if name == exe {
-                        found.insert(label);
-                    }
+                if known.contains(&name) {
+                    found.insert(name);
                 }
                 if Process32NextW(snap, &mut entry) == 0 {
                     break;
@@ -180,7 +263,7 @@ pub fn detect_running_blockers() -> Vec<String> {
         }
         CloseHandle(snap);
     }
-    let mut list: Vec<String> = found.into_iter().map(String::from).collect();
+    let mut list: Vec<String> = found.into_iter().collect();
     list.sort();
     list
 }
@@ -188,6 +271,22 @@ pub fn detect_running_blockers() -> Vec<String> {
 #[cfg(not(windows))]
 pub fn detect_running_blockers() -> Vec<String> {
     Vec::new()
+}
+
+/// Only report processes associated with a selected directory. Never persist
+/// a machine-wide process list in a cleanup report.
+pub fn job_blockers(items: &[CleanupJobItem]) -> Vec<String> {
+    let running = detect_running_blockers();
+    let mut relevant: Vec<_> = items
+        .iter()
+        .filter_map(|item| crate::knowledge::identify(&item.path))
+        .flat_map(|entry| entry.related_processes.iter())
+        .filter(|name| running.iter().any(|exe| exe.eq_ignore_ascii_case(name)))
+        .cloned()
+        .collect();
+    relevant.sort();
+    relevant.dedup();
+    relevant
 }
 
 pub fn validate_cleanup_target(path: &Path) -> Result<PathBuf> {
@@ -226,16 +325,7 @@ fn check_subtree(path: &Path) -> Result<()> {
             bail!("包含受保护项目：{reason}");
         }
         let meta = fs::symlink_metadata(&p)?;
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            if meta.file_attributes() & 0x400 != 0 {
-                bail!("包含重解析点，已跳过");
-            }
-        }
-        if meta.is_symlink() {
-            bail!("包含符号链接，已跳过");
-        }
+        reject_link(&meta)?;
         if meta.is_dir() {
             for e in fs::read_dir(p)? {
                 stack.push(e?.path());
@@ -268,7 +358,7 @@ pub fn execute_cleanup_batch(
     progress: &CleanupProgress,
 ) -> CleanupBatchReport {
     progress.total.store(items.len(), Relaxed);
-    let running_blockers = detect_running_blockers();
+    let running_blockers = job_blockers(items);
     let mut outcomes = Vec::with_capacity(items.len());
     let before = list_windows_drives();
     let mut backup_manifest: Option<BackupManifest> = None;
@@ -286,17 +376,23 @@ pub fn execute_cleanup_batch(
             Err(e)
         } else {
             match item.action {
-                CleanupActionKind::Official(cmd) => run_official_cmd(cmd, &item.path),
+                CleanupActionKind::Official(cmd) => run_official_cmd(cmd, item),
                 CleanupActionKind::RecycleBin => (|| {
-                    safe_recycle_path(&item.path)?;
+                    let valid = validate_cleanup_target(&item.path)?;
+                    recycle_checked(&valid, item.expected_identity()?)?;
                     Ok("已安全移入回收站".to_string())
                 })(),
                 CleanupActionKind::RecycleContents => (|| {
                     let dir = validate_cleanup_target(&item.path)?;
                     let mut skipped = 0;
-                    for entry in fs::read_dir(dir)? {
+                    let expected = item.expected_identity()?;
+                    for entry in fs::read_dir(&dir)? {
                         if progress.cancel.load(Relaxed) {
                             bail!("已停止，部分内容可能已移入回收站");
+                        }
+                        // Moving a child changes the directory's mtime, but never its ID.
+                        if file_identity(&dir)? != expected {
+                            bail!("清理目录已被替换，已停止");
                         }
                         if let Ok(entry) = entry
                             && safe_recycle_path(&entry.path()).is_ok()
@@ -306,7 +402,7 @@ pub fn execute_cleanup_batch(
                         skipped += 1;
                     }
                     if skipped > 0 {
-                        bail!("部分完成，跳过 {skipped} 个占用、受保护或不可访问的项目");
+                        bail!("跳过 {skipped} 个占用、受保护或无法移入回收站的项目");
                     }
                     Ok("内容已移入回收站，保留目录".into())
                 })(),
@@ -461,7 +557,9 @@ fn sanitize_backup_name(path: &Path) -> String {
 fn backup_single_path(src: &Path, backup_dir: &Path) -> Result<BackupItem> {
     let safe = sanitize_backup_name(src);
     let dst = backup_dir.join(safe);
-    let is_dir = src.is_dir();
+    let meta = fs::symlink_metadata(src)?;
+    reject_link(&meta)?;
+    let is_dir = meta.is_dir();
     let size_bytes = if is_dir {
         copy_dir_recursive(src, &dst)?
     } else {
@@ -483,14 +581,12 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<u64> {
     let mut total = 0u64;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
-        let ft = entry.file_type()?;
-        if ft.is_symlink() {
-            continue;
-        }
+        let meta = entry.metadata()?;
+        reject_link(&meta)?;
         let target = dst.join(entry.file_name());
-        if ft.is_dir() {
+        if meta.is_dir() {
             total = total.saturating_add(copy_dir_recursive(&entry.path(), &target)?);
-        } else if ft.is_file() {
+        } else if meta.is_file() {
             total = total.saturating_add(fs::copy(entry.path(), target)?);
         }
     }
@@ -524,8 +620,21 @@ fn clean_verified(live: &Path, saved: &Path, progress: &CleanupProgress) -> Resu
         bail!("已停止，未处理的文件保留原位");
     }
     validate_cleanup_target(live)?;
-    if saved.is_file() {
-        if !same_file_contents(live, saved)? {
+    let saved_meta = fs::symlink_metadata(saved)?;
+    reject_link(&saved_meta)?;
+    let (live_id, live_meta) = inspect_target(live)?;
+    if live_meta.is_dir() != saved_meta.is_dir() {
+        return Ok(1);
+    }
+    if saved_meta.is_file() {
+        // Reject hard links to the original and swaps during a long comparison.
+        let saved_id = file_identity(saved)?;
+        if live_id == saved_id
+            || !same_file_contents(live, saved)?
+            || file_identity(saved)? != saved_id
+            || file_identity(live)? != live_id
+            || progress.cancel.load(Relaxed)
+        {
             return Ok(1);
         }
         fs::remove_file(live)?;
@@ -687,7 +796,8 @@ pub fn delete_backup(manifest: &BackupManifest) -> Result<()> {
     Ok(())
 }
 
-fn run_official_cmd(cmd: OfficialCmd, scope: &Path) -> Result<String> {
+fn run_official_cmd(cmd: OfficialCmd, item: &CleanupJobItem) -> Result<String> {
+    let scope = &item.path;
     // A scoped suggestion must not silently clean another drive or another user's cache.
     if scope.parent().is_some() {
         let expected = validate_cleanup_target(scope)?;
@@ -704,6 +814,7 @@ fn run_official_cmd(cmd: OfficialCmd, scope: &Path) -> Result<String> {
         {
             bail!("工具默认缓存与所选目录不一致，已跳过");
         }
+        item.recheck()?;
     }
     let output = match cmd {
         OfficialCmd::PipCachePurge => Command::new("pip").args(["cache", "purge"]).output()?,
@@ -736,49 +847,98 @@ fn run_official_cmd(cmd: OfficialCmd, scope: &Path) -> Result<String> {
 /// Validates hard redlines + canonical path escape, then moves a single file/dir to Windows Recycle Bin.
 pub fn safe_recycle_path(path: &Path) -> Result<()> {
     let valid = validate_cleanup_target(path)?;
-    check_subtree(&valid)?;
-    move_to_recycle_bin(&valid)
+    recycle_checked(&valid, file_identity(&valid)?)
+}
+
+fn recycle_checked(valid: &Path, expected: FileIdentity) -> Result<()> {
+    check_subtree(valid)?;
+    move_to_recycle_bin(valid, expected)
 }
 
 #[cfg(windows)]
-fn move_to_recycle_bin(path: &Path) -> Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use std::ptr::{null, null_mut};
-    use windows_sys::Win32::UI::Shell::{
-        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW,
-        SHFileOperationW,
+fn move_to_recycle_bin(path: &Path, expected: FileIdentity) -> Result<()> {
+    use anyhow::Context;
+    use windows::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
     };
-
-    // SHFileOperationW requires a double-null-terminated UTF-16 string.
-    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
-    wide.push(0);
-    wide.push(0);
-
-    let mut op = SHFILEOPSTRUCTW {
-        hwnd: null_mut(),
-        wFunc: FO_DELETE,
-        pFrom: wide.as_ptr(),
-        pTo: null(),
-        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI) as u16,
-        fAnyOperationsAborted: 0,
-        hNameMappings: null_mut(),
-        lpszProgressTitle: null(),
+    use windows::Win32::UI::Shell::{
+        BHID_Transfer, FOLDERID_RecycleBinFolder, IShellItem, ITransferSource, KF_FLAG_DEFAULT,
+        SHCreateItemFromParsingName, SHGetKnownFolderItem, TSF_NORMAL,
     };
-    let rc = unsafe { SHFileOperationW(&mut op) };
-    if rc != 0 || op.fAnyOperationsAborted != 0 {
-        bail!("移入回收站失败（错误码 {rc}）");
+    use windows::core::HSTRING;
+
+    struct Apartment;
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            // Balance both S_OK and S_FALSE, after dropping all Shell objects.
+            unsafe { CoUninitialize() }
+        }
+    }
+
+    // SAFETY: all Shell objects and the COM guard stay on the calling thread.
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE).ok()?;
+        let _apartment = Apartment;
+        let bin: IShellItem =
+            SHGetKnownFolderItem(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None)
+                .context("无法打开系统回收站")?;
+        let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path), None)?;
+        let source: ITransferSource = item.GetParent()?.BindToHandler(None, &BHID_Transfer)?;
+        if file_identity(path)? != expected {
+            bail!("目标已被替换，已取消移入回收站");
+        }
+        // RecycleItem requires a recycle destination and returns the recycled item.
+        // Never issue a delete request, even when this provider cannot recycle.
+        source
+            .RecycleItem(&item, &bin, TSF_NORMAL.0 as u32)
+            .map_err(|e| anyhow::anyhow!("系统不支持回收此项目或移入回收站失败：{e}"))?;
+        if path.try_exists()? {
+            bail!("回收后原路径仍存在，无法确认操作完成");
+        }
     }
     Ok(())
 }
 
 #[cfg(not(windows))]
-fn move_to_recycle_bin(_path: &Path) -> Result<()> {
+fn move_to_recycle_bin(_path: &Path, _expected: FileIdentity) -> Result<()> {
     bail!("仅支持 Windows 回收站")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_dir() -> tempfile::TempDir {
+        // Windows runners may expose TEMP as an 8.3 path (RUNNER~1).
+        let temp = fs::canonicalize(std::env::temp_dir()).unwrap();
+        #[cfg(windows)]
+        let temp = PathBuf::from(temp.to_str().unwrap().trim_start_matches(r"\\?\"));
+        tempfile::Builder::new()
+            .prefix("sc_cleaner_")
+            .tempdir_in(temp)
+            .unwrap()
+    }
+
+    fn scanned_job(path: &Path) -> CleanupJobItem {
+        let (identity, meta) = inspect_target(path).unwrap();
+        CleanupJobItem {
+            path: path.into(),
+            title: "test".into(),
+            action: CleanupActionKind::RecycleBin,
+            estimated_bytes: meta.len(),
+            scanned: Some(ScannedTarget {
+                len: meta.len(),
+                is_dir: meta.is_dir(),
+                modified: meta
+                    .modified()
+                    .unwrap()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64,
+                identity: Some(identity),
+            }),
+        }
+    }
 
     #[test]
     fn redline_path_is_always_rejected_by_cleaner() {
@@ -788,34 +948,152 @@ mod tests {
 
     #[test]
     fn changed_file_is_rejected_before_touching_it() {
-        let path = std::env::temp_dir().join(format!("space-changed-{}.tmp", std::process::id()));
+        let dir = test_dir();
+        let path = dir.path().join("changed.tmp");
+        fs::write(&path, b"a").unwrap();
+        let mut job = scanned_job(&path);
+        job.scanned.as_mut().unwrap().modified = 0;
+        job.recheck().unwrap();
         fs::write(&path, b"replacement").unwrap();
-        let job = CleanupJobItem {
-            path: path.clone(),
-            title: "test".into(),
-            action: CleanupActionKind::RecycleBin,
-            estimated_bytes: 1,
-            scanned: Some(ScannedTarget {
-                len: 1,
-                is_dir: false,
-                modified: 0,
-            }),
-        };
         assert!(job.recheck().is_err());
-        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn replacement_with_identical_size_and_mtime_is_rejected() {
+        let dir = test_dir();
+        let path = dir.path().join("target");
+        fs::write(&path, b"original").unwrap();
+        let job = scanned_job(&path);
+        job.recheck().unwrap();
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        // Keep the old inode/file record allocated so it cannot be reused.
+        fs::rename(&path, dir.path().join("old")).unwrap();
+        fs::write(&path, b"replaced").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+        assert!(job.recheck().is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"replaced");
+    }
+
+    #[test]
+    fn missing_identity_and_replaced_directory_fail_closed() {
+        let dir = test_dir();
+        let target = dir.path().join("cache");
+        fs::create_dir(&target).unwrap();
+        let mut job = scanned_job(&target);
+        job.action = CleanupActionKind::RecycleContents;
+        job.scanned.as_mut().unwrap().modified = 0;
+        job.recheck().unwrap();
+        let identity = job.scanned.as_mut().unwrap().identity.take();
+        assert!(job.recheck().is_err());
+        job.scanned.as_mut().unwrap().identity = identity;
+        fs::rename(&target, dir.path().join("old")).unwrap();
+        fs::create_dir(&target).unwrap();
+        assert!(job.recheck().is_err());
+    }
+
+    #[test]
+    fn only_standalone_commands_can_omit_a_scan() {
+        let dir = test_dir();
+        let mut job = scanned_job(dir.path());
+        job.scanned = None;
+        assert!(job.recheck().is_err());
+        job.action = CleanupActionKind::Official(OfficialCmd::PipCachePurge);
+        assert!(job.recheck().is_err());
+        job.path = PathBuf::new();
+        job.recheck().unwrap();
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn directory_link_is_not_a_target_or_a_verified_backup() {
+        let dir = test_dir();
+        let live = dir.path().join("live");
+        let other = dir.path().join("other");
+        let link = dir.path().join("link");
+        for path in [&live, &other] {
+            fs::create_dir(path).unwrap();
+            fs::write(path.join("match"), b"keep").unwrap();
+        }
+        // Junctions do not require the Windows symlink creation privilege.
+        #[cfg(windows)]
+        assert!(
+            Command::new("cmd.exe")
+                .current_dir(dir.path())
+                .args(["/d", "/c", "mklink", "/J", "link", "other"])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        assert!(file_identity(&link).is_err());
+        assert!(check_subtree(dir.path()).is_err());
+        assert!(clean_verified(&live, &link, &CleanupProgress::default()).is_err());
+        assert_eq!(fs::read(live.join("match")).unwrap(), b"keep");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn denied_recycle_keeps_the_original() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        let dir = test_dir();
+        let path = dir.path().join("locked.tmp");
+        fs::write(&path, b"keep").unwrap();
+        let identity = file_identity(&path).unwrap();
+        let _lock = fs::File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)
+            .unwrap();
+        assert!(safe_recycle_path(&path).is_err());
+        assert_eq!(file_identity(&path).unwrap(), identity);
+        assert_eq!(fs::read(&path).unwrap(), b"keep");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "Requires a local Windows Recycle Bin; leaves one empty test file there"]
+    fn recycle_isolated_empty_file() {
+        let dir = test_dir();
+        let path = dir.path().join("space-cleaner-empty-test.tmp");
+        fs::File::create_new(&path).unwrap();
+        if let Err(error) = safe_recycle_path(&path) {
+            assert!(
+                path.try_exists().unwrap(),
+                "source lost on error: {error:#}"
+            );
+            panic!("source retained: {error:#}");
+        }
+        assert!(!path.try_exists().unwrap());
+    }
+
+    #[test]
+    fn hard_link_is_not_an_independent_backup() {
+        let dir = test_dir();
+        let live = dir.path().join("live");
+        let saved = dir.path().join("saved");
+        fs::write(&live, b"keep").unwrap();
+        fs::hard_link(&live, &saved).unwrap();
+        assert_eq!(
+            clean_verified(&live, &saved, &CleanupProgress::default()).unwrap(),
+            1
+        );
+        assert_eq!(fs::read(&live).unwrap(), b"keep");
     }
 
     #[test]
     fn backup_clean_and_restore_roundtrip() {
-        // GitHub's Windows runners may expose TEMP as an 8.3 path (RUNNER~1).
-        // Give the test the same long absolute paths as a normal scanned tree.
-        let temp = fs::canonicalize(std::env::temp_dir()).unwrap();
-        #[cfg(windows)]
-        let temp = PathBuf::from(temp.to_str().unwrap().trim_start_matches(r"\\?\"));
-        let base = temp.join(format!("sc_cleaner_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        let target_dir = base.join("sample_cache");
-        let backup_dir = base.join("backup_001");
+        let base = test_dir();
+        let target_dir = base.path().join("sample_cache");
+        let backup_dir = base.path().join("backup_001");
         fs::create_dir_all(&target_dir).unwrap();
         fs::create_dir_all(&backup_dir).unwrap();
 
@@ -859,6 +1137,5 @@ mod tests {
 
         delete_backup(&manifest).unwrap();
         assert!(!backup_dir.exists());
-        let _ = fs::remove_dir_all(&base);
     }
 }

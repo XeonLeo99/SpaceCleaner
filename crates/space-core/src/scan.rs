@@ -7,6 +7,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+// A read failed in this directory itself. Don't propagate this to ancestors:
+// their other children can still be compared independently.
+pub const F_INCOMPLETE: u8 = 1 << 4;
+
 pub struct RawNode {
     pub name: Box<str>,
     pub kind: NodeKind,
@@ -63,11 +67,15 @@ impl std::fmt::Display for ReadErrors {
 }
 
 impl ScanProgress {
-    fn record_error(&self, error: &std::io::Error) {
+    fn record_error(&self, flags: &mut u8, error: &std::io::Error) {
+        *flags |= F_INCOMPLETE;
         self.errors.fetch_add(1, Relaxed);
         let counter = match (error.raw_os_error(), error.kind()) {
             (Some(32 | 33), _) => &self.busy, // Windows sharing / lock violation
-            (_, std::io::ErrorKind::PermissionDenied) => &self.denied,
+            (_, std::io::ErrorKind::PermissionDenied) => {
+                *flags |= F_DENIED;
+                &self.denied
+            }
             (_, std::io::ErrorKind::NotFound) => &self.missing,
             _ => return,
         };
@@ -91,6 +99,28 @@ pub struct ScanResult {
     pub used_mft: bool,
 }
 
+impl ScanResult {
+    fn from_root(
+        mut root: RawNode,
+        progress: &ScanProgress,
+        started: Instant,
+        used_mft: bool,
+    ) -> Self {
+        let cancelled = progress.cancel.load(Relaxed);
+        if cancelled {
+            // An interrupted walk may have skipped arbitrary siblings.
+            root.flags |= F_INCOMPLETE;
+        }
+        Self {
+            root: Some(root),
+            error: None,
+            cancelled,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            used_mft,
+        }
+    }
+}
+
 #[cfg(test)]
 mod error_tests {
     use super::*;
@@ -103,7 +133,13 @@ mod error_tests {
             std::io::Error::from_raw_os_error(32),
             std::io::Error::other("read error"),
         ] {
-            progress.record_error(&err);
+            let mut flags = 0;
+            progress.record_error(&mut flags, &err);
+            assert_ne!(flags & F_INCOMPLETE, 0);
+            assert_eq!(
+                flags & F_DENIED != 0,
+                err.kind() == std::io::ErrorKind::PermissionDenied
+            );
         }
         assert_eq!(
             progress.read_errors(),
@@ -114,6 +150,18 @@ mod error_tests {
                 busy: 1
             }
         );
+    }
+
+    #[test]
+    fn failed_directory_open_marks_the_directory_even_without_permission_error() {
+        // Simulate a directory disappearing after its parent was enumerated.
+        let progress = ScanProgress::default();
+        let metadata = fs::metadata(".").unwrap();
+        let missing = std::env::current_exe().unwrap().join("missing");
+        let node = scan_dir(&progress, &missing, "missing".into(), &metadata, 4096);
+        assert_ne!(node.flags & F_INCOMPLETE, 0);
+        assert_eq!(node.flags & F_DENIED, 0);
+        assert_eq!(progress.read_errors().total, 1);
     }
 }
 
@@ -131,13 +179,7 @@ pub fn scan_path_with_options(
     // Fast path: elevated NTFS whole-drive scan via direct $MFT streaming when enabled.
     if prefer_mft {
         if let Some(mft_root) = mft::try_scan_ntfs_mft(path, &progress) {
-            return ScanResult {
-                root: Some(mft_root),
-                error: None,
-                cancelled: progress.cancel.load(Relaxed),
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                used_mft: true,
-            };
+            return ScanResult::from_root(mft_root, &progress, started, true);
         }
     }
 
@@ -186,13 +228,7 @@ pub fn scan_path_with_options(
     let root_name: Box<str> = path.to_string_lossy().into();
     let cluster = cluster_bytes(path);
     let root = pool.install(|| scan_dir(&progress, path, root_name, &md, cluster));
-    ScanResult {
-        root: Some(root),
-        error: None,
-        cancelled: progress.cancel.load(Relaxed),
-        elapsed_ms: started.elapsed().as_millis() as u64,
-        used_mft: false,
-    }
+    ScanResult::from_root(root, &progress, started, false)
 }
 
 #[cfg(windows)]
@@ -234,7 +270,7 @@ fn scan_dir(
     md: &fs::Metadata,
     cluster: u64,
 ) -> RawNode {
-    let meta = extract_meta(path, md, cluster);
+    let meta = extract_meta(path, md, cluster, progress);
     let mut node = RawNode {
         name,
         kind: NodeKind::Dir,
@@ -260,10 +296,7 @@ fn scan_dir(
     let rd = match fs::read_dir(path) {
         Ok(r) => r,
         Err(e) => {
-            if e.kind() == std::io::ErrorKind::PermissionDenied {
-                node.flags |= F_DENIED;
-            }
-            progress.record_error(&e);
+            progress.record_error(&mut node.flags, &e);
             return node;
         }
     };
@@ -276,7 +309,7 @@ fn scan_dir(
         let entry = match entry {
             Ok(entry) => entry,
             Err(e) => {
-                progress.record_error(&e);
+                progress.record_error(&mut node.flags, &e);
                 continue;
             }
         };
@@ -284,12 +317,12 @@ fn scan_dir(
         let emd = match entry.metadata() {
             Ok(meta) => meta,
             Err(e) => {
-                progress.record_error(&e);
+                progress.record_error(&mut node.flags, &e);
                 continue;
             }
         };
         let child_path = entry.path();
-        let cmeta = extract_meta(&child_path, &emd, cluster);
+        let cmeta = extract_meta(&child_path, &emd, cluster, progress);
         let ft = emd.file_type();
 
         if ft.is_symlink() || (cmeta.flags & F_REPARSE != 0 && ft.is_dir()) {
@@ -317,6 +350,7 @@ fn scan_dir(
         } else {
             NodeKind::Other
         };
+        node.flags |= cmeta.flags & F_INCOMPLETE;
         progress.files.fetch_add(1, Relaxed);
         progress.bytes.fetch_add(cmeta.alloc, Relaxed);
         node.children.push(RawNode {
@@ -360,7 +394,14 @@ struct EntryMeta {
 }
 
 #[cfg(windows)]
-pub(crate) fn allocation(path: &Path, attrs: u32, apparent: u64, cluster: u64) -> u64 {
+pub(crate) fn allocation(
+    path: &Path,
+    attrs: u32,
+    apparent: u64,
+    cluster: u64,
+    progress: &ScanProgress,
+    flags: &mut u8,
+) -> u64 {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_SPARSE_FILE, GetCompressedFileSizeW,
@@ -373,15 +414,24 @@ pub(crate) fn allocation(path: &Path, attrs: u32, apparent: u64, cluster: u64) -
             windows_sys::Win32::Foundation::SetLastError(0);
             GetCompressedFileSizeW(wide.as_ptr(), &mut high)
         };
-        if low != INVALID_FILE_SIZE || std::io::Error::last_os_error().raw_os_error() == Some(0) {
+        let error = std::io::Error::last_os_error();
+        if low != INVALID_FILE_SIZE || error.raw_os_error() == Some(0) {
             return ((high as u64) << 32) | low as u64;
         }
+        // The rounded fallback is still useful in the treemap, but a sparse
+        // file can appear to grow enormously when only this query failed.
+        progress.record_error(flags, &error);
     }
     apparent.div_ceil(cluster).saturating_mul(cluster)
 }
 
 #[cfg(windows)]
-fn extract_meta(path: &Path, md: &fs::Metadata, cluster: u64) -> EntryMeta {
+fn extract_meta(
+    path: &Path,
+    md: &fs::Metadata,
+    cluster: u64,
+    progress: &ScanProgress,
+) -> EntryMeta {
     use std::os::windows::fs::MetadataExt;
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
@@ -412,10 +462,10 @@ fn extract_meta(path: &Path, md: &fs::Metadata, cluster: u64) -> EntryMeta {
     }
 
     let apparent = if md.is_dir() { 0 } else { md.file_size() };
-    let alloc = if md.is_dir() || cloud_placeholder || apparent == 0 {
+    let alloc = if md.is_dir() || md.is_symlink() || cloud_placeholder || apparent == 0 {
         0
     } else {
-        allocation(path, attrs, apparent, cluster)
+        allocation(path, attrs, apparent, cluster, progress, &mut flags)
     };
 
     EntryMeta {
@@ -429,7 +479,12 @@ fn extract_meta(path: &Path, md: &fs::Metadata, cluster: u64) -> EntryMeta {
 }
 
 #[cfg(not(windows))]
-fn extract_meta(_path: &Path, md: &fs::Metadata, _cluster: u64) -> EntryMeta {
+fn extract_meta(
+    _path: &Path,
+    md: &fs::Metadata,
+    _cluster: u64,
+    _progress: &ScanProgress,
+) -> EntryMeta {
     let apparent = if md.is_dir() { 0 } else { md.len() };
     EntryMeta {
         alloc: apparent,

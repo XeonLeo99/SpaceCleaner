@@ -51,6 +51,8 @@ space/
     │   ├── provider.rs   # 四协议定义（OpenAI/Responses/Anthropic/Gemini）、URL/Key 校验与脱敏
     │   ├── quota.rs      # 本次使用额度（Token/缓存命中/费用）与剩余额度（远端查询 + 本地预算扣减）
     │   ├── rules.rs      # Windows 安全红线（强制拦截）与 Tier 0/1/2 本地快筛规则
+    │   ├── knowledge.rs  # 内嵌 JSON 知识库、路径组件索引、按软件聚合
+    │   ├── planner.rs    # 纯本地约束过滤、风险排序、容量缺口与清理预演
     │   ├── secrets.rs    # Windows DPAPI（CryptProtectData/UnprotectData）加密凭据读写
     │   ├── context.rs    # 从 Arena 树按 Token 预算导出紧凑 JSON 摘要（含巨型单文件）
     │   ├── client.rs     # 流式 HTTP 调用与远端余额查询（阶段 3）
@@ -94,12 +96,13 @@ space/
 
 ### 4.4 安全红线不变量
 
-- `space-ai/rules.rs` 中的 `REDLINE_PATTERNS` 是**不可配置、不可由 AI 覆盖**的强制拦截层，涵盖：
+- `space-ai/src/rules.rs` 中的 `check_hard_redline` 是**不可配置、不可由 AI 覆盖**的强制拦截层，涵盖：
   - 系统核心：`Windows\WinSxS`、`Windows\System32`、`Windows\SysWOW64`、`Windows\Installer`、`System Volume Information`、`DriverStore`、`$Recycle.Bin`；
   - 软件修复依赖：`Package Cache`、`InstallerCache`；
   - 个人高频高价值数据：`Documents`、`Desktop`、`Pictures`、`Videos`、`OneDrive`、`Tencent Files`、`WeChat Files`、`xwechat_files`、剪映 `User Data` 草稿；
   - 密钥凭据：`.ssh`、`.gnupg`、`.aws`、`.kube`。
 - 任何清理目标在执行前必须做路径规范化（拒绝 `..` 与指向红线目录的符号链接/Junction）。
+- 加入待清理或进入单项复核时记录卷序列号及 128 位文件 ID。刷新时对比路径、风险、动作、时间、大小和身份，失效项取消勾选。执行前重新打开目标复核；回收只请求 Windows Shell `ITransferSource::RecycleItem`，失败不改用永久删除。
 
 ### 4.5 空间助手与本地核验
 
@@ -109,7 +112,13 @@ space/
 - **可选费用估算**：按服务商、地址、币种和模型匹配用户确认的费率。估算费用 =（未命中缓存的输入 × 输入费率 + 缓存命中 × 缓存读取费率 + 输出 × 输出费率）/ 1,000,000。缓存读取费率留空时按输入费率计算。无费率、用量不完整或有额外缓存写入时仅统计用量，不计入估算金额。金额预算按服务商、地址和币种累计，启用后需要确认模型费率。实际扣费以服务商账单为准。
 - **恢复**：备份清理只处理已有备份且内容仍相同的文件，恢复同名文件默认保留两个版本。最近 30 条分析、20 条清理记录和未完成操作清单分别经当前 Windows 用户的 DPAPI 加密保存在应用数据目录。异常退出后可检查备份和重扫，不自动重放清理任务。
 
-### 4.6 工作区操作
+### 4.6 本地规划与软件归属
+
+- [知识库](crates/space-ai/knowledge/README.md) 只用完整路径组件匹配，按最具体的条目解释目录。软件统计在归属边界聚合，子树归属变化时扣除父级重复容量。识别软件不等于授予清理权限。
+- `app/insights.rs` 将当前浏览目录下的本地候选交给规划器，排除受保护、忽略、保留软件和近期变动项。时间取子树内最新的修改或创建时间。保守、均衡、深度分别允许至 Tier 0、1、2；父子路径不同时入选。结果不自动勾选。只有主动点击 AI 解读才发送方案摘要和至多 20 项；解释使用纯问答模式。
+- `SCHIS2` 快照保存不完整的范围，兼容 `SCHIS1`。基准选择近期同权限、根可读的快照，跳过两次扫描不完整的子树及受影响的上级汇总。增长问答优先附带互不重叠的增量，普通追问仅附精简上下文。
+
+### 4.7 工作区操作
 
 在“空间分析”切换分布图、混合、列表，拖动混合视图分界条调整比例。点击聚合块可查看其中的小项目。Ctrl 多选、Shift 连选列表项、Ctrl+C 复制路径、Alt+Enter 查看属性。点击助手建议定位项目；右键可保护路径或忽略建议。在设置中选择紧凑、标准、舒适三档信息密度。扫描根目录的详情提供 JSON 摘要导出，导出文件包含本机路径。
 

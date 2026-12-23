@@ -56,7 +56,8 @@ impl SpaceCleanerApp {
             ActiveField::Budget => Some(&mut self.budget_draft),
             ActiveField::ModelSearch => Some(&mut self.model_search),
             ActiveField::Question => Some(&mut self.assistant.question),
-            ActiveField::Goal => Some(&mut self.assistant.goal),
+            ActiveField::Goal => Some(&mut self.insights.goal),
+            ActiveField::PlanRequest => Some(&mut self.insights.request),
             ActiveField::InputPrice => Some(&mut self.prices[0]),
             ActiveField::OutputPrice => Some(&mut self.prices[1]),
             ActiveField::CachePrice => Some(&mut self.prices[2]),
@@ -72,7 +73,8 @@ impl SpaceCleanerApp {
             ActiveField::Budget => &self.budget_draft,
             ActiveField::ModelSearch => &self.model_search,
             ActiveField::Question => &self.assistant.question,
-            ActiveField::Goal => &self.assistant.goal,
+            ActiveField::Goal => &self.insights.goal,
+            ActiveField::PlanRequest => &self.insights.request,
             ActiveField::InputPrice => &self.prices[0],
             ActiveField::OutputPrice => &self.prices[1],
             ActiveField::CachePrice => &self.prices[2],
@@ -329,7 +331,10 @@ impl SpaceCleanerApp {
                     self.apply_filter(None);
                 } else if self.active_field == ActiveField::Question {
                     self.ask(false);
-                } else if self.active_field == ActiveField::Goal {
+                } else if matches!(
+                    self.active_field,
+                    ActiveField::Goal | ActiveField::PlanRequest
+                ) {
                     self.plan();
                 }
                 self.active_field = ActiveField::None;
@@ -436,7 +441,12 @@ impl EntityInputHandler for SpaceCleanerApp {
             buf.replace_range(r, &value);
             self.edit.caret = end;
             self.edit.anchor = end;
-            if self.active_field == ActiveField::Model {
+            if matches!(
+                self.active_field,
+                ActiveField::Goal | ActiveField::PlanRequest
+            ) {
+                self.insights.plan = None;
+            } else if self.active_field == ActiveField::Model {
                 self.load_rates();
             } else if self.active_field == ActiveField::BaseUrl {
                 self.load_billing();

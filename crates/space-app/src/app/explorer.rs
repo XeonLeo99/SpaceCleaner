@@ -212,6 +212,7 @@ impl SpaceCleanerApp {
             .enumerate()
             .filter(|(_, i)| {
                 i.source != "手动选择"
+                    && Path::new(&i.path) != scope
                     && Path::new(&i.path).starts_with(scope)
                     && !self.blocked(Path::new(&i.path))
             })

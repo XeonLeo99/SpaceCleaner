@@ -3,6 +3,7 @@ pub(crate) mod assistant;
 mod cleanup;
 pub(crate) mod explorer;
 mod input;
+pub(crate) mod insights;
 mod settings;
 pub(crate) mod workspace;
 use crate::theme::{AppleTheme, ThemeMode};
@@ -14,8 +15,7 @@ use gpui::{
 };
 use space_ai::cleaner::{
     BackupManifest, CleanupActionKind, CleanupBatchReport, CleanupJobItem, CleanupProgress,
-    OfficialCmd, delete_backup, detect_running_blockers, execute_cleanup_batch, list_backups,
-    restore_backup,
+    OfficialCmd, delete_backup, execute_cleanup_batch, list_backups, restore_backup,
 };
 use space_ai::client::{
     AiAnalysisResult, RemoteBalanceResult, fetch_remote_models, query_remote_balance,
@@ -53,6 +53,7 @@ use std::time::Duration;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum MainTab {
     Treemap,
+    Software,
     Ranking,
     Changes,
     Dupes,
@@ -103,6 +104,7 @@ pub(crate) enum ActiveField {
     ModelSearch,
     Question,
     Goal,
+    PlanRequest,
     InputPrice,
     OutputPrice,
     CachePrice,
@@ -110,6 +112,11 @@ pub(crate) enum ActiveField {
 
 #[derive(Clone, Debug)]
 pub(crate) struct SelectableCleanupItem {
+    pub(crate) node: u32,
+    pub(crate) identity: Option<space_ai::cleaner::FileIdentity>,
+    pub(crate) modified: i64,
+    pub(crate) created: i64,
+    pub(crate) software: String,
     pub(crate) path: String,
     pub(crate) bytes: u64,
     pub(crate) tier: RiskTier,
@@ -167,6 +174,7 @@ pub(crate) struct AnalysisTarget {
 }
 
 pub(crate) enum AsyncAiMsg {
+    Software(u64, insights::Inventory),
     CleanupRejected(String),
     Analysis(Box<assistant::Event>),
     Models(u64, Result<Vec<String>, String>),
@@ -181,6 +189,8 @@ pub(crate) enum AsyncAiMsg {
 }
 
 pub struct SpaceCleanerApp {
+    pub(crate) insights: insights::Insights,
+    pub(crate) comparison_exclusions: usize,
     pub(crate) assistant: assistant::Assistant,
     pub(crate) explorer: explorer::Explorer,
     pub(crate) prices: [String; 3],
@@ -348,7 +358,6 @@ impl SpaceCleanerApp {
                 spent_total: persisted.spent_total,
             },
         );
-        let running_blockers = detect_running_blockers();
         let backups = list_backups();
         let (async_tx, async_rx) = mpsc::channel();
 
@@ -357,6 +366,11 @@ impl SpaceCleanerApp {
             .join("operation.pending")
             .exists();
         let mut app = Self {
+            insights: insights::Insights {
+                goal: "10".into(),
+                ..Default::default()
+            },
+            comparison_exclusions: 0,
             assistant: assistant::Assistant {
                 preview_first: persisted.prefs.preview_first,
                 ..assistant::Assistant::load()
@@ -474,7 +488,7 @@ impl SpaceCleanerApp {
             stale_tree: false,
             cleanup_items: Vec::new(),
             cleanup_busy: false,
-            running_blockers,
+            running_blockers: Vec::new(),
             backups,
         };
 
@@ -571,9 +585,11 @@ impl Render for SpaceCleanerApp {
                             .flex()
                             .flex_col()
                             .overflow_hidden()
-                            .when(self.tree.is_some() && self.tab != MainTab::Cleanup, |el| {
-                                el.child(self.render_nav_bar(theme, cx))
-                            })
+                            .when(
+                                self.tree.is_some()
+                                    && !matches!(self.tab, MainTab::Cleanup | MainTab::Software),
+                                |el| el.child(self.render_nav_bar(theme, cx)),
+                            )
                             .child(self.render_main_stage(theme, cx)),
                     )
                     .when(self.show_inspector, |el| {

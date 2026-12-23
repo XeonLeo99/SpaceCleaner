@@ -44,6 +44,7 @@ impl SpaceCleanerApp {
         let mut tabs = row().p(px(10.));
         for (page, name) in [
             (CleanupPage::Suggestions, "清理建议"),
+            (CleanupPage::Plan, "离线规划"),
             (CleanupPage::Pending, "待清理"),
             (CleanupPage::History, "清理记录"),
             (CleanupPage::Backups, "备份与恢复"),
@@ -58,6 +59,7 @@ impl SpaceCleanerApp {
         let mut pane = scroll(format!("cleanup-{:?}-{}", self.cleanup_page, self.low_only));
         let locked = self.cleanup_busy || self.active_scan.is_some() || self.stale_tree;
         match self.cleanup_page {
+            CleanupPage::Plan => pane = pane.child(self.plan_view(t, cx)),
             CleanupPage::History => {
                 if !self.interrupted.is_empty() {
                     pane = pane.child(
@@ -222,6 +224,27 @@ impl SpaceCleanerApp {
                     );
                 }
                 if pending {
+                    if !self.insights.invalidated.is_empty() {
+                        pane = pane.child(
+                            card(t)
+                                .child(
+                                    note(
+                                        format!(
+                                            "{} 项已变化、失效或受保护，已取消勾选。",
+                                            self.insights.invalidated.len()
+                                        ),
+                                        t,
+                                    )
+                                    .text_color(t.warning),
+                                )
+                                .children(
+                                    self.insights
+                                        .invalidated
+                                        .iter()
+                                        .map(|path| label(path.clone(), t).text_ellipsis_middle()),
+                                ),
+                        );
+                    }
                     for (i, (scope, items)) in self.parked.iter().enumerate() {
                         let path = scope.clone();
                         let clear = scope.clone();
@@ -394,6 +417,7 @@ impl SpaceCleanerApp {
                     && !locked
                     && !self.low_only
                     && self.persisted.prefs.protected.is_empty()
+                    && self.persisted.prefs.ignored.is_empty()
                     && self.duplicate_guards.is_empty()
                 {
                     let mut commands = card(t)
@@ -422,7 +446,7 @@ impl SpaceCleanerApp {
             .when(
                 matches!(
                     self.cleanup_page,
-                    CleanupPage::Suggestions | CleanupPage::Pending
+                    CleanupPage::Suggestions | CleanupPage::Pending | CleanupPage::Plan
                 ),
                 |el| {
                     el.child(
@@ -477,6 +501,7 @@ impl SpaceCleanerApp {
         let mut body = scroll("confirm-list").p(px(4.));
         let title = match confirmation {
             Confirmation::Jobs(jobs) => {
+                body = body.child(super::insights::forecast(&self.preview_jobs(jobs), t));
                 for job in jobs {
                     let mut item = card(t)
                         .child(heading(

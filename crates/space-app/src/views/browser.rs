@@ -180,7 +180,7 @@ impl SpaceCleanerApp {
                 .p(px(18.))
                 .child(heading("磁盘概览", theme).text_lg())
                 .child(note(
-                    "扫描空间占用，查看可处理项目，或让 AI 制定清理方案。",
+                    "扫描后可按软件查看占用、离线规划清理，或让 AI 解释增长原因。",
                     theme,
                 ));
             if !self.interrupted.is_empty() {
@@ -351,6 +351,7 @@ impl SpaceCleanerApp {
                     })
                     .into_any_element()
             }
+            MainTab::Software => self.software_view(theme, cx),
             MainTab::Ranking => self.ranking(theme, cx),
             MainTab::Changes => self.changes_view(theme, cx),
             MainTab::Dupes => self.duplicates(theme, cx),
@@ -471,8 +472,35 @@ impl SpaceCleanerApp {
         .into_any_element()
     }
     fn changes_view(&self, t: AppleTheme, cx: &mut Context<Self>) -> AnyElement {
-        let mut pane = scroll("changes").child(heading("与上次完整扫描相比 · 按目录增长量排序", t));
-        if self.prev_snapshot_time.is_some() {
+        let mut pane = scroll("changes").child(heading("与最近可比扫描相比 · 按目录增长量排序", t));
+        if let Some(tree) = &self.tree
+            && tree.nodes[tree.root as usize].flags
+                & (space_core::scan::F_INCOMPLETE | space_core::model::F_DENIED)
+                != 0
+        {
+            return pane
+                .child(
+                    note(
+                        "扫描根目录未能完整读取，无法可靠对比。请核对访问权限并重新扫描。",
+                        t,
+                    )
+                    .text_color(t.warning),
+                )
+                .into_any_element();
+        }
+        if self.comparison_exclusions > 0 {
+            pane = pane.child(
+                note(
+                    format!(
+                        "已排除 {} 个读取不完整的范围及受影响的汇总。",
+                        self.comparison_exclusions
+                    ),
+                    t,
+                )
+                .text_color(t.warning),
+            );
+        }
+        if let Some(previous) = self.prev_snapshot_time {
             // Only top-level folders: summing parent and child deltas double counts growth.
             let (mut gain, mut loss) = (0u64, 0u64);
             for change in self.changes.iter().filter(|ch| !ch.rel_path.contains('/')) {
@@ -484,7 +512,7 @@ impl SpaceCleanerApp {
             }
             pane = pane.child(note(
                 format!(
-                    "一级目录 · 新增 {} · 减少 {} · 净变化 {}{}",
+                    "可比较的一级目录 · 新增 {} · 减少 {} · 净变化 {}{}",
                     format_bytes(gain),
                     format_bytes(loss),
                     if gain >= loss { "+" } else { "−" },
@@ -492,11 +520,26 @@ impl SpaceCleanerApp {
                 ),
                 t,
             ));
+            if self.changes.iter().any(|c| c.delta_bytes > 0) {
+                pane = pane.child(
+                    row()
+                        .child(primary(
+                            btn("explain-growth", "✦ 分析增长原因", t, cx, |a, _| {
+                                a.analyze_growth()
+                            }),
+                            t,
+                        ))
+                        .child(note(
+                            format!("对比基准：{}", super::inspector::age(previous)),
+                            t,
+                        )),
+                );
+            }
         }
         if self.changes.is_empty() {
             pane = pane.child(note(
                 if self.prev_snapshot_time.is_none() {
-                    "需要两次完整扫描才能比较。按 F5 刷新。"
+                    "暂无可比较的基准。按 F5 以相同权限重新扫描此范围即可比较。"
                 } else {
                     "暂无明显变化"
                 },

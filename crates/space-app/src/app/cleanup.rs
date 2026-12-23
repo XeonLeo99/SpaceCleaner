@@ -1,9 +1,11 @@
 use super::*;
+use space_ai::cleaner::file_identity;
 use std::path::Path;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum CleanupPage {
     Suggestions,
+    Plan,
     Pending,
     History,
     Backups,
@@ -26,9 +28,10 @@ fn local_action(path: &Path, tier: RiskTier, is_dir: bool) -> CleanupActionKind 
         return CleanupActionKind::RecycleBin;
     }
     let lower = path.to_string_lossy().to_ascii_lowercase();
-    if lower.ends_with(r"\pip\cache") {
+    let software = space_ai::knowledge::identify(path).map(|e| e.software.as_str());
+    if software == Some("Python pip") && lower.ends_with(r"\pip\cache") {
         CleanupActionKind::Official(OfficialCmd::PipCachePurge)
-    } else if lower.ends_with(r"\npm-cache") {
+    } else if software == Some("npm") && lower.ends_with(r"\npm-cache") {
         CleanupActionKind::Official(OfficialCmd::NpmCacheClean)
     } else {
         CleanupActionKind::RecycleContents
@@ -38,11 +41,7 @@ fn local_action(path: &Path, tier: RiskTier, is_dir: bool) -> CleanupActionKind 
 fn candidate(tree: &Tree, vals: &Values, id: u32, manual: bool) -> Option<SelectableCleanupItem> {
     let node = tree.nodes.get(id as usize)?;
     let path = tree.path_of(id);
-    if id == tree.root
-        || node.is_pseudo()
-        || check_hard_redline(&path).is_some()
-        || vals.size[id as usize] == 0
-    {
+    if vals.size[id as usize] == 0 || !space_ai::rules::eligible_node(tree, id) {
         return None;
     }
     let (tier, title, effect, action, source) = if let Some(rule) = classify_path(&path) {
@@ -65,6 +64,13 @@ fn candidate(tree: &Tree, vals: &Values, id: u32, manual: bool) -> Option<Select
         return None;
     };
     Some(SelectableCleanupItem {
+        node: id,
+        identity: None,
+        created: node.ctime,
+        modified: node.mtime,
+        software: space_ai::knowledge::identify(&path)
+            .map(|e| e.software.clone())
+            .unwrap_or_default(),
         path: path.to_str()?.to_string(),
         bytes: vals.size[id as usize],
         title,
@@ -78,6 +84,17 @@ fn candidate(tree: &Tree, vals: &Values, id: u32, manual: bool) -> Option<Select
 
 fn overlap(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
+}
+
+fn same_selection(old: &SelectableCleanupItem, new: &SelectableCleanupItem) -> bool {
+    old.identity.is_some()
+        && old.action == new.action
+        && old.tier == new.tier
+        && old.bytes == new.bytes
+        && old.modified == new.modified
+        && old.created == new.created
+        && old.path == new.path
+        && file_identity(Path::new(&new.path)).ok() == old.identity
 }
 
 fn quick_match(
@@ -193,6 +210,8 @@ impl SpaceCleanerApp {
             return;
         };
         self.protected_count = report.protected_redline_count;
+        self.insights.plan = None;
+        self.insights.invalidated.clear();
         let previous = std::mem::take(&mut self.cleanup_items);
         for c in report
             .tier0
@@ -211,20 +230,23 @@ impl SpaceCleanerApp {
         }
         for old in previous.into_iter().filter(|i| i.selected) {
             if self.blocked(Path::new(&old.path)) {
+                self.insights.invalidated.push(old.path);
                 continue;
             }
             if let Some(id) = tree.find_node_by_path(Path::new(&old.path))
                 && let Some(mut new) = candidate(tree, vals, id, true)
-                && new.action == old.action
-                && new.tier == old.tier
-                && new.bytes == old.bytes
+                && same_selection(&old, &new)
             {
                 new.selected = true;
+                new.identity = old.identity;
                 if let Some(i) = self.cleanup_items.iter_mut().find(|i| i.path == new.path) {
                     i.selected = true;
+                    i.identity = old.identity;
                 } else {
                     self.cleanup_items.push(new);
                 }
+            } else {
+                self.insights.invalidated.push(old.path);
             }
         }
     }
@@ -267,6 +289,14 @@ impl SpaceCleanerApp {
                             .is_some_and(|r| r.selected.contains(&path))))
                 || tree.nodes[id as usize].is_pseudo()
                 || check_hard_redline(&path).is_some()
+            {
+                continue;
+            }
+            if self
+                .assistant
+                .current
+                .as_ref()
+                .is_some_and(|r| !r.permits(&path))
             {
                 continue;
             }
@@ -354,6 +384,18 @@ impl SpaceCleanerApp {
                 return;
             }
         }
+        let identity = if adding {
+            match file_identity(Path::new(&item.path)) {
+                Ok(identity) => Some(identity),
+                Err(e) => {
+                    self.set_notice(format!("无法核对文件身份，已跳过：{e}"));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        self.cleanup_items[idx].identity = identity;
         self.cleanup_items[idx].selected = adding;
         self.set_notice(if adding {
             "已加入待清理"
@@ -425,15 +467,27 @@ impl SpaceCleanerApp {
                         is_dir: n.is_dir(),
                         modified: n.mtime,
                         len: n.apparent,
+                        identity: if quick.is_some() && !i.selected {
+                            file_identity(Path::new(&i.path)).ok()
+                        } else {
+                            i.identity
+                        },
                     }
                 }),
             })
             .collect();
+        if jobs
+            .iter()
+            .any(|job| job.scanned.as_ref().and_then(|s| s.identity).is_none())
+        {
+            self.set_notice("无法核对文件身份，请刷新后重新选择");
+            return;
+        }
         if let Err(e) = validate_jobs(tree, &jobs, &self.dup_groups) {
             self.set_notice(e);
             return;
         }
-        self.running_blockers = detect_running_blockers();
+        self.running_blockers = space_ai::cleaner::job_blockers(&jobs);
         self.confirmation = Some(Confirmation::Jobs(jobs));
     }
     pub(crate) fn confirm(&mut self) {
@@ -503,7 +557,10 @@ impl SpaceCleanerApp {
                 return;
             }
             Confirmation::Command(cmd) => {
-                if !self.persisted.prefs.protected.is_empty() || !self.duplicate_guards.is_empty() {
+                if !self.persisted.prefs.protected.is_empty()
+                    || !self.persisted.prefs.ignored.is_empty()
+                    || !self.duplicate_guards.is_empty()
+                {
                     let _ = std::fs::remove_file(log);
                     self.set_notice("独立命令无法核对保护目录及副本，请从具体缓存项发起");
                     return;
@@ -562,6 +619,7 @@ impl SpaceCleanerApp {
         });
     }
     pub(super) fn after_cleanup(&mut self, drives: Vec<DriveInfo>, backups: Vec<BackupManifest>) {
+        self.insights.plan = None;
         self.drives = drives;
         self.backups = backups;
         self.cleanup_busy = false;
@@ -627,7 +685,7 @@ mod tests {
                 "base",
                 vec![
                     node(
-                        "area",
+                        "Local",
                         vec![
                             node("CrashDumps", vec![node("test.dmp", vec![])]),
                             node("personal.txt", vec![]),
@@ -635,21 +693,34 @@ mod tests {
                         ],
                     ),
                     node(
-                        "area2",
+                        "Local2",
                         vec![node("CrashDumps", vec![node("dump.dmp", vec![])])],
                     ),
                 ],
             ),
-            PathBuf::from(r"C:\base"),
+            PathBuf::from(r"C:\Users\Alice\AppData"),
         )
+    }
+    #[test]
+    fn similar_names_inside_temp_never_launch_maintenance_commands() {
+        let nested = Path::new(r"C:\Users\Alice\AppData\Local\Temp\npm-cache");
+        let cache = Path::new(r"C:\Users\Alice\AppData\Local\npm-cache");
+        assert_eq!(
+            local_action(nested, RiskTier::Tier0Safe, true),
+            CleanupActionKind::RecycleContents
+        );
+        assert_eq!(
+            local_action(cache, RiskTier::Tier0Safe, true),
+            CleanupActionKind::Official(OfficialCmd::NpmCacheClean)
+        );
     }
     #[test]
     fn ai_cannot_elevate_risk_change_action_or_escape_scope() {
         let tree = fixture();
         let vals = tree.compute_values(SizeMode::OnDisk, &Filter::default(), false, false);
         let id = |s: &str| tree.find_node_by_path(&tree.root_path.join(s)).unwrap();
-        let scope = id("area");
-        let dumps = id(r"area\CrashDumps");
+        let scope = id("Local");
+        let dumps = id(r"Local\CrashDumps");
         let mut s = AiSuggestion {
             title: String::new(),
             reason: String::new(),
@@ -665,7 +736,12 @@ mod tests {
             Some(CleanupActionKind::RecycleContents)
         );
         assert_eq!(eligible(dumps, dumps, &s), None);
-        for target in [r"area2\CrashDumps", r"area\personal.txt", r"area\GPUCache"] {
+        assert_eq!(eligible(id("Local2"), dumps, &s), None);
+        for target in [
+            r"Local2\CrashDumps",
+            r"Local\personal.txt",
+            r"Local\GPUCache",
+        ] {
             assert_eq!(eligible(scope, id(target), &s), None);
         }
         for action in ["manual", "backup_clean", "pip_purge", "unknown"] {
@@ -686,9 +762,9 @@ mod tests {
             estimated_bytes: 42,
             scanned: None,
         };
-        let a = job(r"area\CrashDumps\test.dmp");
-        let b = job(r"area2\CrashDumps\dump.dmp");
-        assert!(validate_jobs(&tree, &[job("area"), a.clone()], &[]).is_err());
+        let a = job(r"Local\CrashDumps\test.dmp");
+        let b = job(r"Local2\CrashDumps\dump.dmp");
+        assert!(validate_jobs(&tree, &[job("Local"), a.clone()], &[]).is_err());
         let group = DuplicateGroup {
             nodes: vec![
                 tree.find_node_by_path(&a.path).unwrap(),

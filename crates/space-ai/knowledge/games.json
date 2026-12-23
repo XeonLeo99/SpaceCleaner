@@ -1,0 +1,83 @@
+{
+  "category": "游戏与平台",
+  "entries": [
+    {
+      "software": "Steam",
+      "paths": ["%ProgramFiles(x86)%/Steam", "%ProgramFiles%/Steam", "%LOCALAPPDATA%/Steam", "%DRIVE%/SteamLibrary/steamapps", "%DRIVE%/Steam/steamapps", "%DRIVE%/Steam/userdata", "%STEAM_PATH%"],
+      "description": "Steam 客户端、游戏库、创意工坊、用户配置与本地存档。",
+      "side_effect": "请在 Steam 存储管理中移动或卸载游戏；并非所有存档都已同步到云端。",
+      "regenerable": false, "related_processes": ["steam.exe", "steamwebhelper.exe"]
+    },
+    {
+      "software": "Steam",
+      "paths": ["%DRIVE%/SteamLibrary/steamapps/shadercache", "%DRIVE%/Steam/steamapps/shadercache", "%ProgramFiles(x86)%/Steam/steamapps/shadercache", "%ProgramFiles%/Steam/steamapps/shadercache"],
+      "description": "Steam 按游戏保存的着色器预编译缓存。",
+      "side_effect": "下次游戏启动会重新编译或下载着色器，可能暂时卡顿。",
+      "regenerable": true, "related_processes": ["steam.exe", "steamwebhelper.exe"],
+      "cleanup": {"tier": "Tier1Caution", "title": "Steam 着色器缓存", "action": "关闭 Steam 和游戏后备份清理"}
+    },
+    {
+      "software": "Epic Games",
+      "paths": ["%LOCALAPPDATA%/EpicGamesLauncher", "%ProgramData%/Epic/EpicGamesLauncher", "%ProgramFiles%/Epic Games", "%ProgramFiles(x86)%/Epic Games", "%DRIVE%/Epic Games"],
+      "description": "Epic 游戏安装目录、启动器及已安装游戏清单。",
+      "side_effect": "移除清单可能使已安装游戏无法识别，请使用启动器管理。",
+      "regenerable": false, "related_processes": ["EpicGamesLauncher.exe", "EpicWebHelper.exe"]
+    },
+    {
+      "software": "Minecraft",
+      "paths": ["%APPDATA%/.minecraft", "%LOCALAPPDATA%/Packages/Microsoft.MinecraftUWP_8wekyb3d8bbwe", "%APPDATA%/Minecraft Bedrock"],
+      "description": "Minecraft 世界存档、版本、模组和资源包。",
+      "side_effect": "删除世界存档可能永久丢失玩家创作，请先在游戏内导出备份。",
+      "regenerable": false, "related_processes": ["Minecraft.Windows.exe", "javaw.exe", "MinecraftLauncher.exe"]
+    },
+    {
+      "software": "Xbox",
+      "paths": ["%DRIVE%/XboxGames", "%LOCALAPPDATA%/Packages/Microsoft.GamingApp_8wekyb3d8bbwe"],
+      "description": "Xbox 应用和本机游戏库。",
+      "side_effect": "请在 Xbox 应用中管理游戏，避免破坏注册信息和本地存档。",
+      "regenerable": false, "related_processes": ["XboxPcApp.exe"]
+    },
+    {
+      "software": "Battle.net",
+      "paths": ["%ProgramData%/Battle.net", "%LOCALAPPDATA%/Battle.net", "%APPDATA%/Battle.net", "%ProgramFiles(x86)%/Battle.net"],
+      "description": "战网客户端、安装记录和更新数据。",
+      "side_effect": "强制移除可能中断更新或使游戏需要重新定位。",
+      "regenerable": false, "related_processes": ["Battle.net.exe", "Agent.exe"]
+    },
+    {
+      "software": "Riot Games",
+      "paths": ["%DRIVE%/Riot Games", "%LOCALAPPDATA%/Riot Games", "%ProgramData%/Riot Games"],
+      "description": "Riot 客户端、游戏内容与更新清单。",
+      "side_effect": "请通过启动器或系统应用设置卸载游戏。",
+      "regenerable": false, "related_processes": ["RiotClientServices.exe"]
+    },
+    {
+      "software": "WeGame",
+      "paths": ["%DRIVE%/WeGame", "%DRIVE%/WeGameApps", "%APPDATA%/Tencent/WeGame", "%ProgramFiles(x86)%/WeGame"],
+      "description": "腾讯 WeGame 客户端及下载的游戏。",
+      "side_effect": "应使用平台的游戏管理功能，手工移除可能丢失本地游戏数据。",
+      "regenerable": false, "related_processes": ["wegame.exe"]
+    },
+    {
+      "software": "米哈游启动器",
+      "paths": ["%DRIVE%/miHoYo Launcher", "%ProgramFiles%/miHoYo Launcher", "%APPDATA%/miHoYo Launcher", "%ProgramFiles%/HoYoPlay", "%DRIVE%/HoYoPlay"],
+      "description": "米哈游或 HoYoPlay 启动器、游戏资源与安装信息。",
+      "side_effect": "请在启动器内管理版本和资源，避免触发完整游戏重新下载。",
+      "regenerable": false, "related_processes": ["launcher.exe", "HYP.exe"]
+    },
+    {
+      "software": "Unity",
+      "paths": ["%LOCALAPPDATA%/Unity", "%APPDATA%/Unity", "%APPDATA%/UnityHub", "%ProgramFiles%/Unity", "%ProgramFiles%/Unity Hub"],
+      "description": "Unity 编辑器、Hub、资源包和用户设置。",
+      "side_effect": "删除可能导致项目无法用对应版本打开，请使用 Unity Hub 管理。",
+      "regenerable": false, "related_processes": ["Unity.exe", "Unity Hub.exe"]
+    },
+    {
+      "software": "Unreal Engine",
+      "paths": ["%LOCALAPPDATA%/UnrealEngine", "%LOCALAPPDATA%/Unreal Engine", "%UE-SharedDataCachePath%", "%UE-LocalDataCachePath%"],
+      "description": "虚幻引擎编辑器设置、派生资源和编译数据。",
+      "side_effect": "重建资源可能耗时较长；请在引擎设置中管理缓存。",
+      "regenerable": false, "related_processes": ["UnrealEditor.exe", "UE4Editor.exe"]
+    }
+  ]
+}

@@ -1,0 +1,181 @@
+{
+  "category": "开发工具",
+  "entries": [
+    {
+      "software": "Python pip",
+      "paths": ["%LOCALAPPDATA%/pip", "%APPDATA%/pip"],
+      "description": "Python 包安装工具的配置与下载数据。",
+      "side_effect": "配置可能包含私有源设置，请仅通过 pip 管理缓存。",
+      "regenerable": false, "related_processes": ["pip.exe", "python.exe"]
+    },
+    {
+      "software": "Python pip",
+      "paths": ["%LOCALAPPDATA%/pip/Cache", "%PIP_CACHE_DIR%"],
+      "description": "pip 下载的 Python 包与构建的 wheel 缓存。",
+      "side_effect": "下次安装可能需要重新下载或构建 Python 包。",
+      "regenerable": true, "related_processes": ["pip.exe", "python.exe"],
+      "cleanup": {"tier": "Tier0Safe", "title": "Python pip 缓存", "action": "运行 pip cache purge", "root_only": true}
+    },
+    {
+      "software": "npm",
+      "paths": ["%APPDATA%/npm", "%NPM_CONFIG_PREFIX%"],
+      "description": "npm 全局安装的命令与依赖。",
+      "side_effect": "移除将导致已安装命令无法使用。",
+      "regenerable": false, "related_processes": ["node.exe"]
+    },
+    {
+      "software": "npm",
+      "paths": ["%LOCALAPPDATA%/npm-cache", "%APPDATA%/npm-cache", "%NPM_CONFIG_CACHE%"],
+      "description": "npm 的包下载缓存和安装日志。",
+      "side_effect": "下次安装依赖需重新拉取；官方命令只处理当前配置的缓存。",
+      "regenerable": true, "related_processes": ["node.exe"],
+      "cleanup": {"tier": "Tier0Safe", "title": "npm 包缓存", "action": "运行 npm cache clean --force", "root_only": true}
+    },
+    {
+      "software": "Electron",
+      "paths": ["%LOCALAPPDATA%/electron/Cache", "%ELECTRON_CACHE%"],
+      "description": "构建 Electron 应用时下载的运行时压缩包。",
+      "side_effect": "下次构建时需要重新下载，离线构建可能失败。",
+      "regenerable": true, "related_processes": ["node.exe", "electron.exe"],
+      "cleanup": {"tier": "Tier0Safe", "title": "Electron 构建缓存", "action": "构建结束后清理缓存内容"}
+    },
+    {
+      "software": "Gradle",
+      "paths": ["%USERPROFILE%/.gradle", "%GRADLE_USER_HOME%"],
+      "description": "Gradle 用户目录、构建配置、发行版与依赖。",
+      "side_effect": "包含本机配置与仓库凭据，请勿整体移除。",
+      "regenerable": false, "related_processes": ["java.exe", "studio64.exe"]
+    },
+    {
+      "software": "Gradle",
+      "paths": ["%USERPROFILE%/.gradle/caches", "%GRADLE_USER_HOME%/caches"],
+      "description": "Gradle 编译产物与下载的项目依赖。",
+      "side_effect": "再次构建 Java 或 Android 项目需要重新下载依赖。",
+      "regenerable": true, "related_processes": ["java.exe", "studio64.exe"],
+      "cleanup": {"tier": "Tier2Confirm", "title": "Gradle 构建缓存", "action": "停止 Gradle 守护进程并确认后备份清理"}
+    },
+    {
+      "software": "Cargo",
+      "paths": ["%USERPROFILE%/.cargo", "%CARGO_HOME%"],
+      "description": "Rust 包管理器配置、凭据、用户安装的命令和依赖。",
+      "side_effect": "删除整个目录会破坏本地工具和仓库配置。",
+      "regenerable": false, "related_processes": ["cargo.exe", "rustc.exe"]
+    },
+    {
+      "software": "Cargo",
+      "paths": ["%USERPROFILE%/.cargo/registry", "%CARGO_HOME%/registry"],
+      "description": "Cargo 下载的 crate 索引、压缩包和解压源码。",
+      "side_effect": "下次编译 Rust 项目需重新拉取 crate，离线构建可能失败。",
+      "regenerable": true, "related_processes": ["cargo.exe", "rustc.exe"],
+      "cleanup": {"tier": "Tier2Confirm", "title": "Cargo Crate 缓存", "action": "确认可重新获取依赖后备份清理"}
+    },
+    {
+      "software": "Rustup",
+      "paths": ["%USERPROFILE%/.rustup", "%RUSTUP_HOME%"],
+      "description": "Rust 工具链、编译器和不同目标平台的标准库。",
+      "side_effect": "请使用 rustup 管理工具链，直接删除会影响开发环境。",
+      "regenerable": false, "related_processes": ["rustup.exe", "rustc.exe"]
+    },
+    {
+      "software": "NuGet",
+      "paths": ["%USERPROFILE%/.nuget/packages", "%NUGET_PACKAGES%"],
+      "description": ".NET 项目还原的全局依赖包。",
+      "side_effect": "再次构建需要重新还原，私有源或离线项目可能失败。",
+      "regenerable": true, "related_processes": ["dotnet.exe", "devenv.exe"],
+      "cleanup": {"tier": "Tier2Confirm", "title": "NuGet 包缓存", "action": "确认项目可还原后备份清理"}
+    },
+    {
+      "software": "Playwright",
+      "paths": ["%LOCALAPPDATA%/ms-playwright", "%PLAYWRIGHT_BROWSERS_PATH%"],
+      "description": "Playwright 自动化测试使用的浏览器内核。",
+      "side_effect": "测试前需通过 npx playwright install 重新安装。",
+      "regenerable": true, "related_processes": ["node.exe", "python.exe"],
+      "cleanup": {"tier": "Tier2Confirm", "title": "Playwright 测试浏览器内核", "action": "确认无测试任务后备份清理"}
+    },
+    {
+      "software": "Visual Studio Code",
+      "paths": ["%APPDATA%/Code", "%LOCALAPPDATA%/Programs/Microsoft VS Code", "%USERPROFILE%/.vscode", "%ProgramFiles%/Microsoft VS Code"],
+      "description": "VS Code 程序、扩展、用户设置、工作区状态及未保存文件备份。",
+      "side_effect": "直接移除可能丢失个人设置、未保存的更改和扩展数据。",
+      "regenerable": false, "related_processes": ["Code.exe"]
+    },
+    {
+      "software": "Visual Studio Code",
+      "paths": ["%APPDATA%/Code/GPUCache", "%APPDATA%/Code/Code Cache"],
+      "description": "VS Code 界面使用的脚本和渲染缓存。",
+      "side_effect": "下次启动稍慢，缓存将自动重建。",
+      "regenerable": true, "related_processes": ["Code.exe"],
+      "cleanup": {"tier": "Tier1Caution", "title": "VS Code 脚本与图形缓存", "action": "保存工作并退出编辑器后备份清理"}
+    },
+    {
+      "software": "Visual Studio",
+      "paths": ["%LOCALAPPDATA%/Microsoft/VisualStudio", "%APPDATA%/Microsoft/VisualStudio", "%ProgramFiles%/Microsoft Visual Studio", "%ProgramFiles(x86)%/Microsoft Visual Studio"],
+      "description": "Visual Studio 安装、扩展和开发环境设置。",
+      "side_effect": "请使用 Visual Studio Installer 管理组件，避免损坏编译环境。",
+      "regenerable": false, "related_processes": ["devenv.exe", "MSBuild.exe"]
+    },
+    {
+      "software": "JetBrains",
+      "paths": ["%APPDATA%/JetBrains", "%LOCALAPPDATA%/JetBrains", "%ProgramFiles%/JetBrains"],
+      "description": "JetBrains IDE 程序、索引、配置、插件与本地历史。",
+      "side_effect": "手工清理可能丢失 Local History，请使用 IDE 的缓存管理功能。",
+      "regenerable": false, "related_processes": ["idea64.exe", "pycharm64.exe", "rider64.exe"]
+    },
+    {
+      "software": "Android SDK",
+      "paths": ["%LOCALAPPDATA%/Android/Sdk", "%ANDROID_HOME%", "%ANDROID_SDK_ROOT%", "%USERPROFILE%/.android", "%ANDROID_AVD_HOME%"],
+      "description": "Android 构建工具、模拟器镜像和用户虚拟设备。",
+      "side_effect": "请使用 SDK Manager 或 Device Manager；虚拟设备可能含唯一的测试数据。",
+      "regenerable": false, "related_processes": ["studio64.exe", "emulator.exe", "adb.exe"]
+    },
+    {
+      "software": "Docker Desktop",
+      "paths": ["%LOCALAPPDATA%/Docker", "%APPDATA%/Docker", "%ProgramData%/DockerDesktop", "%ProgramFiles%/Docker", "%USERPROFILE%/.docker"],
+      "description": "Docker Desktop 引擎、镜像、容器和持久化卷。",
+      "side_effect": "删除虚拟磁盘可能永久丢失数据库与卷内容，请在 Docker 内管理。",
+      "regenerable": false, "related_processes": ["Docker Desktop.exe", "com.docker.backend.exe"]
+    },
+    {
+      "software": "Maven",
+      "paths": ["%USERPROFILE%/.m2"],
+      "description": "Maven 本地仓库、配置和本机发布的构件。",
+      "side_effect": "部分依赖可能只有本地副本，删除会影响构建。",
+      "regenerable": false, "related_processes": ["java.exe"]
+    },
+    {
+      "software": "pnpm",
+      "paths": ["%LOCALAPPDATA%/pnpm", "%PNPM_HOME%", "%USERPROFILE%/.pnpm-store"],
+      "description": "pnpm 共享依赖存储和全局命令。",
+      "side_effect": "影响多个共享依赖的项目，请通过 pnpm 管理存储。",
+      "regenerable": false, "related_processes": ["node.exe", "pnpm.exe"]
+    },
+    {
+      "software": "Yarn",
+      "paths": ["%LOCALAPPDATA%/Yarn/Cache", "%YARN_CACHE_FOLDER%"],
+      "description": "Yarn 包下载缓存。",
+      "side_effect": "移除后需要联网重新拉取依赖，请通过 Yarn 管理。",
+      "regenerable": true, "related_processes": ["node.exe"]
+    },
+    {
+      "software": "Go",
+      "paths": ["%LOCALAPPDATA%/go-build", "%GOCACHE%", "%GOMODCACHE%", "%GOPATH%/pkg/mod", "%USERPROFILE%/go/pkg/mod"],
+      "description": "Go 的编译和模块下载缓存。",
+      "side_effect": "再次构建可能需要联网或重新编译，请使用 go clean 管理。",
+      "regenerable": true, "related_processes": ["go.exe", "gopls.exe"]
+    },
+    {
+      "software": "Hugging Face",
+      "paths": ["%USERPROFILE%/.cache/huggingface", "%HF_HOME%", "%HF_HUB_CACHE%"],
+      "description": "本机模型权重、数据集和 Hugging Face 用户配置。",
+      "side_effect": "可能包含令牌及离线模型，请通过官方工具按需管理模型版本。",
+      "regenerable": false, "related_processes": ["python.exe"]
+    },
+    {
+      "software": "Ollama",
+      "paths": ["%USERPROFILE%/.ollama", "%OLLAMA_MODELS%", "%LOCALAPPDATA%/Ollama"],
+      "description": "本机大模型、用户定制模型与本地服务配置。",
+      "side_effect": "请通过 Ollama 管理模型；删除本地定制模型可能无法恢复。",
+      "regenerable": false, "related_processes": ["ollama.exe"]
+    }
+  ]
+}

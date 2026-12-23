@@ -62,6 +62,7 @@ impl SpaceCleanerApp {
         let wide = self.viewport.0 >= 1140.;
         let tabs = [
             (MainTab::Treemap, "空间分析"),
+            (MainTab::Software, "软件占用"),
             (MainTab::Ranking, "大文件"),
             (MainTab::Changes, "空间变化"),
             (MainTab::Dupes, "重复文件"),
@@ -103,6 +104,7 @@ impl SpaceCleanerApp {
                             a.context_menu = None;
                             a.hovered_node = None;
                         })
+                        .when(self.viewport.0 < 940., |b| b.px(px(5.)))
                         .when(self.tab == tab, |el| {
                             el.bg(t.card_bg)
                                 .text_color(t.accent)

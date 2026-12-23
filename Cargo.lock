@@ -4524,21 +4524,23 @@ dependencies = [
 
 [[package]]
 name = "space-ai"
-version = "0.2.0"
+version = "0.3.0-beta.1"
 dependencies = [
  "anyhow",
  "reqwest",
  "serde",
  "serde_json",
  "space-core",
+ "tempfile",
  "tokio",
  "ureq",
+ "windows 0.62.2",
  "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "space-app"
-version = "0.2.0"
+version = "0.3.0-beta.1"
 dependencies = [
  "anyhow",
  "gpui",
@@ -4553,7 +4555,7 @@ dependencies = [
 
 [[package]]
 name = "space-core"
-version = "0.2.0"
+version = "0.3.0-beta.1"
 dependencies = [
  "ntfs-reader",
  "rayon",

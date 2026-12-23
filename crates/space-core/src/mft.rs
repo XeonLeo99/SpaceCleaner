@@ -117,13 +117,16 @@ fn scan_ntfs_mft_inner(drive_root: &Path, progress: &Arc<ScanProgress>) -> Optio
             let alloc = if info.is_directory || cloud || apparent == 0 {
                 0
             } else {
-                crate::scan::allocation(&full_path, attrs, apparent, cluster)
+                crate::scan::allocation(&full_path, attrs, apparent, cluster, progress, &mut flags)
             };
 
             let mut parent_idx = 0usize;
             let mut seg_iter = rel.split('\\').filter(|s| !s.is_empty()).peekable();
             while let Some(seg) = seg_iter.next() {
                 let is_last = seg_iter.peek().is_none();
+                if is_last {
+                    nodes[parent_idx].flags |= flags & crate::scan::F_INCOMPLETE;
+                }
                 let key = (parent_idx, seg.to_lowercase());
                 if let Some(&existing) = child_lookup.get(&key) {
                     if is_last {

@@ -23,7 +23,7 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Setup Rust (MSVC)
         uses: dtolnay/rust-toolchain@stable
@@ -34,63 +34,111 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Run core & AI unit tests
+        id: core_tests
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Continue'
           cargo test --locked -p space-core -p space-ai 2>&1 | Tee-Object -FilePath test.log
-          $rc = $LASTEXITCODE
-          if ($rc -ne 0) {
-            Get-Content test.log | Where-Object { $_ -match '^test .* FAILED$|^error\[E\d+\]|^error:|^thread .*panicked at' } | Select-Object -Last 12 | ForEach-Object { Write-Output "::error::$_" }
-            "### ❌ core & AI tests failed" >> $env:GITHUB_STEP_SUMMARY
-            '```text' >> $env:GITHUB_STEP_SUMMARY
-            Get-Content test.log -Tail 80 >> $env:GITHUB_STEP_SUMMARY
-            '```' >> $env:GITHUB_STEP_SUMMARY
-            exit $rc
-          } else {
-            "### ✅ core & AI tests passed" >> $env:GITHUB_STEP_SUMMARY
-          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          '### ✅ core & AI tests passed' >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Verify Windows Recycle Bin with a disposable empty file
+        id: recycle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          cargo test --locked -p space-ai --lib cleaner::tests::recycle_isolated_empty_file -- --exact --ignored --nocapture 2>&1 | Tee-Object -FilePath recycle.log
+          if ($LASTEXITCODE -eq 0 -and (Select-String -Path recycle.log -SimpleMatch '1 passed')) {
+            '### ✅ Windows Shell recycled the isolated file' >> $env:GITHUB_STEP_SUMMARY
+          } elseif (Select-String -Path recycle.log -SimpleMatch 'source retained:') {
+            'unavailable=true' >> $env:GITHUB_OUTPUT
+            Write-Output '::warning::Recycle Bin unavailable on this runner. Verified that the source was retained.'
+            exit 0
+          } else { exit 1 }
+
+      - name: Record unavailable Recycle Bin and retained source
+        if: steps.recycle.outputs.unavailable == 'true'
+        shell: pwsh
+        run: Get-Content recycle.log -Tail 30 >> $env:GITHUB_STEP_SUMMARY
 
       - name: Build SpaceCleaner (Release)
+        id: build
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Continue'
           cargo build --locked --release -p space-app 2>&1 | Tee-Object -FilePath build.log
-          $rc = $LASTEXITCODE
-          if ($rc -ne 0) {
-            "### ❌ space-app build failed" >> $env:GITHUB_STEP_SUMMARY
-            '```text' >> $env:GITHUB_STEP_SUMMARY
-            Get-Content build.log -Tail 100 >> $env:GITHUB_STEP_SUMMARY
-            '```' >> $env:GITHUB_STEP_SUMMARY
-            exit $rc
-          } else {
-            "### ✅ space-app release build succeeded" >> $env:GITHUB_STEP_SUMMARY
-          }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          '### ✅ space-app release build succeeded' >> $env:GITHUB_STEP_SUMMARY
 
       - name: Test application interactions and cleanup policy
+        id: app_tests
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Continue'
           cargo test --locked --release -p space-app 2>&1 | Tee-Object -FilePath app-test.log
-          $rc = $LASTEXITCODE
-          if ($rc -ne 0) {
-            Get-Content app-test.log | Where-Object { $_ -match '^test .* FAILED$|^error\[E\d+\]|^error:|^thread .*panicked at' } | Select-Object -Last 12 | ForEach-Object { Write-Output "::error::$_" }
-            exit $rc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          '### ✅ space-app tests passed' >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Summarize Cargo failure
+        if: failure()
+        shell: pwsh
+        run: |
+          if ('${{ steps.core_tests.outcome }}' -eq 'failure') {
+            $label = 'core & AI tests'; $log = 'test.log'
+          } elseif ('${{ steps.recycle.outcome }}' -eq 'failure') {
+            $label = 'Windows Shell recycle test'; $log = 'recycle.log'
+          } elseif ('${{ steps.build.outcome }}' -eq 'failure') {
+            $label = 'space-app release build'; $log = 'build.log'
+          } elseif ('${{ steps.app_tests.outcome }}' -eq 'failure') {
+            $label = 'space-app tests'; $log = 'app-test.log'
+          } else { return }
+          "### ❌ $label failed" >> $env:GITHUB_STEP_SUMMARY
+          if (Test-Path $log) {
+            Select-String -Path $log -Pattern '^test .* FAILED$|^error(\[E\d+\])?:|^thread .*panicked at' |
+              Select-Object -First 12 | ForEach-Object { Write-Output "::error::$($_.Line)" }
+            '```text' >> $env:GITHUB_STEP_SUMMARY
+            Get-Content $log -Tail 100 >> $env:GITHUB_STEP_SUMMARY
+            '```' >> $env:GITHUB_STEP_SUMMARY
           }
 
-      - name: Stage release binary
+      - name: Stage Windows binary and SHA256
+        id: stage
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item target/release/space-cleaner.exe dist/SpaceCleaner-windows-x64.exe
+          $exe = 'SpaceCleaner-windows-x64.exe'
+          Copy-Item target/release/space-cleaner.exe "dist/$exe"
+          $sha = (Get-FileHash "dist/$exe" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$sha  $exe" | Set-Content "dist/$exe.sha256" -Encoding ascii
+          "SHA256: $sha" >> $env:GITHUB_STEP_SUMMARY
+          "sha256=$sha" >> $env:GITHUB_OUTPUT
+          $prerelease = $env:GITHUB_REF_NAME.Split('+')[0].Contains('-')
+          "prerelease=$($prerelease.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
           name: SpaceCleaner-windows-x64
-          path: dist/SpaceCleaner-windows-x64.exe
+          path: |
+            dist/SpaceCleaner-windows-x64.exe
+            dist/SpaceCleaner-windows-x64.exe.sha256
+          if-no-files-found: error
           retention-days: 14
 
       - name: Create GitHub Release (on tag)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/SpaceCleaner-windows-x64.exe
+          prerelease: ${{ steps.stage.outputs.prerelease == 'true' }}
+          fail_on_unmatched_files: true
+          files: |
+            dist/SpaceCleaner-windows-x64.exe
+            dist/SpaceCleaner-windows-x64.exe.sha256
+          body: |
+            ${{ steps.stage.outputs.prerelease == 'true' && '**预发布版**：建议先在测试目录扫描、预演。真实系统清理与恢复尚未全面验证，请先独立备份重要数据。' || '' }}
+
+            Windows x64：下载 `SpaceCleaner-windows-x64.exe`，核对 SHA256 后运行。
+
+            SHA256：`${{ steps.stage.outputs.sha256 }}`
+
+            [使用说明](${{ github.server_url }}/${{ github.repository }}/blob/${{ github.sha }}/README.md) · [更新日志](${{ github.server_url }}/${{ github.repository }}/blob/${{ github.sha }}/CHANGELOG.md) · [隐私说明](${{ github.server_url }}/${{ github.repository }}/blob/${{ github.sha }}/PRIVACY.md)

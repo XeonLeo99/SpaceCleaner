@@ -1,0 +1,86 @@
+{
+  "category": "浏览器",
+  "entries": [
+    {
+      "software": "Google Chrome",
+      "paths": ["%LOCALAPPDATA%/Google/Chrome", "%ProgramFiles%/Google/Chrome", "%ProgramFiles(x86)%/Google/Chrome"],
+      "description": "Chrome 程序和用户资料，包括书签、扩展、密码及站点数据。",
+      "side_effect": "删除用户资料可能丢失未同步的书签、历史和登录状态。",
+      "regenerable": false, "related_processes": ["chrome.exe"]
+    },
+    {
+      "software": "Google Chrome",
+      "paths": ["%LOCALAPPDATA%/Google/Chrome/User Data/{profile}/Cache"],
+      "description": "该 Chrome 配置下的网页资源缓存。",
+      "side_effect": "请通过浏览器清除缓存；下次访问需要重新下载资源。",
+      "regenerable": true, "related_processes": ["chrome.exe"]
+    },
+    {
+      "software": "Google Chrome",
+      "paths": ["%LOCALAPPDATA%/Google/Chrome/User Data/{profile}/GPUCache", "%LOCALAPPDATA%/Google/Chrome/User Data/{profile}/Code Cache", "%LOCALAPPDATA%/Google/Chrome/User Data/ShaderCache"],
+      "description": "Chrome 脚本或图形渲染缓存，不包含浏览器配置。",
+      "side_effect": "清理后重新编译脚本或着色器，首次加载可能变慢。",
+      "regenerable": true, "related_processes": ["chrome.exe"],
+      "cleanup": {"tier": "Tier1Caution", "title": "Chrome 脚本与图形缓存", "action": "关闭 Chrome 后备份清理"}
+    },
+    {
+      "software": "Google Chrome",
+      "paths": ["%LOCALAPPDATA%/Google/Chrome/User Data/OptGuideOnDeviceModel"],
+      "description": "Chrome 下载的端侧 AI 模型。",
+      "side_effect": "若未在 chrome://flags 关闭 optimization-guide-on-device-model，Chrome 可能自动重新下载模型。",
+      "regenerable": true, "related_processes": ["chrome.exe"],
+      "cleanup": {"tier": "Tier1Caution", "title": "Chrome 端侧 AI 模型", "action": "关闭 Chrome 后备份清理并检查模型设置"}
+    },
+    {
+      "software": "Microsoft Edge",
+      "paths": ["%LOCALAPPDATA%/Microsoft/Edge", "%ProgramFiles%/Microsoft/Edge", "%ProgramFiles(x86)%/Microsoft/Edge"],
+      "description": "Edge 程序和用户资料，包括收藏夹、密码、扩展和站点数据。",
+      "side_effect": "删除资料可能丢失本地收藏、账号和网站会话。",
+      "regenerable": false, "related_processes": ["msedge.exe"]
+    },
+    {
+      "software": "Microsoft Edge",
+      "paths": ["%LOCALAPPDATA%/Microsoft/Edge/User Data/{profile}/Cache"],
+      "description": "当前 Edge 配置的网页资源缓存。",
+      "side_effect": "请在浏览器内管理缓存，清理后资源需要重新下载。",
+      "regenerable": true, "related_processes": ["msedge.exe"]
+    },
+    {
+      "software": "Microsoft Edge",
+      "paths": ["%LOCALAPPDATA%/Microsoft/Edge/User Data/{profile}/GPUCache", "%LOCALAPPDATA%/Microsoft/Edge/User Data/{profile}/Code Cache", "%LOCALAPPDATA%/Microsoft/Edge/User Data/ShaderCache"],
+      "description": "Edge 脚本编译及图形渲染缓存。",
+      "side_effect": "首次打开页面可能稍慢，缓存将自动重建。",
+      "regenerable": true, "related_processes": ["msedge.exe"],
+      "cleanup": {"tier": "Tier1Caution", "title": "Edge 脚本与图形缓存", "action": "关闭 Edge 后备份清理"}
+    },
+    {
+      "software": "Brave",
+      "paths": ["%LOCALAPPDATA%/BraveSoftware/Brave-Browser", "%ProgramFiles%/BraveSoftware/Brave-Browser"],
+      "description": "Brave 浏览器、用户配置、钱包和站点数据。",
+      "side_effect": "删除配置可能导致书签、账号和钱包数据丢失。",
+      "regenerable": false, "related_processes": ["brave.exe"]
+    },
+    {
+      "software": "Brave",
+      "paths": ["%LOCALAPPDATA%/BraveSoftware/Brave-Browser/User Data/{profile}/GPUCache", "%LOCALAPPDATA%/BraveSoftware/Brave-Browser/User Data/{profile}/Code Cache", "%LOCALAPPDATA%/BraveSoftware/Brave-Browser/User Data/ShaderCache"],
+      "description": "Brave 的脚本和图形编译缓存。",
+      "side_effect": "重新生成期间页面加载可能变慢。",
+      "regenerable": true, "related_processes": ["brave.exe"],
+      "cleanup": {"tier": "Tier1Caution", "title": "Brave 脚本与图形缓存", "action": "关闭 Brave 后备份清理"}
+    },
+    {
+      "software": "Mozilla Firefox",
+      "paths": ["%APPDATA%/Mozilla/Firefox", "%LOCALAPPDATA%/Mozilla/Firefox", "%ProgramFiles%/Mozilla Firefox", "%ProgramFiles(x86)%/Mozilla Firefox"],
+      "description": "Firefox 程序、多套配置文件和关联的本地缓存。",
+      "side_effect": "配置中含书签、密码和扩展，请通过 Firefox 管理缓存。",
+      "regenerable": false, "related_processes": ["firefox.exe"]
+    },
+    {
+      "software": "Opera",
+      "paths": ["%APPDATA%/Opera Software/Opera Stable", "%LOCALAPPDATA%/Opera Software/Opera Stable", "%LOCALAPPDATA%/Programs/Opera"],
+      "description": "Opera 浏览器及其用户资料和本地缓存。",
+      "side_effect": "移除配置会丢失未同步的个人数据，请通过浏览器管理。",
+      "regenerable": false, "related_processes": ["opera.exe"]
+    }
+  ]
+}

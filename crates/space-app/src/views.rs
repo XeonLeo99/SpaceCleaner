@@ -2,6 +2,7 @@ mod browser;
 mod chrome;
 mod cleanup;
 mod explorer;
+mod insights;
 mod inspector;
 mod settings;
 use crate::app::{
