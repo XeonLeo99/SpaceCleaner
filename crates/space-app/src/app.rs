@@ -1,12 +1,13 @@
 use crate::theme::{AppleTheme, ThemeMode};
 use crate::treemap::TreemapState;
 use gpui::{
-    Context, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, ScrollEvent,
-    Window, div, prelude::*, px,
+    ClipboardItem, Context, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ScrollEvent, Window, div, prelude::*, px,
 };
 use space_ai::cleaner::{
     BackupManifest, CleanupActionKind, CleanupBatchReport, CleanupJobItem, OfficialCmd,
     delete_backup, detect_running_blockers, execute_cleanup_batch, list_backups, restore_backup,
+    safe_recycle_path,
 };
 use space_ai::client::{
     AiAnalysisResult, RemoteBalanceResult, ask_about_node, diagnose_disk, fetch_remote_models,
@@ -29,9 +30,9 @@ use space_core::history::{
 use space_core::layout::{ItemKind, hit_test};
 use space_core::model::{
     DriveInfo, SizeMode, Tree, Values, format_bytes, list_windows_drives, now_unix_secs,
-    open_in_explorer,
+    open_file_default, open_in_explorer, show_file_properties,
 };
-use space_core::scan::{ScanProgress, ScanResult, scan_path};
+use space_core::scan::{ScanProgress, ScanResult, scan_path_with_options};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -116,6 +117,27 @@ pub(crate) struct ActiveDupes {
     pub(crate) rx: Receiver<Vec<DuplicateGroup>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SplitterKind {
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SplitterDrag {
+    pub(crate) kind: SplitterKind,
+    pub(crate) start_x: f32,
+    pub(crate) start_width: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ContextMenuState {
+    pub(crate) node_id: u32,
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) delete_armed: bool,
+}
+
 pub(crate) struct AiProgressState {
     pub(crate) title: String,
     pub(crate) detail: String,
@@ -128,6 +150,7 @@ pub(crate) enum AsyncAiMsg {
     Balance(Result<RemoteBalanceResult, String>),
     ModelsFetched(Result<Vec<String>, String>),
     ElevationDone(Result<(), String>),
+    SingleDeleteDone(u32, String, Result<(), String>),
     CleanupDone(CleanupBatchReport),
 }
 
@@ -136,8 +159,13 @@ pub struct SpaceCleanerApp {
     pub(crate) active_field: ActiveField,
     pub(crate) theme_mode: ThemeMode,
     pub(crate) elevated: bool,
+    pub(crate) prefer_mft: bool,
     pub(crate) elev_busy: bool,
     pub(crate) last_used_mft: bool,
+    pub(crate) sidebar_width: f32,
+    pub(crate) inspector_width: f32,
+    pub(crate) splitter_drag: Option<SplitterDrag>,
+    pub(crate) context_menu: Option<ContextMenuState>,
     pub(crate) drives: Vec<DriveInfo>,
     pub(crate) tree: Option<Arc<Tree>>,
     pub(crate) vals: Option<Arc<Values>>,
@@ -272,8 +300,13 @@ impl SpaceCleanerApp {
             active_field: ActiveField::None,
             theme_mode: ThemeMode::Light,
             elevated,
+            prefer_mft: true,
             elev_busy: false,
             last_used_mft: false,
+            sidebar_width: 230.0,
+            inspector_width: 316.0,
+            splitter_drag: None,
+            context_menu: None,
             drives,
             tree: None,
             vals: None,
@@ -342,7 +375,7 @@ impl SpaceCleanerApp {
                 .timer(Duration::from_millis(80))
                 .await;
             let keep = this.update(cx, |app, cx| {
-                if app.poll_background_tasks() {
+                if app.poll_background_tasks(cx) {
                     cx.notify();
                 }
             });
@@ -352,16 +385,15 @@ impl SpaceCleanerApp {
         })
         .detach();
 
-        // Skip auto-scan when freshly relaunched via UAC or when cwd is Windows\System32.
-        let launched_elevated_arg = std::env::args().any(|a| a == "--elevated");
-        if !launched_elevated_arg {
-            if let Ok(cwd) = std::env::current_dir() {
-                let lower = cwd.to_string_lossy().to_ascii_lowercase();
-                if !lower.contains("\\windows\\system32") && !lower.ends_with("\\windows") {
-                    app.start_scan(cwd);
-                }
-            }
-        }
+        // Default to scanning C:\ immediately on startup (both normal and elevated modes).
+        let default_target = if PathBuf::from(r"C:\").exists() {
+            PathBuf::from(r"C:\")
+        } else if let Some(first) = app.drives.first() {
+            first.root.clone()
+        } else {
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+        };
+        app.start_scan(default_target);
         app
     }
 
@@ -377,7 +409,7 @@ impl SpaceCleanerApp {
         self.status_notice = Some(s);
     }
 
-    fn poll_background_tasks(&mut self) -> bool {
+    fn poll_background_tasks(&mut self, cx: &mut Context<Self>) -> bool {
         let mut changed = false;
 
         if let Some(scan) = &self.active_scan {
@@ -453,7 +485,7 @@ impl SpaceCleanerApp {
             match rx.try_recv() {
                 Ok(msg) => {
                     self.async_rx = None;
-                    self.handle_async_ai_msg(msg);
+                    self.handle_async_ai_msg(msg, cx);
                     changed = true;
                 }
                 Err(mpsc::TryRecvError::Empty) => {
@@ -493,7 +525,7 @@ impl SpaceCleanerApp {
         self.refresh_ai_preview_estimate();
     }
 
-    fn handle_async_ai_msg(&mut self, msg: AsyncAiMsg) {
+    fn handle_async_ai_msg(&mut self, msg: AsyncAiMsg, cx: &mut Context<Self>) {
         match msg {
             AsyncAiMsg::NodeAnswer(res) => {
                 self.ai_busy = false;
@@ -632,13 +664,30 @@ impl SpaceCleanerApp {
                 self.elev_busy = false;
                 match res {
                     Ok(()) => {
-                        self.set_notice("已打开管理员模式新窗口（请在新窗口中扫描 C 盘以启用 MFT 极速模式）");
+                        // Seamlessly close the old non-elevated instance once the elevated app launches.
+                        cx.quit();
                     }
                     Err(e) => {
                         self.set_notice(e);
                     }
                 }
             }
+            AsyncAiMsg::SingleDeleteDone(node_id, label, res) => match res {
+                Ok(()) => {
+                    if let Some(tree_arc) = self.tree.as_mut() {
+                        let tree = Arc::make_mut(tree_arc);
+                        if (node_id as usize) < tree.nodes.len() {
+                            tree.zero_out_subtree(node_id);
+                        }
+                    }
+                    self.recompute_values();
+                    self.drives = list_windows_drives();
+                    self.set_notice(format!("已安全移入回收站：{label}"));
+                }
+                Err(e) => {
+                    self.set_notice(format!("删除失败（{label}）：{e}"));
+                }
+            },
             AsyncAiMsg::CleanupDone(report) => {
                 self.cleanup_busy = false;
                 self.confirm_armed = false;
@@ -681,12 +730,13 @@ impl SpaceCleanerApp {
         let progress = Arc::new(ScanProgress::default());
         let p_clone = progress.clone();
         let path_clone = target.clone();
+        let prefer_mft = self.prefer_mft;
         let (tx, rx) = mpsc::channel();
         let spawn_res = std::thread::Builder::new()
             .name("spacecleaner-scan".into())
             .stack_size(16 * 1024 * 1024)
             .spawn(move || {
-                let res = scan_path(&path_clone, p_clone);
+                let res = scan_path_with_options(&path_clone, prefer_mft, p_clone);
                 let _ = tx.send(res);
             });
         if let Err(e) = spawn_res {
@@ -705,6 +755,131 @@ impl SpaceCleanerApp {
         if let Some(scan) = &self.active_scan {
             scan.progress.cancel.store(true, Relaxed);
             self.set_notice("正在取消扫描...");
+        }
+    }
+
+    pub(crate) fn toggle_mft_mode(&mut self) {
+        self.prefer_mft = !self.prefer_mft;
+        let label = if self.prefer_mft {
+            "已切换为 MFT 极速扫描模式（重新扫描整盘生效）"
+        } else {
+            "已切换为标准并行遍历模式（重新扫描生效）"
+        };
+        self.set_notice(label);
+        if let Some(tree) = &self.tree {
+            let root = tree.root_path.clone();
+            self.start_scan(root);
+        }
+    }
+
+    pub(crate) fn open_context_menu(&mut self, node_id: u32, pos_x: f32, pos_y: f32) {
+        let Some(tree) = &self.tree else { return };
+        if (node_id as usize) >= tree.nodes.len() || tree.nodes[node_id as usize].is_pseudo() {
+            return;
+        }
+        self.selected_node = Some(node_id);
+        self.context_menu = Some(ContextMenuState {
+            node_id,
+            x: pos_x.max(8.0),
+            y: pos_y.max(8.0),
+            delete_armed: false,
+        });
+    }
+
+    pub(crate) fn close_context_menu(&mut self) {
+        self.context_menu = None;
+    }
+
+    pub(crate) fn ctx_open_folder(&mut self, node_id: u32) {
+        self.context_menu = None;
+        if let Some(tree) = &self.tree {
+            let p = tree.path_of(node_id);
+            let _ = open_in_explorer(&p);
+        }
+    }
+
+    pub(crate) fn ctx_open_file(&mut self, node_id: u32) {
+        self.context_menu = None;
+        if let Some(tree) = &self.tree {
+            let p = tree.path_of(node_id);
+            if let Err(e) = open_file_default(&p) {
+                self.set_notice(format!("打开文件失败：{e}"));
+            }
+        }
+    }
+
+    pub(crate) fn ctx_show_properties(&mut self, node_id: u32) {
+        self.context_menu = None;
+        if let Some(tree) = &self.tree {
+            let p = tree.path_of(node_id);
+            if let Err(e) = show_file_properties(&p) {
+                self.set_notice(format!("打开属性窗口失败：{e}"));
+            }
+        }
+    }
+
+    pub(crate) fn ctx_copy_path(&mut self, node_id: u32, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        if let Some(tree) = &self.tree {
+            let p = tree.path_of(node_id).to_string_lossy().into_owned();
+            cx.write_to_clipboard(ClipboardItem::new_string(p.clone()));
+            self.set_notice(format!("已复制路径：{p}"));
+        }
+    }
+
+    pub(crate) fn ctx_safe_delete(&mut self, node_id: u32) {
+        let armed = self.context_menu.map(|m| m.delete_armed).unwrap_or(false);
+        if !armed {
+            if let Some(m) = self.context_menu.as_mut() {
+                m.delete_armed = true;
+            }
+            return;
+        }
+        self.context_menu = None;
+        let Some(tree) = &self.tree else { return };
+        let path = tree.path_of(node_id);
+        let label = tree.nodes[node_id as usize].name.to_string();
+        let (tx, rx) = mpsc::channel();
+        self.async_rx = Some(rx);
+        self.set_notice(format!("正在将 {label} 安全移入回收站..."));
+        std::thread::spawn(move || {
+            let res = safe_recycle_path(&path).map_err(|e| e.to_string());
+            let _ = tx.send(AsyncAiMsg::SingleDeleteDone(node_id, label, res));
+        });
+    }
+
+    pub(crate) fn start_splitter_drag(&mut self, kind: SplitterKind, ev: &MouseDownEvent) {
+        let start_width = match kind {
+            SplitterKind::Left => self.sidebar_width,
+            SplitterKind::Right => self.inspector_width,
+        };
+        self.context_menu = None;
+        self.hovered_node = None;
+        self.splitter_drag = Some(SplitterDrag {
+            kind,
+            start_x: f32::from(ev.position.x),
+            start_width,
+        });
+    }
+
+    fn handle_root_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        if let Some(drag) = self.splitter_drag {
+            let dx = f32::from(ev.position.x) - drag.start_x;
+            match drag.kind {
+                SplitterKind::Left => {
+                    self.sidebar_width = (drag.start_width + dx).clamp(160.0, 420.0);
+                }
+                SplitterKind::Right => {
+                    self.inspector_width = (drag.start_width - dx).clamp(250.0, 560.0);
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    fn handle_root_mouse_up(&mut self, _ev: &MouseUpEvent, cx: &mut Context<Self>) {
+        if self.splitter_drag.take().is_some() {
+            cx.notify();
         }
     }
 
@@ -1237,7 +1412,10 @@ impl SpaceCleanerApp {
                 self.navigate_up();
                 cx.notify();
             } else if key == "escape" {
-                if self.show_model_picker {
+                if self.context_menu.is_some() {
+                    self.context_menu = None;
+                    cx.notify();
+                } else if self.show_model_picker {
                     self.show_model_picker = false;
                     cx.notify();
                 } else if self.show_settings {
@@ -1331,12 +1509,7 @@ impl SpaceCleanerApp {
         let Some(item) = hit_item else { return };
 
         if ev.button == MouseButton::Right {
-            self.selected_node = Some(item.node);
-            if let Some(tree) = &self.tree {
-                if !tree.nodes[item.node as usize].is_pseudo() {
-                    let _ = open_in_explorer(&tree.path_of(item.node));
-                }
-            }
+            self.open_context_menu(item.node, f32::from(ev.position.x), f32::from(ev.position.y));
             cx.notify();
             return;
         }
@@ -1344,6 +1517,7 @@ impl SpaceCleanerApp {
         if ev.button != MouseButton::Left {
             return;
         }
+        self.context_menu = None;
 
         let now = std::time::Instant::now();
         let is_double = self
@@ -1410,8 +1584,12 @@ impl Render for SpaceCleanerApp {
 
         div()
             .id("spacecleaner-root")
+            .relative()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_mouse_move(cx.listener(Self::handle_root_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_root_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::handle_root_mouse_up))
             .size_full()
             .flex()
             .flex_col()
@@ -1427,6 +1605,7 @@ impl Render for SpaceCleanerApp {
                     .flex()
                     .flex_row()
                     .child(self.render_sidebar(theme, cx))
+                    .child(self.render_splitter(SplitterKind::Left, theme, cx))
                     .child(
                         div()
                             .flex_1()
@@ -1435,15 +1614,20 @@ impl Render for SpaceCleanerApp {
                             .flex()
                             .flex_col()
                             .child(self.render_filter_strip(theme, cx))
+                            .child(self.render_nav_bar(theme, cx))
                             .when(self.show_settings, |el| {
                                 el.child(self.render_settings_banner(theme, cx))
                             })
                             .child(self.render_main_stage(theme, cx)),
                     )
                     .when(self.show_inspector, |el| {
-                        el.child(self.render_inspector(theme, cx))
+                        el.child(self.render_splitter(SplitterKind::Right, theme, cx))
+                            .child(self.render_inspector(theme, cx))
                     }),
             )
             .child(self.render_status_bar(theme))
+            .when_some(self.context_menu, |el, menu| {
+                el.child(self.render_context_menu(menu, theme, cx))
+            })
     }
 }

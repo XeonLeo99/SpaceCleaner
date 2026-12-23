@@ -38,17 +38,27 @@ pub struct ScanResult {
 }
 
 pub fn scan_path(path: &Path, progress: Arc<ScanProgress>) -> ScanResult {
+    scan_path_with_options(path, true, progress)
+}
+
+pub fn scan_path_with_options(
+    path: &Path,
+    prefer_mft: bool,
+    progress: Arc<ScanProgress>,
+) -> ScanResult {
     let started = Instant::now();
 
-    // Fast path: elevated NTFS whole-drive scan via direct $MFT streaming.
-    if let Some(mft_root) = mft::try_scan_ntfs_mft(path, &progress) {
-        return ScanResult {
-            root: Some(mft_root),
-            error: None,
-            cancelled: progress.cancel.load(Relaxed),
-            elapsed_ms: started.elapsed().as_millis() as u64,
-            used_mft: true,
-        };
+    // Fast path: elevated NTFS whole-drive scan via direct $MFT streaming when enabled.
+    if prefer_mft {
+        if let Some(mft_root) = mft::try_scan_ntfs_mft(path, &progress) {
+            return ScanResult {
+                root: Some(mft_root),
+                error: None,
+                cancelled: progress.cancel.load(Relaxed),
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                used_mft: true,
+            };
+        }
     }
 
     let md = match fs::symlink_metadata(path) {

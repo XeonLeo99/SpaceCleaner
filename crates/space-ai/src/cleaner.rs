@@ -437,6 +437,12 @@ fn run_official_cmd(cmd: OfficialCmd) -> Result<String> {
     }
 }
 
+/// Validates hard redlines + canonical path escape, then moves a single file/dir to Windows Recycle Bin.
+pub fn safe_recycle_path(path: &Path) -> Result<()> {
+    let valid = validate_cleanup_target(path)?;
+    move_to_recycle_bin(&valid)
+}
+
 #[cfg(windows)]
 fn move_to_recycle_bin(path: &Path) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;

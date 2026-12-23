@@ -51,6 +51,7 @@ pub struct DriveInfo {
     pub avail: u64,
 }
 
+#[derive(Clone)]
 pub struct Node {
     pub name: Box<str>,
     pub lname: Box<str>,
@@ -103,6 +104,7 @@ pub struct Values {
     pub files: Vec<u64>,
 }
 
+#[derive(Clone)]
 pub struct Tree {
     pub nodes: Vec<Node>,
     pub root: u32,
@@ -353,6 +355,16 @@ impl Tree {
         Values { size, files }
     }
 
+    pub fn zero_out_subtree(&mut self, start: u32) {
+        let mut stack = vec![start];
+        while let Some(id) = stack.pop() {
+            let n = &mut self.nodes[id as usize];
+            n.alloc = 0;
+            n.apparent = 0;
+            stack.extend_from_slice(&n.children);
+        }
+    }
+
     pub fn top_largest_files(&self, start: u32, mode: SizeMode, limit: usize) -> Vec<(u32, u64)> {
         let mut items = Vec::new();
         let mut stack = vec![start];
@@ -570,6 +582,70 @@ pub fn open_in_explorer(path: &Path) -> std::io::Result<()> {
 
 #[cfg(not(windows))]
 pub fn open_in_explorer(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn open_file_default(path: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let verb: Vec<u16> = "open\0".encode_utf16().collect();
+    let file: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let rc = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (rc as isize) <= 32 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn open_file_default(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+#[cfg(windows)]
+pub fn show_file_properties(path: &Path) -> std::io::Result<()> {
+    use std::mem::{size_of, zeroed};
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::UI::Shell::{
+        SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, ShellExecuteExW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    let verb: Vec<u16> = "properties\0".encode_utf16().collect();
+    let file: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut info: SHELLEXECUTEINFOW = unsafe { zeroed() };
+    info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = SEE_MASK_INVOKEIDLIST;
+    info.hwnd = null_mut();
+    info.lpVerb = verb.as_ptr();
+    info.lpFile = file.as_ptr();
+    info.lpParameters = null();
+    info.lpDirectory = null();
+    info.nShow = SW_SHOWNORMAL;
+
+    let ok = unsafe { ShellExecuteExW(&mut info) };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn show_file_properties(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 

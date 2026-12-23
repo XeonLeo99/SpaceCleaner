@@ -1,18 +1,21 @@
 use crate::app::{
-    ActiveField, DUP_MIN_PRESETS, DetailPreset, MainTab, SpaceCleanerApp,
+    ActiveField, ContextMenuState, DUP_MIN_PRESETS, DetailPreset, MainTab, SpaceCleanerApp,
+    SplitterKind,
 };
 use crate::markdown::render_markdown;
 use crate::theme::{AppleTheme, ThemeMode};
 use crate::treemap::{TreemapRenderProps, treemap_canvas};
 use gpui::{
-    Context, MouseButton, MouseDownEvent, MouseMoveEvent, ScrollEvent, SharedString, div,
-    prelude::*, px,
+    Context, CursorStyle, MouseButton, MouseDownEvent, MouseMoveEvent, ScrollEvent, SharedString,
+    div, prelude::*, px,
 };
 use space_ai::cleaner::{CleanupActionKind, OfficialCmd};
 use space_ai::provider::{PROVIDER_PRESETS, ReasoningEffort};
-use space_ai::rules::{RiskTier, classify_path};
+use space_ai::rules::{RiskTier, check_hard_redline, classify_path};
 use space_core::filter::PRESET_FILTERS;
-use space_core::model::{SizeMode, format_bytes, format_count, open_in_explorer};
+use space_core::model::{
+    SizeMode, format_bytes, format_count, open_in_explorer, show_file_properties,
+};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -24,18 +27,6 @@ impl SpaceCleanerApp {
     ) -> impl IntoElement {
         let quota_snap = self.quota.snapshot();
         let health = theme.quota_health_color(quota_snap.remaining_ratio);
-        let can_back = !self.history_back.is_empty();
-        let can_up = self
-            .tree
-            .as_ref()
-            .map(|t| t.nodes[self.view_root as usize].parent != space_core::model::NONE)
-            .unwrap_or(false);
-
-        let crumbs = self
-            .tree
-            .as_ref()
-            .map(|t| t.breadcrumbs(self.view_root))
-            .unwrap_or_default();
 
         div()
             .w_full()
@@ -55,119 +46,22 @@ impl SpaceCleanerApp {
                 }
             }))
             .child(
+                // Left: Crisp Apple Squircle Brand Logo + App Name
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(7.0))
-                    .min_w_0()
-                    .flex_1()
+                    .gap(px(9.0))
+                    .child(render_brand_logo())
                     .child(
                         div()
-                            .px(px(9.0))
-                            .py(px(4.0))
-                            .rounded(px(8.0))
-                            .bg(theme.accent_soft)
-                            .text_color(theme.accent)
                             .text_sm()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.text)
                             .child("SpaceCleaner"),
-                    )
-                    .child(if self.elevated {
-                        div()
-                            .px(px(7.0))
-                            .py(px(3.0))
-                            .rounded(px(999.0))
-                            .bg(theme.success_soft)
-                            .text_xs()
-                            .text_color(theme.success)
-                            .child("MFT 极速")
-                            .into_any_element()
-                    } else {
-                        div()
-                            .id("elevate-btn")
-                            .px(px(7.0))
-                            .py(px(3.0))
-                            .rounded(px(999.0))
-                            .bg(theme.warning_soft)
-                            .text_xs()
-                            .text_color(theme.warning)
-                            .cursor_pointer()
-                            .hover(|s| s.opacity(0.8))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.trigger_uac_relaunch();
-                                cx.notify();
-                            }))
-                            .child(if self.elev_busy { "授权中..." } else { "提权 MFT" })
-                            .into_any_element()
-                    })
-                    .child(
-                        div()
-                            .id("nav-back")
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .rounded(px(7.0))
-                            .bg(theme.card_muted)
-                            .text_sm()
-                            .text_color(if can_back {
-                                theme.text
-                            } else {
-                                theme.text_tertiary
-                            })
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.navigate_back();
-                                cx.notify();
-                            }))
-                            .child("←"),
-                    )
-                    .child(
-                        div()
-                            .id("nav-up")
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .rounded(px(7.0))
-                            .bg(theme.card_muted)
-                            .text_sm()
-                            .text_color(if can_up {
-                                theme.text
-                            } else {
-                                theme.text_tertiary
-                            })
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.navigate_up();
-                                cx.notify();
-                            }))
-                            .child("↑"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .overflow_hidden()
-                            .children(crumbs.into_iter().rev().take(3).rev().enumerate().map(
-                                |(idx, (id, label))| {
-                                    div()
-                                        .id(SharedString::from(format!("crumb-{idx}-{id}")))
-                                        .px(px(8.0))
-                                        .py(px(3.0))
-                                        .rounded(px(999.0))
-                                        .bg(theme.card_muted)
-                                        .text_xs()
-                                        .text_color(theme.text_secondary)
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.navigate_to(id);
-                                            cx.notify();
-                                        }))
-                                        .child(label)
-                                },
-                            )),
                     ),
             )
             .child(
-                // Apple Segmented Control (5 views)
+                // Center: Apple Segmented Control (5 views)
                 div()
                     .p(px(3.0))
                     .rounded(px(9.0))
@@ -188,7 +82,7 @@ impl SpaceCleanerApp {
                             let active = self.tab == tab;
                             div()
                                 .id(SharedString::from(format!("tab-{title}")))
-                                .px(px(9.0))
+                                .px(px(10.0))
                                 .py(px(4.0))
                                 .rounded(px(7.0))
                                 .bg(if active {
@@ -208,7 +102,9 @@ impl SpaceCleanerApp {
                                     theme.text_secondary
                                 })
                                 .cursor_pointer()
+                                .hover(|s| s.opacity(0.84))
                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.context_menu = None;
                                     this.tab = tab;
                                     cx.notify();
                                 }))
@@ -221,6 +117,67 @@ impl SpaceCleanerApp {
                     .flex()
                     .items_center()
                     .gap(px(7.0))
+                    .child(if self.elevated {
+                        div()
+                            .id("mft-mode-toggle")
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded(px(999.0))
+                            .bg(if self.prefer_mft {
+                                theme.success_soft
+                            } else {
+                                theme.card_muted
+                            })
+                            .border_1()
+                            .border_color(if self.prefer_mft {
+                                theme.success
+                            } else {
+                                theme.border_strong
+                            })
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(if self.prefer_mft {
+                                theme.success
+                            } else {
+                                theme.text_secondary
+                            })
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.8))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_mft_mode();
+                                cx.notify();
+                            }))
+                            .child(if self.prefer_mft {
+                                "MFT 极速 · 开"
+                            } else {
+                                "MFT 极速 · 关"
+                            })
+                            .into_any_element()
+                    } else {
+                        div()
+                            .id("elevate-btn")
+                            .px(px(9.0))
+                            .py(px(4.0))
+                            .rounded(px(999.0))
+                            .bg(theme.warning_soft)
+                            .border_1()
+                            .border_color(theme.warning)
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(theme.warning)
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.8))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.trigger_uac_relaunch();
+                                cx.notify();
+                            }))
+                            .child(if self.elev_busy {
+                                "授权切换中..."
+                            } else {
+                                "提权启用 MFT"
+                            })
+                            .into_any_element()
+                    })
                     .child(
                         div()
                             .id("quota-pill")
@@ -234,6 +191,7 @@ impl SpaceCleanerApp {
                             .items_center()
                             .gap(px(7.0))
                             .cursor_pointer()
+                            .hover(|s| s.opacity(0.84))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.show_inspector = !this.show_inspector;
                                 cx.notify();
@@ -272,6 +230,7 @@ impl SpaceCleanerApp {
                                 theme.text_secondary
                             })
                             .cursor_pointer()
+                            .hover(|s| s.opacity(0.84))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.show_settings = !this.show_settings;
                                 cx.notify();
@@ -288,6 +247,7 @@ impl SpaceCleanerApp {
                             .text_xs()
                             .text_color(theme.text_secondary)
                             .cursor_pointer()
+                            .hover(|s| s.opacity(0.84))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.theme_mode = match this.theme_mode {
                                     ThemeMode::Light => ThemeMode::Dark,
@@ -303,6 +263,170 @@ impl SpaceCleanerApp {
             )
     }
 
+    pub(crate) fn render_splitter(
+        &self,
+        kind: SplitterKind,
+        theme: AppleTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let dragging = self.splitter_drag.map(|d| d.kind == kind).unwrap_or(false);
+        let id = match kind {
+            SplitterKind::Left => "splitter-left",
+            SplitterKind::Right => "splitter-right",
+        };
+        div()
+            .id(id)
+            .w(px(5.0))
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor(CursorStyle::ResizeColumn)
+            .bg(if dragging {
+                theme.accent_soft
+            } else {
+                theme.window_bg
+            })
+            .hover(|s| s.bg(theme.accent_soft))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    this.start_splitter_drag(kind, ev);
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .w(px(1.0))
+                    .h_full()
+                    .bg(if dragging {
+                        theme.accent
+                    } else {
+                        theme.border
+                    }),
+            )
+    }
+
+    pub(crate) fn render_nav_bar(
+        &self,
+        theme: AppleTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let can_back = !self.history_back.is_empty();
+        let can_up = self
+            .tree
+            .as_ref()
+            .map(|t| t.nodes[self.view_root as usize].parent != space_core::model::NONE)
+            .unwrap_or(false);
+        let crumbs = self
+            .tree
+            .as_ref()
+            .map(|t| t.breadcrumbs(self.view_root))
+            .unwrap_or_default();
+        let summary_text = match (&self.tree, &self.vals) {
+            (Some(_), Some(vals)) => format!(
+                "{} · {} 个文件",
+                format_bytes(vals.size[self.view_root as usize]),
+                format_count(vals.files[self.view_root as usize])
+            ),
+            _ => String::new(),
+        };
+
+        div()
+            .w_full()
+            .px(px(12.0))
+            .py(px(6.0))
+            .bg(theme.toolbar_bg)
+            .border_b_1()
+            .border_color(theme.border)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        div()
+                            .id("nav-back")
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(7.0))
+                            .bg(theme.card_muted)
+                            .text_xs()
+                            .text_color(if can_back {
+                                theme.text
+                            } else {
+                                theme.text_tertiary
+                            })
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.8))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.navigate_back();
+                                cx.notify();
+                            }))
+                            .child("← 返回"),
+                    )
+                    .child(
+                        div()
+                            .id("nav-up")
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(7.0))
+                            .bg(theme.card_muted)
+                            .text_xs()
+                            .text_color(if can_up {
+                                theme.text
+                            } else {
+                                theme.text_tertiary
+                            })
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.8))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.navigate_up();
+                                cx.notify();
+                            }))
+                            .child("↑ 上一级"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .overflow_hidden()
+                            .children(crumbs.into_iter().rev().take(5).rev().enumerate().map(
+                                |(idx, (id, label))| {
+                                    div()
+                                        .id(SharedString::from(format!("crumb-{idx}-{id}")))
+                                        .px(px(8.0))
+                                        .py(px(2.0))
+                                        .rounded(px(999.0))
+                                        .bg(theme.card_muted)
+                                        .text_xs()
+                                        .text_color(theme.text_secondary)
+                                        .cursor_pointer()
+                                        .hover(|s| s.opacity(0.8))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.navigate_to(id);
+                                            cx.notify();
+                                        }))
+                                        .child(label)
+                                },
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.text_tertiary)
+                    .child(summary_text),
+            )
+    }
+
     pub(crate) fn render_sidebar(
         &self,
         theme: AppleTheme,
@@ -311,17 +435,17 @@ impl SpaceCleanerApp {
         let user_profile = std::env::var("USERPROFILE").ok().map(PathBuf::from);
         let cwd = std::env::current_dir().ok();
 
+        let bar_full_w = (self.sidebar_width - 46.0).max(60.0);
+
         div()
             .id("sidebar-scroll")
-            .w(px(230.0))
+            .w(px(self.sidebar_width))
             .h_full()
             .p(px(12.0))
             .flex()
             .flex_col()
             .gap(px(14.0))
             .bg(theme.sidebar_bg)
-            .border_r_1()
-            .border_color(theme.border)
             .overflow_y_scroll()
             .on_mouse_move(cx.listener(|this, _, _, cx| {
                 if this.hovered_node.is_some() {
@@ -403,7 +527,7 @@ impl SpaceCleanerApp {
                                     .child(
                                         div()
                                             .h_full()
-                                            .w(px(186.0 * used_ratio))
+                                            .w(px(bar_full_w * used_ratio))
                                             .rounded(px(999.0))
                                             .bg(bar_color),
                                     ),
@@ -1467,6 +1591,17 @@ impl SpaceCleanerApp {
                                 this.selected_node = Some(id);
                                 cx.notify();
                             }))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    this.open_context_menu(
+                                        id,
+                                        f32::from(ev.position.x),
+                                        f32::from(ev.position.y),
+                                    );
+                                    cx.notify();
+                                }),
+                            )
                             .child(
                                 div()
                                     .min_w_0()
@@ -2273,6 +2408,7 @@ impl SpaceCleanerApp {
                     )
                 })
                 .when(!node.is_pseudo(), |el| {
+                    let prop_path = open_path.clone();
                     el.child(
                         div()
                             .flex()
@@ -2290,11 +2426,12 @@ impl SpaceCleanerApp {
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(theme.accent)
                                     .cursor_pointer()
+                                    .hover(|s| s.opacity(0.8))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.trigger_ai_ask_selected();
                                         cx.notify();
                                     }))
-                                    .child("问 AI 能不能删"),
+                                    .child("问 AI"),
                             )
                             .child(
                                 div()
@@ -2308,10 +2445,29 @@ impl SpaceCleanerApp {
                                     .text_xs()
                                     .text_color(theme.text)
                                     .cursor_pointer()
+                                    .hover(|s| s.opacity(0.8))
                                     .on_click(move |_, _, _| {
                                         let _ = open_in_explorer(&open_path);
                                     })
-                                    .child("定位文件"),
+                                    .child("打开目录"),
+                            )
+                            .child(
+                                div()
+                                    .id("open-props")
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .rounded(px(8.0))
+                                    .bg(theme.card_muted)
+                                    .flex()
+                                    .justify_center()
+                                    .text_xs()
+                                    .text_color(theme.text)
+                                    .cursor_pointer()
+                                    .hover(|s| s.opacity(0.8))
+                                    .on_click(move |_, _, _| {
+                                        let _ = show_file_properties(&prop_path);
+                                    })
+                                    .child("属性"),
                             ),
                     )
                 })
@@ -2329,16 +2485,16 @@ impl SpaceCleanerApp {
                 .into_any_element()
         };
 
+        let quota_bar_w = (self.inspector_width - 52.0).max(80.0);
+
         div()
-            .w(px(312.0))
+            .w(px(self.inspector_width))
             .h_full()
             .p(px(12.0))
             .flex()
             .flex_col()
             .gap(px(10.0))
             .bg(theme.sidebar_bg)
-            .border_l_1()
-            .border_color(theme.border)
             .overflow_hidden()
             .child(
                 // Powertools-inspired Quota & Usage Card
@@ -2453,7 +2609,7 @@ impl SpaceCleanerApp {
                             .child(
                                 div()
                                     .h_full()
-                                    .w(px(260.0 * ratio))
+                                    .w(px(quota_bar_w * ratio))
                                     .rounded(px(999.0))
                                     .bg(health),
                             ),
@@ -2656,12 +2812,302 @@ impl SpaceCleanerApp {
                     .text_xs()
                     .text_color(theme.text_tertiary)
                     .child(if self.last_used_mft {
-                        "MFT 极速模式 · 双击进入 · Backspace/.. 上一级 · 右键定位"
+                        "MFT 极速模式 · 双击进入 · 右键菜单（打开/属性/删除）· 拖拽分隔条调宽"
                     } else {
-                        "单击选中/展开 · 双击进入 · Backspace/.. 上一级 · 右键定位"
+                        "标准遍历 · 双击进入 · 右键菜单（打开/属性/删除）· 拖拽分隔条调宽"
                     }),
             )
     }
+
+    pub(crate) fn render_context_menu(
+        &self,
+        menu: ContextMenuState,
+        theme: AppleTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let Some(tree) = &self.tree else {
+            return div().into_any_element();
+        };
+        let node_id = menu.node_id;
+        let node = &tree.nodes[node_id as usize];
+        let is_dir = node.is_dir();
+        let name = node.name.to_string();
+        let path = tree.path_of(node_id);
+        let redline = check_hard_redline(&path);
+        let size_str = self
+            .vals
+            .as_ref()
+            .map(|v| format_bytes(v.size[node_id as usize]))
+            .unwrap_or_default();
+
+        let menu_x = menu.x.clamp(8.0, 1020.0);
+        let menu_y = menu.y.clamp(8.0, 520.0);
+
+        div()
+            .id("ctx-backdrop")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.close_context_menu();
+                    cx.notify();
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| {
+                    this.close_context_menu();
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .id("ctx-card")
+                    .absolute()
+                    .left(px(menu_x))
+                    .top(px(menu_y))
+                    .w(px(224.0))
+                    .p(px(6.0))
+                    .rounded(px(12.0))
+                    .bg(theme.card_bg)
+                    .border_1()
+                    .border_color(theme.border_strong)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.text)
+                                    .overflow_hidden()
+                                    .child(name),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.text_tertiary)
+                                    .child(size_str),
+                            ),
+                    )
+                    .when(is_dir, |el| {
+                        el.child(
+                            div()
+                                .id("ctx-enter")
+                                .px(px(8.0))
+                                .py(px(6.0))
+                                .rounded(px(7.0))
+                                .text_xs()
+                                .text_color(theme.text)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.card_muted))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.close_context_menu();
+                                    this.navigate_to(node_id);
+                                    cx.notify();
+                                }))
+                                .child("进入目录"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("ctx-open-folder")
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .rounded(px(7.0))
+                            .text_xs()
+                            .text_color(theme.text)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.card_muted))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.ctx_open_folder(node_id);
+                                cx.notify();
+                            }))
+                            .child("打开所在目录"),
+                    )
+                    .when(!is_dir, |el| {
+                        el.child(
+                            div()
+                                .id("ctx-open-file")
+                                .px(px(8.0))
+                                .py(px(6.0))
+                                .rounded(px(7.0))
+                                .text_xs()
+                                .text_color(theme.text)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.card_muted))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.ctx_open_file(node_id);
+                                    cx.notify();
+                                }))
+                                .child("打开文件"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("ctx-properties")
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .rounded(px(7.0))
+                            .text_xs()
+                            .text_color(theme.text)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.card_muted))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.ctx_show_properties(node_id);
+                                cx.notify();
+                            }))
+                            .child("属性..."),
+                    )
+                    .child(
+                        div()
+                            .id("ctx-copy-path")
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .rounded(px(7.0))
+                            .text_xs()
+                            .text_color(theme.text)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.card_muted))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.ctx_copy_path(node_id, cx);
+                                cx.notify();
+                            }))
+                            .child("复制完整路径"),
+                    )
+                    .child(
+                        div()
+                            .id("ctx-ask-ai")
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .rounded(px(7.0))
+                            .text_xs()
+                            .text_color(theme.accent)
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.accent_soft))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.close_context_menu();
+                                this.selected_node = Some(node_id);
+                                this.trigger_ai_ask_selected();
+                                cx.notify();
+                            }))
+                            .child("问 AI 能不能删"),
+                    )
+                    .child(div().w_full().h(px(1.0)).my(px(2.0)).bg(theme.border))
+                    .child(if let Some(reason) = redline {
+                        div()
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .rounded(px(7.0))
+                            .bg(theme.danger_soft)
+                            .text_xs()
+                            .text_color(theme.danger)
+                            .child(format!("红线保护不可删（{reason}）"))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .id("ctx-delete")
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .rounded(px(7.0))
+                            .bg(if menu.delete_armed {
+                                theme.danger
+                            } else {
+                                theme.card_bg
+                            })
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(if menu.delete_armed {
+                                gpui::rgb(0xffffff)
+                            } else {
+                                theme.danger
+                            })
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.85))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.ctx_safe_delete(node_id);
+                                cx.notify();
+                            }))
+                            .child(if menu.delete_armed {
+                                "再次点击确认移入回收站"
+                            } else {
+                                "删除（移入回收站）"
+                            })
+                            .into_any_element()
+                    }),
+            )
+            .into_any_element()
+    }
+}
+
+fn render_brand_logo() -> impl IntoElement {
+    // Crisp 24x24 Apple Squircle Treemap logo matching spacecleaner.ico
+    div()
+        .size(px(24.0))
+        .p(px(3.5))
+        .rounded(px(6.5))
+        .bg(gpui::rgb(0x0a84ff))
+        .flex()
+        .gap(px(2.0))
+        .child(
+            div()
+                .w(px(8.5))
+                .h_full()
+                .rounded(px(2.5))
+                .bg(gpui::rgba(0xffffffeb)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .h_full()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(8.5))
+                        .rounded(px(2.5))
+                        .bg(gpui::rgba(0xffffffc4)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .w_full()
+                        .flex()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .h_full()
+                                .rounded(px(2.0))
+                                .bg(gpui::rgba(0xffffff8c)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .h_full()
+                                .rounded(px(2.0))
+                                .bg(gpui::rgb(0x34d36d)),
+                        ),
+                ),
+        )
 }
 
 fn tier_colors(theme: AppleTheme, tier: RiskTier) -> (gpui::Rgba, gpui::Rgba) {
