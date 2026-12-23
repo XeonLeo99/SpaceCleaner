@@ -477,19 +477,19 @@ impl SpaceCleanerApp {
                             self.update_history_snapshots(&target);
                         }
                         let mode_tag = if result.used_mft { "NTFS MFT" } else { "并行遍历" };
-                        self.set_notice(if result.cancelled {
+                        if result.cancelled {
                             self.pending_ai_diagnose_after_scan = false;
-                            format!("已中止扫描（耗时 {} ms）", result.elapsed_ms)
+                            self.set_notice(format!("已中止扫描（耗时 {} ms）", result.elapsed_ms));
                         } else {
-                            format!(
+                            self.set_notice(format!(
                                 "扫描完成（{mode_tag}）：{}（耗时 {:.2}s）",
                                 target.display(),
                                 result.elapsed_ms as f64 / 1000.0
-                            )
-                        });
-                        if !result.cancelled && self.pending_ai_diagnose_after_scan {
-                            self.pending_ai_diagnose_after_scan = false;
-                            self.trigger_ai_disk_diagnosis();
+                            ));
+                            if self.pending_ai_diagnose_after_scan {
+                                self.pending_ai_diagnose_after_scan = false;
+                                self.trigger_ai_disk_diagnosis();
+                            }
                         }
                     }
                     changed = true;
