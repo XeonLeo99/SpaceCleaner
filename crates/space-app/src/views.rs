@@ -479,6 +479,15 @@ impl SpaceCleanerApp {
                             theme.accent
                         };
                         let root = drv.root.clone();
+                        let diag_root = drv.root.clone();
+                        let is_active_drive = self.tree.as_ref().is_some_and(|t| {
+                            t.root_path
+                                .to_string_lossy()
+                                .trim_end_matches(['\\', '/'])
+                                .eq_ignore_ascii_case(
+                                    drv.root.to_string_lossy().trim_end_matches(['\\', '/']),
+                                )
+                        });
                         let title = if drv.label.is_empty() {
                             format!("本地磁盘 ({}:)", drv.letter)
                         } else {
@@ -490,57 +499,95 @@ impl SpaceCleanerApp {
                             .rounded(px(10.0))
                             .bg(theme.card_bg)
                             .border_1()
-                            .border_color(theme.border)
+                            .border_color(if is_active_drive {
+                                theme.accent
+                            } else {
+                                theme.border
+                            })
                             .flex()
                             .flex_col()
-                            .gap(px(5.0))
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.start_scan(root.clone());
-                                cx.notify();
-                            }))
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("drive-scan-{i}")))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .cursor_pointer()
+                                    .hover(|s| s.opacity(0.86))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.pending_ai_diagnose_after_scan = false;
+                                        this.start_scan(root.clone());
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(theme.text)
+                                                    .child(title),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.text_tertiary)
+                                                    .child(drv.fs_name.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(5.0))
+                                            .rounded(px(999.0))
+                                            .bg(theme.card_muted)
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(px(bar_full_w * used_ratio))
+                                                    .rounded(px(999.0))
+                                                    .bg(bar_color),
+                                            ),
+                                    ),
+                            )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .justify_between()
+                                    .gap(px(4.0))
                                     .child(
                                         div()
                                             .text_xs()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(theme.text)
-                                            .child(title),
+                                            .text_color(theme.text_secondary)
+                                            .child(format!(
+                                                "可用 {} / {}",
+                                                format_bytes(drv.avail),
+                                                format_bytes(drv.total)
+                                            )),
                                     )
                                     .child(
                                         div()
+                                            .id(SharedString::from(format!("drive-diag-{i}")))
+                                            .px(px(6.0))
+                                            .py(px(2.0))
+                                            .rounded(px(6.0))
+                                            .bg(theme.accent_soft)
                                             .text_xs()
-                                            .text_color(theme.text_tertiary)
-                                            .child(drv.fs_name.clone()),
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme.accent)
+                                            .cursor_pointer()
+                                            .hover(|s| s.opacity(0.8))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.diagnose_drive(diag_root.clone());
+                                                cx.notify();
+                                            }))
+                                            .child("AI 诊断"),
                                     ),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .h(px(5.0))
-                                    .rounded(px(999.0))
-                                    .bg(theme.card_muted)
-                                    .child(
-                                        div()
-                                            .h_full()
-                                            .w(px(bar_full_w * used_ratio))
-                                            .rounded(px(999.0))
-                                            .bg(bar_color),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.text_secondary)
-                                    .child(format!(
-                                        "可用 {} / {}",
-                                        format_bytes(drv.avail),
-                                        format_bytes(drv.total)
-                                    )),
                             )
                     })),
             )
@@ -2629,7 +2676,20 @@ impl SpaceCleanerApp {
                             ))
                             .child(format!("摘要约 {} tok", self.ai_preview_tokens.unwrap_or(0))),
                     )
-                    .child(
+                    .child({
+                        let is_sub_dir = self
+                            .tree
+                            .as_ref()
+                            .map(|t| self.view_root != t.root)
+                            .unwrap_or(false);
+                        let scope_label = self.current_diagnose_scope_label();
+                        let primary_btn_text = if self.ai_busy {
+                            "AI 分析中...".to_string()
+                        } else if is_sub_dir {
+                            format!("AI 诊断目录「{scope_label}」")
+                        } else {
+                            format!("AI 诊断 {scope_label}")
+                        };
                         div()
                             .flex()
                             .gap(px(6.0))
@@ -2638,6 +2698,7 @@ impl SpaceCleanerApp {
                                     .id("ai-diagnose-btn")
                                     .flex_1()
                                     .py(px(7.0))
+                                    .px(px(6.0))
                                     .rounded(px(8.0))
                                     .bg(theme.accent)
                                     .flex()
@@ -2646,16 +2707,33 @@ impl SpaceCleanerApp {
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(gpui::rgb(0xffffff))
                                     .cursor_pointer()
+                                    .hover(|s| s.opacity(0.88))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.trigger_ai_disk_diagnosis();
                                         cx.notify();
                                     }))
-                                    .child(if self.ai_busy {
-                                        "AI 分析中..."
-                                    } else {
-                                        "AI 全盘安全诊断"
-                                    }),
+                                    .child(primary_btn_text),
                             )
+                            .when(is_sub_dir, |el| {
+                                el.child(
+                                    div()
+                                        .id("ai-diagnose-root-btn")
+                                        .px(px(8.0))
+                                        .py(px(7.0))
+                                        .rounded(px(8.0))
+                                        .bg(theme.accent_soft)
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme.accent)
+                                        .cursor_pointer()
+                                        .hover(|s| s.opacity(0.84))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.trigger_ai_whole_drive_diagnosis();
+                                            cx.notify();
+                                        }))
+                                        .child("整盘"),
+                                )
+                            })
                             .child(
                                 div()
                                     .id("quota-refresh-btn")
@@ -2666,13 +2744,14 @@ impl SpaceCleanerApp {
                                     .text_xs()
                                     .text_color(theme.text_secondary)
                                     .cursor_pointer()
+                                    .hover(|s| s.opacity(0.84))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.trigger_balance_refresh();
                                         cx.notify();
                                     }))
                                     .child("刷新余额"),
-                            ),
-                    ),
+                            )
+                    }),
             )
             .child(selected_card)
             .when(self.ai_progress.is_some() || self.ai_reply_text.is_some(), |el| {
@@ -2756,6 +2835,319 @@ impl SpaceCleanerApp {
                         )
                         .when_some(progress_card, |c, pc| c.child(pc))
                         .when_some(self.ai_reply_text.as_ref(), |c, reply| {
+                            let md_width = (self.inspector_width - 48.0).max(160.0);
+                            let node_target_bar = self.ai_node_target.as_ref().map(|t| {
+                                let open_p = t.path.clone();
+                                let redline = check_hard_redline(&t.path);
+                                div()
+                                    .mt(px(8.0))
+                                    .p(px(8.0))
+                                    .rounded(px(9.0))
+                                    .bg(theme.card_muted)
+                                    .border_1()
+                                    .border_color(theme.border_strong)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(theme.text)
+                                            .child(format!("快捷操作：{}", t.name)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .id("ai-node-open")
+                                                    .px(px(8.0))
+                                                    .py(px(4.0))
+                                                    .rounded(px(7.0))
+                                                    .bg(theme.card_bg)
+                                                    .border_1()
+                                                    .border_color(theme.border)
+                                                    .text_xs()
+                                                    .text_color(theme.text)
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.opacity(0.84))
+                                                    .on_click(move |_, _, _| {
+                                                        let _ = open_in_explorer(&open_p);
+                                                    })
+                                                    .child("打开目录"),
+                                            )
+                                            .child(if let Some(reason) = redline {
+                                                div()
+                                                    .flex_1()
+                                                    .px(px(8.0))
+                                                    .py(px(4.0))
+                                                    .rounded(px(7.0))
+                                                    .bg(theme.danger_soft)
+                                                    .text_xs()
+                                                    .text_color(theme.danger)
+                                                    .child(format!("红线不可删（{reason}）"))
+                                                    .into_any_element()
+                                            } else if t.deleted {
+                                                div()
+                                                    .flex_1()
+                                                    .px(px(8.0))
+                                                    .py(px(4.0))
+                                                    .rounded(px(7.0))
+                                                    .bg(theme.success_soft)
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(theme.success)
+                                                    .child("✓ 已移入回收站")
+                                                    .into_any_element()
+                                            } else {
+                                                div()
+                                                    .id("ai-node-delete")
+                                                    .flex_1()
+                                                    .px(px(8.0))
+                                                    .py(px(4.0))
+                                                    .rounded(px(7.0))
+                                                    .bg(if t.armed {
+                                                        theme.danger
+                                                    } else {
+                                                        theme.danger_soft
+                                                    })
+                                                    .flex()
+                                                    .justify_center()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(if t.armed {
+                                                        gpui::rgb(0xffffff)
+                                                    } else {
+                                                        theme.danger
+                                                    })
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.opacity(0.84))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.ai_quick_delete_node_target();
+                                                        cx.notify();
+                                                    }))
+                                                    .child(if t.armed {
+                                                        "再次点击确认移入回收站"
+                                                    } else {
+                                                        "快捷删除（回收站）"
+                                                    })
+                                                    .into_any_element()
+                                            }),
+                                    )
+                            });
+
+                            let quick_list = (!self.ai_quick_items.is_empty()).then(|| {
+                                div()
+                                    .mt(px(8.0))
+                                    .pt(px(8.0))
+                                    .border_t_1()
+                                    .border_color(theme.border_strong)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(theme.text)
+                                                    .child(format!(
+                                                        "AI 建议快捷清理（{} 项）",
+                                                        self.ai_quick_items.len()
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("ai-goto-cleanup")
+                                                    .text_xs()
+                                                    .text_color(theme.accent)
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.opacity(0.8))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.tab = MainTab::Cleanup;
+                                                        cx.notify();
+                                                    }))
+                                                    .child("批量管理 →"),
+                                            ),
+                                    )
+                                    .children(self.ai_quick_items.iter().enumerate().map(
+                                        |(idx, item)| {
+                                            let (tbg, tfg) = tier_colors(theme, item.tier);
+                                            let open_p = PathBuf::from(&item.path);
+                                            let redline = check_hard_redline(&open_p);
+                                            let tier_tag = match item.tier {
+                                                RiskTier::Tier0Safe => "Tier0",
+                                                RiskTier::Tier1Caution => "Tier1",
+                                                RiskTier::Tier2Confirm => "Tier2",
+                                                RiskTier::Redline => "红线",
+                                            };
+                                            let btn_label = match item.action {
+                                                CleanupActionKind::Official(cmd) => {
+                                                    if item.armed {
+                                                        "再次点击确认执行"
+                                                    } else {
+                                                        cmd.label()
+                                                    }
+                                                }
+                                                _ => {
+                                                    if item.armed {
+                                                        "再次点击确认删除"
+                                                    } else {
+                                                        "快捷删除（回收站）"
+                                                    }
+                                                }
+                                            };
+                                            div()
+                                                .p(px(7.0))
+                                                .rounded(px(8.0))
+                                                .bg(theme.card_muted)
+                                                .border_1()
+                                                .border_color(if item.armed {
+                                                    theme.danger
+                                                } else {
+                                                    theme.border
+                                                })
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(4.0))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(5.0))
+                                                        .child(
+                                                            div()
+                                                                .px(px(5.0))
+                                                                .py(px(1.0))
+                                                                .rounded(px(999.0))
+                                                                .bg(tbg)
+                                                                .text_xs()
+                                                                .text_color(tfg)
+                                                                .child(tier_tag),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .text_xs()
+                                                                .font_weight(
+                                                                    gpui::FontWeight::SEMIBOLD,
+                                                                )
+                                                                .text_color(theme.text)
+                                                                .child(item.title.clone()),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.text_tertiary)
+                                                        .child(item.path.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.text_secondary)
+                                                        .child(item.side_effect.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(5.0))
+                                                        .child(
+                                                            div()
+                                                                .id(SharedString::from(format!(
+                                                                    "ai-q-open-{idx}"
+                                                                )))
+                                                                .px(px(7.0))
+                                                                .py(px(3.0))
+                                                                .rounded(px(6.0))
+                                                                .bg(theme.card_bg)
+                                                                .border_1()
+                                                                .border_color(theme.border)
+                                                                .text_xs()
+                                                                .text_color(theme.text_secondary)
+                                                                .cursor_pointer()
+                                                                .hover(|s| s.opacity(0.84))
+                                                                .on_click(move |_, _, _| {
+                                                                    let _ =
+                                                                        open_in_explorer(&open_p);
+                                                                })
+                                                                .child("定位"),
+                                                        )
+                                                        .child(if redline.is_some() {
+                                                            div()
+                                                                .flex_1()
+                                                                .px(px(7.0))
+                                                                .py(px(3.0))
+                                                                .rounded(px(6.0))
+                                                                .bg(theme.danger_soft)
+                                                                .text_xs()
+                                                                .text_color(theme.danger)
+                                                                .child("红线保护不可删")
+                                                                .into_any_element()
+                                                        } else if item.deleted {
+                                                            div()
+                                                                .flex_1()
+                                                                .px(px(7.0))
+                                                                .py(px(3.0))
+                                                                .rounded(px(6.0))
+                                                                .bg(theme.success_soft)
+                                                                .text_xs()
+                                                                .font_weight(
+                                                                    gpui::FontWeight::SEMIBOLD,
+                                                                )
+                                                                .text_color(theme.success)
+                                                                .child("✓ 已处理")
+                                                                .into_any_element()
+                                                        } else {
+                                                            div()
+                                                                .id(SharedString::from(format!(
+                                                                    "ai-q-del-{idx}"
+                                                                )))
+                                                                .flex_1()
+                                                                .px(px(7.0))
+                                                                .py(px(3.0))
+                                                                .rounded(px(6.0))
+                                                                .bg(if item.armed {
+                                                                    theme.danger
+                                                                } else {
+                                                                    theme.danger_soft
+                                                                })
+                                                                .flex()
+                                                                .justify_center()
+                                                                .text_xs()
+                                                                .font_weight(
+                                                                    gpui::FontWeight::SEMIBOLD,
+                                                                )
+                                                                .text_color(if item.armed {
+                                                                    gpui::rgb(0xffffff)
+                                                                } else {
+                                                                    theme.danger
+                                                                })
+                                                                .cursor_pointer()
+                                                                .hover(|s| s.opacity(0.84))
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.ai_quick_action_suggestion(idx);
+                                                                        cx.notify();
+                                                                    },
+                                                                ))
+                                                                .child(btn_label)
+                                                                .into_any_element()
+                                                        }),
+                                                )
+                                        },
+                                    ))
+                            });
+
                             c.child(
                                 div()
                                     .id("ai-reply-scroll")
@@ -2764,7 +3156,11 @@ impl SpaceCleanerApp {
                                     .w_full()
                                     .pr(px(4.0))
                                     .overflow_y_scroll()
-                                    .child(render_markdown(reply, theme)),
+                                    .flex()
+                                    .flex_col()
+                                    .child(render_markdown(reply, theme, md_width))
+                                    .when_some(node_target_bar, |el, bar| el.child(bar))
+                                    .when_some(quick_list, |el, ql| el.child(ql)),
                             )
                         }),
                 )

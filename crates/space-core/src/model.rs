@@ -365,6 +365,35 @@ impl Tree {
         }
     }
 
+    /// Finds a node in the arena matching `target` (case-insensitive on Windows).
+    pub fn find_node_by_path(&self, target: &Path) -> Option<u32> {
+        let norm_target = target
+            .to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_lowercase();
+        let norm_root = self
+            .root_path
+            .to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_lowercase();
+        if norm_target == norm_root {
+            return Some(self.root);
+        }
+        let rel = norm_target.strip_prefix(&format!("{norm_root}\\"))?;
+        let mut cur = self.root;
+        for seg in rel.split('\\').filter(|s| !s.is_empty()) {
+            let next = self.nodes[cur as usize]
+                .children
+                .iter()
+                .copied()
+                .find(|&c| self.nodes[c as usize].lname.as_ref() == seg)?;
+            cur = next;
+        }
+        Some(cur)
+    }
+
     pub fn top_largest_files(&self, start: u32, mode: SizeMode, limit: usize) -> Vec<(u32, u64)> {
         let mut items = Vec::new();
         let mut stack = vec![start];
@@ -569,15 +598,20 @@ pub fn list_windows_drives() -> Vec<DriveInfo> {
 
 #[cfg(windows)]
 pub fn open_in_explorer(path: &Path) -> std::io::Result<()> {
-    use std::process::Command;
-    if path.is_dir() {
-        Command::new("explorer.exe").arg(path).spawn()?;
-    } else {
-        Command::new("explorer.exe")
-            .arg(format!("/select,{}", path.display()))
-            .spawn()?;
-    }
-    Ok(())
+    let target = path.to_path_buf();
+    std::thread::Builder::new()
+        .name("spacecleaner-explorer".into())
+        .spawn(move || {
+            use std::process::Command;
+            if target.is_dir() {
+                let _ = Command::new("explorer.exe").arg(&target).spawn();
+            } else {
+                let _ = Command::new("explorer.exe")
+                    .arg(format!("/select,{}", target.display()))
+                    .spawn();
+            }
+        })
+        .map(|_| ())
 }
 
 #[cfg(not(windows))]
@@ -587,27 +621,44 @@ pub fn open_in_explorer(_path: &Path) -> std::io::Result<()> {
 
 #[cfg(windows)]
 pub fn open_file_default(path: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
-    use std::ptr::{null, null_mut};
-    use windows_sys::Win32::UI::Shell::ShellExecuteW;
-    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let target = path.to_path_buf();
+    std::thread::Builder::new()
+        .name("spacecleaner-open".into())
+        .spawn(move || {
+            use std::os::windows::ffi::OsStrExt;
+            use std::ptr::{null, null_mut};
+            use windows_sys::Win32::System::Com::{
+                COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+            };
+            use windows_sys::Win32::UI::Shell::ShellExecuteW;
+            use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-    let verb: Vec<u16> = "open\0".encode_utf16().collect();
-    let file: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    let rc = unsafe {
-        ShellExecuteW(
-            null_mut(),
-            verb.as_ptr(),
-            file.as_ptr(),
-            null(),
-            null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    if (rc as isize) <= 32 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
+            let hr = unsafe {
+                CoInitializeEx(
+                    null(),
+                    (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+                )
+            };
+            let com_inited = hr >= 0;
+
+            let verb: Vec<u16> = "open\0".encode_utf16().collect();
+            let file: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+            unsafe {
+                ShellExecuteW(
+                    null_mut(),
+                    verb.as_ptr(),
+                    file.as_ptr(),
+                    null(),
+                    null(),
+                    SW_SHOWNORMAL,
+                );
+            }
+
+            if com_inited {
+                unsafe { CoUninitialize() };
+            }
+        })
+        .map(|_| ())
 }
 
 #[cfg(not(windows))]
@@ -617,31 +668,104 @@ pub fn open_file_default(_path: &Path) -> std::io::Result<()> {
 
 #[cfg(windows)]
 pub fn show_file_properties(path: &Path) -> std::io::Result<()> {
-    use std::mem::{size_of, zeroed};
-    use std::os::windows::ffi::OsStrExt;
-    use std::ptr::{null, null_mut};
-    use windows_sys::Win32::UI::Shell::{
-        SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, ShellExecuteExW,
-    };
-    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let target = path.to_path_buf();
+    std::thread::Builder::new()
+        .name("spacecleaner-props".into())
+        .spawn(move || {
+            use std::mem::{size_of, zeroed};
+            use std::os::windows::ffi::OsStrExt;
+            use std::ptr::{null, null_mut};
+            use std::time::{Duration, Instant};
+            use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+            use windows_sys::Win32::System::Com::{
+                COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+            };
+            use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+            use windows_sys::Win32::UI::Shell::{
+                SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, ShellExecuteExW,
+            };
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                DispatchMessageW, EnumThreadWindows, IsWindowVisible, MSG, PM_REMOVE,
+                PeekMessageW, SW_SHOWNORMAL, TranslateMessage,
+            };
 
-    let verb: Vec<u16> = "properties\0".encode_utf16().collect();
-    let file: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    let mut info: SHELLEXECUTEINFOW = unsafe { zeroed() };
-    info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
-    info.fMask = SEE_MASK_INVOKEIDLIST;
-    info.hwnd = null_mut();
-    info.lpVerb = verb.as_ptr();
-    info.lpFile = file.as_ptr();
-    info.lpParameters = null();
-    info.lpDirectory = null();
-    info.nShow = SW_SHOWNORMAL;
+            const WM_QUIT: u32 = 0x0012;
 
-    let ok = unsafe { ShellExecuteExW(&mut info) };
-    if ok == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
+            unsafe extern "system" fn check_visible_wnd(hwnd: HWND, lparam: LPARAM) -> BOOL {
+                let found = unsafe { &mut *(lparam as *mut bool) };
+                if unsafe { IsWindowVisible(hwnd) } != 0 {
+                    *found = true;
+                    return 0;
+                }
+                1
+            }
+
+            let hr = unsafe {
+                CoInitializeEx(
+                    null(),
+                    (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+                )
+            };
+            let com_inited = hr >= 0;
+
+            let verb: Vec<u16> = "properties\0".encode_utf16().collect();
+            let file: Vec<u16> = target.as_os_str().encode_wide().chain(Some(0)).collect();
+            let mut info: SHELLEXECUTEINFOW = unsafe { zeroed() };
+            info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+            info.fMask = SEE_MASK_INVOKEIDLIST;
+            info.hwnd = null_mut();
+            info.lpVerb = verb.as_ptr();
+            info.lpFile = file.as_ptr();
+            info.lpParameters = null();
+            info.lpDirectory = null();
+            info.nShow = SW_SHOWNORMAL;
+
+            let ok = unsafe { ShellExecuteExW(&mut info) };
+            if ok != 0 {
+                // Pump Win32 messages on this isolated COM STA thread while any
+                // thread-owned property dialog window remains open, preventing WndProc
+                // re-entrancy crashes on GPUI's main thread.
+                let tid = unsafe { GetCurrentThreadId() };
+                let started = Instant::now();
+                let mut seen_visible = false;
+                let mut msg: MSG = unsafe { zeroed() };
+                loop {
+                    let mut quit = false;
+                    while unsafe { PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) } != 0 {
+                        if msg.message == WM_QUIT {
+                            quit = true;
+                            break;
+                        }
+                        unsafe {
+                            TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                    }
+                    if quit {
+                        break;
+                    }
+                    let mut has_visible = false;
+                    unsafe {
+                        EnumThreadWindows(
+                            tid,
+                            Some(check_visible_wnd),
+                            (&mut has_visible as *mut bool) as LPARAM,
+                        );
+                    }
+                    if has_visible {
+                        seen_visible = true;
+                    } else if seen_visible || started.elapsed() > Duration::from_secs(3) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+
+            if com_inited {
+                unsafe { CoUninitialize() };
+            }
+        })
+        .map(|_| ())
 }
 
 #[cfg(not(windows))]
@@ -710,5 +834,36 @@ mod tests {
         assert!(is_windows_drive_root(Path::new(r"C:\")));
         assert!(is_windows_drive_root(Path::new("D:")));
         assert!(!is_windows_drive_root(Path::new(r"C:\Users")));
+    }
+
+    #[test]
+    fn find_node_by_path_case_insensitive() {
+        let raw = RawNode {
+            name: r"D:\".into(),
+            kind: NodeKind::Dir,
+            alloc: 0,
+            apparent: 0,
+            mtime: 100,
+            ctime: 100,
+            atime: 100,
+            flags: 0,
+            children: vec![RawNode {
+                name: "Cache".into(),
+                kind: NodeKind::Dir,
+                alloc: 0,
+                apparent: 0,
+                mtime: 100,
+                ctime: 100,
+                atime: 100,
+                flags: 0,
+                children: vec![mk_file("Temp.log", 1024, 100)],
+            }],
+        };
+        let tree = Tree::from_scan(raw, PathBuf::from(r"D:\"));
+        assert_eq!(tree.find_node_by_path(Path::new(r"d:\")), Some(tree.root));
+        let found = tree.find_node_by_path(Path::new(r"d:\cache\temp.log"));
+        assert!(found.is_some());
+        assert_eq!(tree.nodes[found.unwrap() as usize].name.as_ref(), "Temp.log");
+        assert!(tree.find_node_by_path(Path::new(r"C:\other")).is_none());
     }
 }

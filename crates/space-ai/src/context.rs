@@ -1,4 +1,4 @@
-use crate::rules::{QuickScanReport, check_hard_redline, classify_path, quick_scan_tree};
+use crate::rules::{QuickScanReport, check_hard_redline, classify_path, quick_scan_subtree};
 use serde::{Deserialize, Serialize};
 use space_core::history::FolderChange;
 use space_core::model::{FsSpace, SizeMode, Tree, Values};
@@ -54,7 +54,7 @@ pub fn build_ai_summary(
     max_files: usize,
     recent_growth: Vec<FolderChange>,
 ) -> AiDiskSummary {
-    let quick_rules = quick_scan_tree(tree, vals, min_rule_bytes);
+    let quick_rules = quick_scan_subtree(tree, vals, focus_root, min_rule_bytes);
 
     let top_dirs = tree
         .top_largest_dirs(focus_root, vals, 10 * 1024 * 1024, max_dirs)

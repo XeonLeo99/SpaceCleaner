@@ -288,8 +288,17 @@ fn push_deduped(list: &mut Vec<QuickCandidate>, cand: QuickCandidate) {
 }
 
 pub fn quick_scan_tree(tree: &Tree, vals: &Values, min_bytes: u64) -> QuickScanReport {
+    quick_scan_subtree(tree, vals, tree.root, min_bytes)
+}
+
+pub fn quick_scan_subtree(
+    tree: &Tree,
+    vals: &Values,
+    start: u32,
+    min_bytes: u64,
+) -> QuickScanReport {
     let mut report = QuickScanReport::default();
-    let mut stack = vec![tree.root];
+    let mut stack = vec![start];
     while let Some(id) = stack.pop() {
         let node = &tree.nodes[id as usize];
         if node.is_pseudo() {
@@ -299,7 +308,7 @@ pub fn quick_scan_tree(tree: &Tree, vals: &Values, min_bytes: u64) -> QuickScanR
         if bytes < min_bytes {
             continue;
         }
-        if id != tree.root {
+        if id != start {
             let p = tree.path_of(id);
             if let Some(m) = classify_path(&p) {
                 if m.tier == RiskTier::Redline {
@@ -365,5 +374,74 @@ mod tests {
             RiskTier::Tier1Caution
         );
         assert!(check_hard_redline(Path::new(r"C:\Temp\..\Windows\System32")).is_some());
+    }
+
+    #[test]
+    fn quick_scan_subtree_scopes_to_focus_dir() {
+        use space_core::filter::Filter;
+        use space_core::model::{NodeKind, SizeMode};
+        use space_core::scan::RawNode;
+        use std::path::PathBuf;
+
+        let mk_file = |name: &str, bytes: u64| RawNode {
+            name: name.into(),
+            kind: NodeKind::File,
+            alloc: bytes,
+            apparent: bytes,
+            mtime: 0,
+            ctime: 0,
+            atime: 0,
+            flags: 0,
+            children: Vec::new(),
+        };
+        let mk_dir = |name: &str, children: Vec<RawNode>| RawNode {
+            name: name.into(),
+            kind: NodeKind::Dir,
+            alloc: 0,
+            apparent: 0,
+            mtime: 0,
+            ctime: 0,
+            atime: 0,
+            flags: 0,
+            children,
+        };
+
+        let raw = mk_dir(
+            r"D:\",
+            vec![
+                mk_dir(
+                    "AppA",
+                    vec![mk_dir("Temp", vec![mk_file("a.tmp", 50 * 1024 * 1024)])],
+                ),
+                mk_dir(
+                    "AppB",
+                    vec![mk_dir(
+                        "AppData",
+                        vec![mk_dir(
+                            "Local",
+                            vec![mk_dir(
+                                "Temp",
+                                vec![mk_file("b.tmp", 60 * 1024 * 1024)],
+                            )],
+                        )],
+                    )],
+                ),
+            ],
+        );
+        let tree = Tree::from_scan(raw, PathBuf::from(r"D:\"));
+        let vals = tree.compute_values(SizeMode::OnDisk, &Filter::default(), false, false);
+        let app_a = tree
+            .find_node_by_path(Path::new(r"D:\AppA"))
+            .expect("AppA node");
+        let app_b = tree
+            .find_node_by_path(Path::new(r"D:\AppB"))
+            .expect("AppB node");
+
+        let sub_a = quick_scan_subtree(&tree, &vals, app_a, 1024);
+        assert!(sub_a.tier0.is_empty());
+
+        let sub_b = quick_scan_subtree(&tree, &vals, app_b, 1024);
+        assert_eq!(sub_b.tier0.len(), 1);
+        assert!(sub_b.tier0[0].path.to_lowercase().contains("appb"));
     }
 }

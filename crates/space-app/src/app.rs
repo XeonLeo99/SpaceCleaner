@@ -17,7 +17,7 @@ use space_ai::context::{build_ai_summary, build_node_question_context};
 use space_ai::discovery::{DiscoveredProvider, discover_local_providers};
 use space_ai::provider::{PROVIDER_PRESETS, ProviderConfig, ReasoningEffort};
 use space_ai::quota::{QuotaSource, QuotaTracker, format_tokens};
-use space_ai::rules::{QuickScanReport, RiskTier, quick_scan_tree};
+use space_ai::rules::{QuickScanReport, RiskTier, check_hard_redline, quick_scan_tree};
 use space_ai::store::{PersistedConfig, load_config, save_config};
 use space_core::dupes::{
     DupProgress, DuplicateGroup, collect_candidates, find_duplicates,
@@ -39,7 +39,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -144,14 +144,46 @@ pub(crate) struct AiProgressState {
     pub(crate) started: std::time::Instant,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct AiQuickActionItem {
+    pub(crate) path: String,
+    pub(crate) title: String,
+    pub(crate) tier: RiskTier,
+    pub(crate) side_effect: String,
+    pub(crate) action: CleanupActionKind,
+    pub(crate) armed: bool,
+    pub(crate) deleted: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AiNodeTarget {
+    pub(crate) node_id: u32,
+    pub(crate) path: PathBuf,
+    pub(crate) name: String,
+    pub(crate) armed: bool,
+    pub(crate) deleted: bool,
+}
+
 pub(crate) enum AsyncAiMsg {
     NodeAnswer(Result<AiAnalysisResult, String>),
-    DiskDiagnosis(Result<AiAnalysisResult, String>),
+    DiskDiagnosis(String, Result<AiAnalysisResult, String>),
     Balance(Result<RemoteBalanceResult, String>),
     ModelsFetched(Result<Vec<String>, String>),
     ElevationDone(Result<(), String>),
-    SingleDeleteDone(u32, String, Result<(), String>),
-    CleanupDone(CleanupBatchReport),
+    SingleDeleteDone(u32, String, Result<(), String>, Vec<DriveInfo>),
+    AiQuickDeleteDone {
+        path: String,
+        label: String,
+        node_id: Option<u32>,
+        result: Result<(), String>,
+        drives: Vec<DriveInfo>,
+    },
+    BackupOpDone {
+        result: Result<String, String>,
+        backups: Vec<BackupManifest>,
+        drives: Vec<DriveInfo>,
+    },
+    CleanupDone(CleanupBatchReport, Vec<DriveInfo>, Vec<BackupManifest>),
 }
 
 pub struct SpaceCleanerApp {
@@ -213,7 +245,11 @@ pub struct SpaceCleanerApp {
     pub(crate) ai_last_meta: Option<String>,
     pub(crate) ai_reply_text: Option<String>,
     pub(crate) ai_blocked_redlines: usize,
-    async_rx: Option<Receiver<AsyncAiMsg>>,
+    pub(crate) ai_quick_items: Vec<AiQuickActionItem>,
+    pub(crate) ai_node_target: Option<AiNodeTarget>,
+    pub(crate) pending_ai_diagnose_after_scan: bool,
+    async_tx: Sender<AsyncAiMsg>,
+    async_rx: Receiver<AsyncAiMsg>,
 
     // Phase 4: Safe Cleanup & Backups
     pub(crate) quick_report: Option<QuickScanReport>,
@@ -294,6 +330,7 @@ impl SpaceCleanerApp {
         );
         let running_blockers = detect_running_blockers();
         let backups = list_backups();
+        let (async_tx, async_rx) = mpsc::channel();
 
         let mut app = Self {
             focus_handle,
@@ -356,7 +393,11 @@ impl SpaceCleanerApp {
             ai_last_meta: None,
             ai_reply_text: None,
             ai_blocked_redlines: 0,
-            async_rx: None,
+            ai_quick_items: Vec::new(),
+            ai_node_target: None,
+            pending_ai_diagnose_after_scan: false,
+            async_tx,
+            async_rx,
             quick_report: None,
             cleanup_items: Vec::new(),
             confirm_armed: false,
@@ -419,6 +460,7 @@ impl SpaceCleanerApp {
                     self.active_scan = None;
                     self.last_used_mft = result.used_mft;
                     if let Some(err) = result.error {
+                        self.pending_ai_diagnose_after_scan = false;
                         self.set_notice(err);
                     } else if let Some(raw) = result.root {
                         let tree = Arc::new(Tree::from_scan(raw, target.clone()));
@@ -436,6 +478,7 @@ impl SpaceCleanerApp {
                         }
                         let mode_tag = if result.used_mft { "NTFS MFT" } else { "并行遍历" };
                         self.set_notice(if result.cancelled {
+                            self.pending_ai_diagnose_after_scan = false;
                             format!("已中止扫描（耗时 {} ms）", result.elapsed_ms)
                         } else {
                             format!(
@@ -444,6 +487,10 @@ impl SpaceCleanerApp {
                                 result.elapsed_ms as f64 / 1000.0
                             )
                         });
+                        if !result.cancelled && self.pending_ai_diagnose_after_scan {
+                            self.pending_ai_diagnose_after_scan = false;
+                            self.trigger_ai_disk_diagnosis();
+                        }
                     }
                     changed = true;
                 }
@@ -481,27 +528,12 @@ impl SpaceCleanerApp {
             }
         }
 
-        if let Some(rx) = &self.async_rx {
-            match rx.try_recv() {
-                Ok(msg) => {
-                    self.async_rx = None;
-                    self.handle_async_ai_msg(msg, cx);
-                    changed = true;
-                }
-                Err(mpsc::TryRecvError::Empty) => {
-                    if self.ai_progress.is_some() {
-                        changed = true;
-                    }
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.async_rx = None;
-                    self.ai_busy = false;
-                    self.ai_progress = None;
-                    self.elev_busy = false;
-                    self.cleanup_busy = false;
-                    changed = true;
-                }
-            }
+        while let Ok(msg) = self.async_rx.try_recv() {
+            self.handle_async_ai_msg(msg, cx);
+            changed = true;
+        }
+        if self.ai_progress.is_some() {
+            changed = true;
         }
 
         changed
@@ -553,7 +585,7 @@ impl SpaceCleanerApp {
                     }
                 }
             }
-            AsyncAiMsg::DiskDiagnosis(res) => {
+            AsyncAiMsg::DiskDiagnosis(scope_label, res) => {
                 self.ai_busy = false;
                 let elapsed = self
                     .ai_progress
@@ -564,55 +596,65 @@ impl SpaceCleanerApp {
                     Ok(ans) => {
                         let tok = ans.usage.total_tokens();
                         let added_count = ans.suggestions.len();
-                        self.record_usage("全盘诊断", ans.usage);
+                        self.record_usage("定向诊断", ans.usage);
                         self.ai_blocked_redlines = ans.blocked_redline_count;
                         self.ai_last_meta = Some(format!(
-                            "全盘诊断完成 · {:.1}s · {} · 提取 {} 条建议",
+                            "{scope_label} · {:.1}s · {} · {} 条建议",
                             elapsed,
                             format_tokens(tok),
                             added_count
                         ));
                         self.ai_reply_text = Some(ans.summary_markdown);
+                        self.ai_quick_items.clear();
                         for s in ans.suggestions {
+                            let action = match s.action.as_str() {
+                                "recycle" => CleanupActionKind::RecycleBin,
+                                "pip_purge" => {
+                                    CleanupActionKind::Official(OfficialCmd::PipCachePurge)
+                                }
+                                "npm_clean" => {
+                                    CleanupActionKind::Official(OfficialCmd::NpmCacheClean)
+                                }
+                                "dism_cleanup" => {
+                                    CleanupActionKind::Official(OfficialCmd::DismComponentCleanup)
+                                }
+                                _ => CleanupActionKind::BackupAndClean,
+                            };
+                            let side_desc = format!("{} · {}", s.reason, s.side_effect);
+                            self.ai_quick_items.push(AiQuickActionItem {
+                                path: s.path.clone(),
+                                title: s.title.clone(),
+                                tier: s.tier,
+                                side_effect: side_desc.clone(),
+                                action,
+                                armed: false,
+                                deleted: false,
+                            });
                             let exists = self
                                 .cleanup_items
                                 .iter()
                                 .any(|c| c.path.eq_ignore_ascii_case(&s.path));
                             if !exists {
-                                let action = match s.action.as_str() {
-                                    "recycle" => CleanupActionKind::RecycleBin,
-                                    "pip_purge" => {
-                                        CleanupActionKind::Official(OfficialCmd::PipCachePurge)
-                                    }
-                                    "npm_clean" => {
-                                        CleanupActionKind::Official(OfficialCmd::NpmCacheClean)
-                                    }
-                                    "dism_cleanup" => CleanupActionKind::Official(
-                                        OfficialCmd::DismComponentCleanup,
-                                    ),
-                                    _ => CleanupActionKind::BackupAndClean,
-                                };
                                 self.cleanup_items.push(SelectableCleanupItem {
                                     path: s.path,
                                     bytes: 0,
                                     tier: s.tier,
                                     title: s.title,
-                                    side_effect: format!("{} · {}", s.reason, s.side_effect),
+                                    side_effect: side_desc,
                                     source: "AI 建议",
                                     action,
                                     selected: false,
                                 });
                             }
                         }
-                        self.tab = MainTab::Cleanup;
                         self.set_notice(format!(
-                            "AI 全盘诊断完成（红线已强制拦截 {} 条越界建议）",
-                            ans.blocked_redline_count
+                            "AI 诊断完成（{scope_label}）：提取 {} 条可执行建议，红线拦截 {} 条",
+                            added_count, ans.blocked_redline_count
                         ));
                     }
                     Err(e) => {
                         self.ai_last_meta = Some(format!("诊断失败 · {:.1}s", elapsed));
-                        self.ai_reply_text = Some(format!("### 全盘诊断失败\n\n> {e}"));
+                        self.ai_reply_text = Some(format!("### 诊断失败（{scope_label}）\n\n> {e}"));
                         self.set_notice(format!("AI 诊断失败：{e}"));
                     }
                 }
@@ -672,7 +714,7 @@ impl SpaceCleanerApp {
                     }
                 }
             }
-            AsyncAiMsg::SingleDeleteDone(node_id, label, res) => match res {
+            AsyncAiMsg::SingleDeleteDone(node_id, label, res, drives) => match res {
                 Ok(()) => {
                     if let Some(tree_arc) = self.tree.as_mut() {
                         let tree = Arc::make_mut(tree_arc);
@@ -681,18 +723,82 @@ impl SpaceCleanerApp {
                         }
                     }
                     self.recompute_values();
-                    self.drives = list_windows_drives();
+                    self.drives = drives;
                     self.set_notice(format!("已安全移入回收站：{label}"));
                 }
                 Err(e) => {
                     self.set_notice(format!("删除失败（{label}）：{e}"));
                 }
             },
-            AsyncAiMsg::CleanupDone(report) => {
+            AsyncAiMsg::AiQuickDeleteDone {
+                path,
+                label,
+                node_id,
+                result,
+                drives,
+            } => match result {
+                Ok(()) => {
+                    for item in &mut self.ai_quick_items {
+                        if item.path.eq_ignore_ascii_case(&path) {
+                            item.armed = false;
+                            item.deleted = true;
+                        }
+                    }
+                    if let Some(target) = self.ai_node_target.as_mut() {
+                        if target.path.to_string_lossy().eq_ignore_ascii_case(&path) {
+                            target.armed = false;
+                            target.deleted = true;
+                        }
+                    }
+                    self.cleanup_items
+                        .retain(|c| !c.path.eq_ignore_ascii_case(&path));
+
+                    if let Some(tree_arc) = self.tree.as_mut() {
+                        let resolved = node_id
+                            .or_else(|| tree_arc.find_node_by_path(std::path::Path::new(&path)));
+                        if let Some(id) = resolved {
+                            let tree = Arc::make_mut(tree_arc);
+                            if (id as usize) < tree.nodes.len() {
+                                tree.zero_out_subtree(id);
+                            }
+                        }
+                    }
+                    self.recompute_values();
+                    self.drives = drives;
+                    self.set_notice(format!("已从 AI 分析快捷移入回收站：{label}"));
+                }
+                Err(e) => {
+                    for item in &mut self.ai_quick_items {
+                        if item.path.eq_ignore_ascii_case(&path) {
+                            item.armed = false;
+                        }
+                    }
+                    if let Some(target) = self.ai_node_target.as_mut() {
+                        if target.path.to_string_lossy().eq_ignore_ascii_case(&path) {
+                            target.armed = false;
+                        }
+                    }
+                    self.set_notice(format!("快捷删除失败（{label}）：{e}"));
+                }
+            },
+            AsyncAiMsg::BackupOpDone {
+                result,
+                backups,
+                drives,
+            } => {
+                self.cleanup_busy = false;
+                self.backups = backups;
+                self.drives = drives;
+                match result {
+                    Ok(msg) => self.set_notice(msg),
+                    Err(e) => self.set_notice(e),
+                }
+            }
+            AsyncAiMsg::CleanupDone(report, drives, backups) => {
                 self.cleanup_busy = false;
                 self.confirm_armed = false;
-                self.drives = list_windows_drives();
-                self.backups = list_backups();
+                self.drives = drives;
+                self.backups = backups;
                 self.running_blockers = report.running_blockers.clone();
                 let ok_n = report.outcomes.iter().filter(|o| o.ok).count();
                 self.set_notice(format!(
@@ -839,12 +945,12 @@ impl SpaceCleanerApp {
         let Some(tree) = &self.tree else { return };
         let path = tree.path_of(node_id);
         let label = tree.nodes[node_id as usize].name.to_string();
-        let (tx, rx) = mpsc::channel();
-        self.async_rx = Some(rx);
+        let tx = self.async_tx.clone();
         self.set_notice(format!("正在将 {label} 安全移入回收站..."));
         std::thread::spawn(move || {
             let res = safe_recycle_path(&path).map_err(|e| e.to_string());
-            let _ = tx.send(AsyncAiMsg::SingleDeleteDone(node_id, label, res));
+            let drives = list_windows_drives();
+            let _ = tx.send(AsyncAiMsg::SingleDeleteDone(node_id, label, res, drives));
         });
     }
 
@@ -898,9 +1004,8 @@ impl SpaceCleanerApp {
             return;
         }
         let cwd = std::env::current_dir().ok();
-        let (tx, rx) = mpsc::channel();
+        let tx = self.async_tx.clone();
         self.elev_busy = true;
-        self.async_rx = Some(rx);
         self.set_notice("正在后台请求 UAC 管理员授权（请留意系统弹窗）...");
         std::thread::spawn(move || {
             let res = relaunch_as_admin(cwd.as_deref()).map_err(|e| e.to_string());
@@ -1195,9 +1300,8 @@ impl SpaceCleanerApp {
         self.persisted.provider.base_url = self.base_url_draft.trim().to_string();
         let provider = self.persisted.provider.clone();
         let key = self.api_key_draft.clone();
-        let (tx, rx) = mpsc::channel();
+        let tx = self.async_tx.clone();
         self.ai_busy = true;
-        self.async_rx = Some(rx);
         self.set_settings_notice(false, "正在从 API 拉取可用模型列表 (GET /models)...");
         std::thread::spawn(move || {
             let res = fetch_remote_models(&provider, &key).map_err(|e| e.to_string());
@@ -1213,9 +1317,8 @@ impl SpaceCleanerApp {
         self.persisted.provider.base_url = self.base_url_draft.trim().to_string();
         let provider = self.persisted.provider.clone();
         let key = self.api_key_draft.clone();
-        let (tx, rx) = mpsc::channel();
+        let tx = self.async_tx.clone();
         self.ai_busy = true;
-        self.async_rx = Some(rx);
         self.set_settings_notice(false, "正在查询供应商实时余额...");
         std::thread::spawn(move || {
             let res = query_remote_balance(&provider, &key).map_err(|e| e.to_string());
@@ -1223,7 +1326,64 @@ impl SpaceCleanerApp {
         });
     }
 
+    pub(crate) fn current_diagnose_scope_label(&self) -> String {
+        let Some(tree) = &self.tree else {
+            return "磁盘".to_string();
+        };
+        if self.view_root == tree.root {
+            tree.root_path.to_string_lossy().into_owned()
+        } else {
+            tree.nodes[self.view_root as usize].name.to_string()
+        }
+    }
+
+    pub(crate) fn diagnose_drive(&mut self, root: PathBuf) {
+        if self.ai_busy {
+            self.set_notice("已有 AI 分析正在进行，请稍候...");
+            return;
+        }
+        self.show_inspector = true;
+        let same_loaded = self.active_scan.is_none()
+            && self.tree.as_ref().is_some_and(|t| {
+                t.root_path
+                    .to_string_lossy()
+                    .trim_end_matches(['\\', '/'])
+                    .eq_ignore_ascii_case(root.to_string_lossy().trim_end_matches(['\\', '/']))
+            });
+        if same_loaded {
+            if let Some(tree) = &self.tree {
+                let r = tree.root;
+                if self.view_root != r {
+                    self.view_root = r;
+                    self.selected_node = Some(r);
+                    self.refresh_ai_preview_estimate();
+                }
+            }
+            self.trigger_ai_disk_diagnosis();
+        } else {
+            self.pending_ai_diagnose_after_scan = true;
+            self.start_scan(root.clone());
+            self.set_notice(format!(
+                "正在扫描 {}，完成后自动启动 AI 定向诊断...",
+                root.display()
+            ));
+        }
+    }
+
     pub(crate) fn trigger_ai_disk_diagnosis(&mut self) {
+        self.trigger_ai_diagnosis_for_node(self.view_root);
+    }
+
+    pub(crate) fn trigger_ai_whole_drive_diagnosis(&mut self) {
+        if let Some(tree) = &self.tree {
+            let r = tree.root;
+            self.trigger_ai_diagnosis_for_node(r);
+        } else {
+            self.set_notice("请先完成磁盘扫描");
+        }
+    }
+
+    fn trigger_ai_diagnosis_for_node(&mut self, target_root: u32) {
         if self.ai_busy {
             return;
         }
@@ -1231,10 +1391,11 @@ impl SpaceCleanerApp {
             self.set_notice("请先完成磁盘扫描");
             return;
         };
+        let scope_path = tree.path_of(target_root).to_string_lossy().into_owned();
         let summary = build_ai_summary(
             tree,
             vals,
-            self.view_root,
+            target_root,
             10 * 1024 * 1024,
             25,
             25,
@@ -1243,12 +1404,14 @@ impl SpaceCleanerApp {
         let provider = self.persisted.provider.clone();
         let key = self.api_key_draft.clone();
         let est_tok = summary.estimated_prompt_tokens();
-        let (tx, rx) = mpsc::channel();
+        let tx = self.async_tx.clone();
+        let scope_for_msg = scope_path.clone();
         self.ai_busy = true;
-        self.async_rx = Some(rx);
         self.show_inspector = true;
+        self.ai_node_target = None;
+        self.ai_quick_items.clear();
         self.ai_progress = Some(AiProgressState {
-            title: "正在进行 AI 全盘安全诊断".into(),
+            title: format!("正在定向诊断 {scope_path}"),
             detail: format!(
                 "已打包摘要（约 {} tok）→ {} · {}（思考：{}）",
                 est_tok,
@@ -1258,10 +1421,10 @@ impl SpaceCleanerApp {
             ),
             started: std::time::Instant::now(),
         });
-        self.set_notice("正在调用 AI 进行全盘双层安全诊断...");
+        self.set_notice(format!("正在调用 AI 定向诊断 {scope_path} ..."));
         std::thread::spawn(move || {
             let res = diagnose_disk(&provider, &key, &summary).map_err(|e| e.to_string());
-            let _ = tx.send(AsyncAiMsg::DiskDiagnosis(res));
+            let _ = tx.send(AsyncAiMsg::DiskDiagnosis(scope_for_msg, res));
         });
     }
 
@@ -1279,12 +1442,20 @@ impl SpaceCleanerApp {
         }
         let ctx = build_node_question_context(tree, vals, id);
         let target_name = tree.nodes[id as usize].name.to_string();
+        let target_path = tree.path_of(id);
         let provider = self.persisted.provider.clone();
         let key = self.api_key_draft.clone();
-        let (tx, rx) = mpsc::channel();
+        let tx = self.async_tx.clone();
         self.ai_busy = true;
-        self.async_rx = Some(rx);
         self.show_inspector = true;
+        self.ai_quick_items.clear();
+        self.ai_node_target = Some(AiNodeTarget {
+            node_id: id,
+            path: target_path,
+            name: target_name.clone(),
+            armed: false,
+            deleted: false,
+        });
         self.ai_progress = Some(AiProgressState {
             title: format!("正在研判「{target_name}」"),
             detail: format!(
@@ -1299,6 +1470,89 @@ impl SpaceCleanerApp {
         std::thread::spawn(move || {
             let res = ask_about_node(&provider, &key, &ctx).map_err(|e| e.to_string());
             let _ = tx.send(AsyncAiMsg::NodeAnswer(res));
+        });
+    }
+
+    pub(crate) fn ai_quick_action_suggestion(&mut self, idx: usize) {
+        let Some(item) = self.ai_quick_items.get(idx).cloned() else {
+            return;
+        };
+        if item.deleted {
+            return;
+        }
+        if !item.armed {
+            for (i, it) in self.ai_quick_items.iter_mut().enumerate() {
+                it.armed = i == idx;
+            }
+            self.set_notice(format!("再次点击确认执行清理：{}", item.title));
+            return;
+        }
+        if let Some(it) = self.ai_quick_items.get_mut(idx) {
+            it.armed = false;
+        }
+        if let CleanupActionKind::Official(cmd) = item.action {
+            if let Some(it) = self.ai_quick_items.get_mut(idx) {
+                it.deleted = true;
+            }
+            self.run_single_official_cmd(cmd);
+            return;
+        }
+        let path_buf = PathBuf::from(&item.path);
+        if let Some(reason) = check_hard_redline(&path_buf) {
+            self.set_notice(format!("红线保护已强制拦截：{}（{reason}）", item.path));
+            return;
+        }
+        let tx = self.async_tx.clone();
+        let path_str = item.path.clone();
+        let label = item.title.clone();
+        self.set_notice(format!("正在安全移入回收站：{label} ..."));
+        std::thread::spawn(move || {
+            let result = safe_recycle_path(&path_buf).map_err(|e| e.to_string());
+            let drives = list_windows_drives();
+            let _ = tx.send(AsyncAiMsg::AiQuickDeleteDone {
+                path: path_str,
+                label,
+                node_id: None,
+                result,
+                drives,
+            });
+        });
+    }
+
+    pub(crate) fn ai_quick_delete_node_target(&mut self) {
+        let Some(target) = self.ai_node_target.as_mut() else {
+            return;
+        };
+        if target.deleted {
+            return;
+        }
+        if let Some(reason) = check_hard_redline(&target.path) {
+            self.set_notice(format!("红线保护不可删（{reason}）"));
+            return;
+        }
+        if !target.armed {
+            target.armed = true;
+            let name = target.name.clone();
+            self.set_notice(format!("再次点击确认将「{name}」移入回收站"));
+            return;
+        }
+        target.armed = false;
+        let path_buf = target.path.clone();
+        let path_str = target.path.to_string_lossy().into_owned();
+        let label = target.name.clone();
+        let node_id = Some(target.node_id);
+        let tx = self.async_tx.clone();
+        self.set_notice(format!("正在安全移入回收站：{label} ..."));
+        std::thread::spawn(move || {
+            let result = safe_recycle_path(&path_buf).map_err(|e| e.to_string());
+            let drives = list_windows_drives();
+            let _ = tx.send(AsyncAiMsg::AiQuickDeleteDone {
+                path: path_str,
+                label,
+                node_id,
+                result,
+                drives,
+            });
         });
     }
 
@@ -1330,13 +1584,14 @@ impl SpaceCleanerApp {
             return;
         }
 
-        let (tx, rx) = mpsc::channel();
+        let tx = self.async_tx.clone();
         self.cleanup_busy = true;
-        self.async_rx = Some(rx);
         self.set_notice("正在执行安全清理并计量真实释放空间...");
         std::thread::spawn(move || {
             let report = execute_cleanup_batch(&jobs);
-            let _ = tx.send(AsyncAiMsg::CleanupDone(report));
+            let drives = list_windows_drives();
+            let backups = list_backups();
+            let _ = tx.send(AsyncAiMsg::CleanupDone(report, drives, backups));
         });
     }
 
@@ -1350,44 +1605,67 @@ impl SpaceCleanerApp {
             estimated_bytes: 0,
             action: CleanupActionKind::Official(cmd),
         };
-        let (tx, rx) = mpsc::channel();
+        let tx = self.async_tx.clone();
         self.cleanup_busy = true;
-        self.async_rx = Some(rx);
         self.set_notice(format!("正在执行官方清理：{} ...", cmd.label()));
         std::thread::spawn(move || {
             let report = execute_cleanup_batch(&[job]);
-            let _ = tx.send(AsyncAiMsg::CleanupDone(report));
+            let drives = list_windows_drives();
+            let backups = list_backups();
+            let _ = tx.send(AsyncAiMsg::CleanupDone(report, drives, backups));
         });
     }
 
     pub(crate) fn restore_backup_at(&mut self, idx: usize) {
+        if self.cleanup_busy {
+            self.set_notice("已有清理或备份任务进行中，请稍候...");
+            return;
+        }
         let Some(manifest) = self.backups.get(idx).cloned() else {
             return;
         };
-        match restore_backup(&manifest) {
-            Ok(n) => {
-                self.set_notice(format!("已回滚备份 {}（恢复 {} 项）", manifest.id, n));
-            }
-            Err(e) => {
-                self.set_notice(format!("回滚失败：{e}"));
-            }
-        }
+        let tx = self.async_tx.clone();
+        self.cleanup_busy = true;
+        self.set_notice(format!("正在后台回滚备份 {} ...", manifest.id));
+        std::thread::spawn(move || {
+            let result = match restore_backup(&manifest) {
+                Ok(n) => Ok(format!("已回滚备份 {}（恢复 {} 项）", manifest.id, n)),
+                Err(e) => Err(format!("回滚失败：{e}")),
+            };
+            let backups = list_backups();
+            let drives = list_windows_drives();
+            let _ = tx.send(AsyncAiMsg::BackupOpDone {
+                result,
+                backups,
+                drives,
+            });
+        });
     }
 
     pub(crate) fn delete_backup_at(&mut self, idx: usize) {
+        if self.cleanup_busy {
+            self.set_notice("已有清理或备份任务进行中，请稍候...");
+            return;
+        }
         let Some(manifest) = self.backups.get(idx).cloned() else {
             return;
         };
-        match delete_backup(&manifest) {
-            Ok(()) => {
-                self.backups = list_backups();
-                self.drives = list_windows_drives();
-                self.set_notice(format!("已删除过期备份 {}", manifest.id));
-            }
-            Err(e) => {
-                self.set_notice(format!("删除备份失败：{e}"));
-            }
-        }
+        let tx = self.async_tx.clone();
+        self.cleanup_busy = true;
+        self.set_notice(format!("正在后台删除备份 {} ...", manifest.id));
+        std::thread::spawn(move || {
+            let result = match delete_backup(&manifest) {
+                Ok(()) => Ok(format!("已删除过期备份 {}", manifest.id)),
+                Err(e) => Err(format!("删除备份失败：{e}")),
+            };
+            let backups = list_backups();
+            let drives = list_windows_drives();
+            let _ = tx.send(AsyncAiMsg::BackupOpDone {
+                result,
+                backups,
+                drives,
+            });
+        });
     }
 
     pub(crate) fn focus_field(

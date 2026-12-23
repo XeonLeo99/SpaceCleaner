@@ -57,7 +57,7 @@ const SYSTEM_PROMPT_DIAGNOSE: &str = r#"你是 SpaceCleaner 的 Windows 磁盘�
 请遵守以下铁律：
 1. 绝对不要建议删除任何系统核心目录（WinSxS、System32、SysWOW64、Windows\Installer、DriverStore、Package Cache）、用户个人数据（Documents/Desktop/Pictures/Videos/OneDrive、微信/QQ 聊天记录、剪映草稿）或凭据目录（.ssh/.gnupg）。
 2. 不确定用途的文件一律保守，提示用户核实。
-3. 请先用简洁中文总结磁盘空间大头和近期暴涨原因，然后在回复末尾输出一个 ```json 代码块，格式如下：
+3. 请先用简洁中文总结指定磁盘/目录的空间大头和近期暴涨原因；如需展示占比或对比，请使用标准 Markdown 表格（`| 项 | 大小 | 建议 |`）或 `mermaid` `pie` 图（勿使用原始 HTML/SVG）。然后在回复末尾输出一个 ```json 代码块，格式如下：
 ```json
 {
   "suggestions": [
