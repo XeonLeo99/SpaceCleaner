@@ -7,7 +7,9 @@
 //!
 //! External files are strictly read-only and never modified.
 
-use crate::provider::{AiProtocol, Currency, ModelPricing, PROVIDER_PRESETS, ProviderConfig};
+use crate::provider::{
+    AiProtocol, Currency, ModelPricing, PROVIDER_PRESETS, ProviderConfig, ReasoningEffort,
+};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -236,6 +238,7 @@ pub fn parse_powertools_providers(raw: &str) -> Vec<DiscoveredProvider> {
                 base_url,
                 model,
                 available_models,
+                reasoning_effort: ReasoningEffort::Auto,
                 currency,
                 pricing,
                 budget_limit: Some(0.0),
@@ -293,6 +296,7 @@ pub fn parse_claude_settings(raw: &str) -> Option<DiscoveredProvider> {
             base_url,
             model,
             available_models,
+            reasoning_effort: ReasoningEffort::Auto,
             currency,
             pricing,
             budget_limit: Some(0.0),
@@ -323,6 +327,7 @@ pub fn parse_codex_files(
     let mut active_provider_section = String::new();
     let mut model = String::new();
     let mut review_model = String::new();
+    let mut reasoning_effort_raw = String::new();
     let mut catalog_path = String::new();
     let mut section_base_url = String::new();
     let mut section_wire_api = String::new();
@@ -347,6 +352,8 @@ pub fn parse_codex_files(
                 model = v;
             } else if let Some(v) = extract_toml_string(trimmed, "review_model") {
                 review_model = v;
+            } else if let Some(v) = extract_toml_string(trimmed, "model_reasoning_effort") {
+                reasoning_effort_raw = v;
             } else if let Some(v) = extract_toml_string(trimmed, "model_catalog_json") {
                 catalog_path = v;
             }
@@ -446,6 +453,7 @@ pub fn parse_codex_files(
     );
     let (currency, pricing, supports_remote_balance) =
         infer_currency_and_pricing(protocol, &base_url);
+    let reasoning_effort = ReasoningEffort::from_config_str(&reasoning_effort_raw);
 
     Some(DiscoveredProvider {
         source_label: "Codex CLI".into(),
@@ -456,6 +464,7 @@ pub fn parse_codex_files(
             base_url,
             model,
             available_models,
+            reasoning_effort,
             currency,
             pricing,
             budget_limit: Some(0.0),
@@ -538,6 +547,7 @@ pub fn parse_opencode_config(raw: &str) -> Vec<DiscoveredProvider> {
                 base_url,
                 model,
                 available_models,
+                reasoning_effort: ReasoningEffort::Auto,
                 currency,
                 pricing,
                 budget_limit: Some(0.0),
@@ -628,6 +638,7 @@ mod tests {
 model_provider = "OpenAI"
 model = "gpt-5.3-codex"
 review_model = "gpt-5.2"
+model_reasoning_effort = "high"
 
 [model_providers.OpenAI]
 base_url = "https://relay.example.com/v1"
@@ -637,6 +648,7 @@ wire_api = "responses"
         assert_eq!(cx.config.protocol, AiProtocol::OpenAiResponses);
         assert_eq!(cx.config.base_url, "https://relay.example.com/v1");
         assert_eq!(cx.config.model, "gpt-5.3-codex");
+        assert_eq!(cx.config.reasoning_effort, ReasoningEffort::High);
         assert!(cx.config.available_models.contains(&"gpt-5.2".to_string()));
     }
 }

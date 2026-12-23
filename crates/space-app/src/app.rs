@@ -14,8 +14,8 @@ use space_ai::client::{
 };
 use space_ai::context::{build_ai_summary, build_node_question_context};
 use space_ai::discovery::{DiscoveredProvider, discover_local_providers};
-use space_ai::provider::{PROVIDER_PRESETS, ProviderConfig};
-use space_ai::quota::{QuotaSource, QuotaTracker};
+use space_ai::provider::{PROVIDER_PRESETS, ProviderConfig, ReasoningEffort};
+use space_ai::quota::{QuotaSource, QuotaTracker, format_tokens};
 use space_ai::rules::{QuickScanReport, RiskTier, quick_scan_tree};
 use space_ai::store::{PersistedConfig, load_config, save_config};
 use space_core::dupes::{
@@ -116,6 +116,12 @@ pub(crate) struct ActiveDupes {
     pub(crate) rx: Receiver<Vec<DuplicateGroup>>,
 }
 
+pub(crate) struct AiProgressState {
+    pub(crate) title: String,
+    pub(crate) detail: String,
+    pub(crate) started: std::time::Instant,
+}
+
 pub(crate) enum AsyncAiMsg {
     NodeAnswer(Result<AiAnalysisResult, String>),
     DiskDiagnosis(Result<AiAnalysisResult, String>),
@@ -175,6 +181,8 @@ pub struct SpaceCleanerApp {
     pub(crate) quota: QuotaTracker,
     pub(crate) ai_preview_tokens: Option<u64>,
     pub(crate) ai_busy: bool,
+    pub(crate) ai_progress: Option<AiProgressState>,
+    pub(crate) ai_last_meta: Option<String>,
     pub(crate) ai_reply_text: Option<String>,
     pub(crate) ai_blocked_redlines: usize,
     async_rx: Option<Receiver<AsyncAiMsg>>,
@@ -311,6 +319,8 @@ impl SpaceCleanerApp {
             quota,
             ai_preview_tokens: None,
             ai_busy: false,
+            ai_progress: None,
+            ai_last_meta: None,
             ai_reply_text: None,
             ai_blocked_redlines: 0,
             async_rx: None,
@@ -446,10 +456,15 @@ impl SpaceCleanerApp {
                     self.handle_async_ai_msg(msg);
                     changed = true;
                 }
-                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Empty) => {
+                    if self.ai_progress.is_some() {
+                        changed = true;
+                    }
+                }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.async_rx = None;
                     self.ai_busy = false;
+                    self.ai_progress = None;
                     self.elev_busy = false;
                     self.cleanup_busy = false;
                     changed = true;
@@ -482,24 +497,49 @@ impl SpaceCleanerApp {
         match msg {
             AsyncAiMsg::NodeAnswer(res) => {
                 self.ai_busy = false;
+                let elapsed = self
+                    .ai_progress
+                    .take()
+                    .map(|p| p.started.elapsed().as_secs_f32())
+                    .unwrap_or(0.0);
                 match res {
                     Ok(ans) => {
+                        let tok = ans.usage.total_tokens();
                         self.record_usage("点选研判", ans.usage);
+                        self.ai_last_meta = Some(format!(
+                            "单项研判完成 · {:.1}s · {}",
+                            elapsed,
+                            format_tokens(tok)
+                        ));
                         self.ai_reply_text = Some(ans.summary_markdown);
                         self.set_notice("AI 单项研判已完成");
                     }
                     Err(e) => {
-                        self.ai_reply_text = Some(format!("请求失败：{e}"));
+                        self.ai_last_meta = Some(format!("请求失败 · {:.1}s", elapsed));
+                        self.ai_reply_text = Some(format!("### 请求失败\n\n> {e}"));
                         self.set_notice(format!("AI 请求失败：{e}"));
                     }
                 }
             }
             AsyncAiMsg::DiskDiagnosis(res) => {
                 self.ai_busy = false;
+                let elapsed = self
+                    .ai_progress
+                    .take()
+                    .map(|p| p.started.elapsed().as_secs_f32())
+                    .unwrap_or(0.0);
                 match res {
                     Ok(ans) => {
+                        let tok = ans.usage.total_tokens();
+                        let added_count = ans.suggestions.len();
                         self.record_usage("全盘诊断", ans.usage);
                         self.ai_blocked_redlines = ans.blocked_redline_count;
+                        self.ai_last_meta = Some(format!(
+                            "全盘诊断完成 · {:.1}s · {} · 提取 {} 条建议",
+                            elapsed,
+                            format_tokens(tok),
+                            added_count
+                        ));
                         self.ai_reply_text = Some(ans.summary_markdown);
                         for s in ans.suggestions {
                             let exists = self
@@ -539,7 +579,8 @@ impl SpaceCleanerApp {
                         ));
                     }
                     Err(e) => {
-                        self.ai_reply_text = Some(format!("全盘诊断失败：{e}"));
+                        self.ai_last_meta = Some(format!("诊断失败 · {:.1}s", elapsed));
+                        self.ai_reply_text = Some(format!("### 全盘诊断失败\n\n> {e}"));
                         self.set_notice(format!("AI 诊断失败：{e}"));
                     }
                 }
@@ -886,6 +927,12 @@ impl SpaceCleanerApp {
         );
     }
 
+    pub(crate) fn select_reasoning_effort(&mut self, effort: ReasoningEffort) {
+        self.persisted.provider.reasoning_effort = effort;
+        let _ = save_config(&self.persisted);
+        self.set_settings_notice(false, format!("已切换思考强度：{}", effort.label()));
+    }
+
     pub(crate) fn select_model(&mut self, model: String) {
         self.model_draft = model.clone();
         self.persisted.provider.model = model.clone();
@@ -1010,10 +1057,22 @@ impl SpaceCleanerApp {
         );
         let provider = self.persisted.provider.clone();
         let key = self.api_key_draft.clone();
+        let est_tok = summary.estimated_prompt_tokens();
         let (tx, rx) = mpsc::channel();
         self.ai_busy = true;
         self.async_rx = Some(rx);
         self.show_inspector = true;
+        self.ai_progress = Some(AiProgressState {
+            title: "正在进行 AI 全盘安全诊断".into(),
+            detail: format!(
+                "已打包摘要（约 {} tok）→ {} · {}（思考：{}）",
+                est_tok,
+                provider.name,
+                provider.model,
+                provider.reasoning_effort.label()
+            ),
+            started: std::time::Instant::now(),
+        });
         self.set_notice("正在调用 AI 进行全盘双层安全诊断...");
         std::thread::spawn(move || {
             let res = diagnose_disk(&provider, &key, &summary).map_err(|e| e.to_string());
@@ -1034,11 +1093,23 @@ impl SpaceCleanerApp {
             return;
         }
         let ctx = build_node_question_context(tree, vals, id);
+        let target_name = tree.nodes[id as usize].name.to_string();
         let provider = self.persisted.provider.clone();
         let key = self.api_key_draft.clone();
         let (tx, rx) = mpsc::channel();
         self.ai_busy = true;
         self.async_rx = Some(rx);
+        self.show_inspector = true;
+        self.ai_progress = Some(AiProgressState {
+            title: format!("正在研判「{target_name}」"),
+            detail: format!(
+                "分析用途与清理风险 → {} · {}（思考：{}）",
+                provider.name,
+                provider.model,
+                provider.reasoning_effort.label()
+            ),
+            started: std::time::Instant::now(),
+        });
         self.set_notice("正在询问 AI 该项用途与清理风险...");
         std::thread::spawn(move || {
             let res = ask_about_node(&provider, &key, &ctx).map_err(|e| e.to_string());

@@ -1,6 +1,7 @@
 use crate::app::{
     ActiveField, DUP_MIN_PRESETS, DetailPreset, MainTab, SpaceCleanerApp,
 };
+use crate::markdown::render_markdown;
 use crate::theme::{AppleTheme, ThemeMode};
 use crate::treemap::{TreemapRenderProps, treemap_canvas};
 use gpui::{
@@ -8,7 +9,7 @@ use gpui::{
     prelude::*, px,
 };
 use space_ai::cleaner::{CleanupActionKind, OfficialCmd};
-use space_ai::provider::PROVIDER_PRESETS;
+use space_ai::provider::{PROVIDER_PRESETS, ReasoningEffort};
 use space_ai::rules::{RiskTier, classify_path};
 use space_core::filter::PRESET_FILTERS;
 use space_core::model::{SizeMode, format_bytes, format_count, open_in_explorer};
@@ -311,6 +312,7 @@ impl SpaceCleanerApp {
         let cwd = std::env::current_dir().ok();
 
         div()
+            .id("sidebar-scroll")
             .w(px(230.0))
             .h_full()
             .p(px(12.0))
@@ -320,6 +322,7 @@ impl SpaceCleanerApp {
             .bg(theme.sidebar_bg)
             .border_r_1()
             .border_color(theme.border)
+            .overflow_y_scroll()
             .on_mouse_move(cx.listener(|this, _, _, cx| {
                 if this.hovered_node.is_some() {
                     this.hovered_node = None;
@@ -1069,6 +1072,76 @@ impl SpaceCleanerApp {
                         })),
                 )
             })
+            .child(
+                // Reasoning / Thinking Effort selector row
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.text)
+                                    .child("思考强度："),
+                            )
+                            .child(
+                                div()
+                                    .p(px(2.0))
+                                    .rounded(px(9.0))
+                                    .bg(theme.card_muted)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.0))
+                                    .children(ReasoningEffort::ALL.iter().copied().enumerate().map(
+                                        |(i, effort)| {
+                                            let active =
+                                                self.persisted.provider.reasoning_effort == effort;
+                                            div()
+                                                .id(SharedString::from(format!("eff-{i}")))
+                                                .px(px(9.0))
+                                                .py(px(3.0))
+                                                .rounded(px(7.0))
+                                                .bg(if active {
+                                                    theme.card_bg
+                                                } else {
+                                                    theme.card_muted
+                                                })
+                                                .text_xs()
+                                                .font_weight(if active {
+                                                    gpui::FontWeight::SEMIBOLD
+                                                } else {
+                                                    gpui::FontWeight::NORMAL
+                                                })
+                                                .text_color(if active {
+                                                    theme.accent
+                                                } else {
+                                                    theme.text_secondary
+                                                })
+                                                .cursor_pointer()
+                                                .hover(|s| s.opacity(0.8))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.select_reasoning_effort(effort);
+                                                    cx.notify();
+                                                }))
+                                                .child(effort.label())
+                                        },
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.text_tertiary)
+                            .child("不支持思考参数的模型会自动降级重试"),
+                    ),
+            )
             .when_some(self.settings_feedback.as_ref(), |el, (is_err, msg)| {
                 el.child(
                     div()
@@ -1357,14 +1430,16 @@ impl SpaceCleanerApp {
                 let top_files = tree.top_largest_files(self.view_root, SizeMode::OnDisk, 20);
                 let total = vals.size[self.view_root as usize].max(1);
                 div()
+                    .id("ranking-scroll")
                     .flex_1()
+                    .min_h_0()
                     .size_full()
                     .p(px(16.0))
                     .bg(theme.window_bg)
                     .flex()
                     .flex_col()
                     .gap(px(7.0))
-                    .overflow_hidden()
+                    .overflow_y_scroll()
                     .child(
                         div()
                             .text_sm()
@@ -1439,14 +1514,16 @@ impl SpaceCleanerApp {
             }
             MainTab::Changes => {
                 div()
+                    .id("changes-scroll")
                     .flex_1()
+                    .min_h_0()
                     .size_full()
                     .p(px(16.0))
                     .bg(theme.window_bg)
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
-                    .overflow_hidden()
+                    .overflow_y_scroll()
                     .child(
                         div()
                             .text_sm()
@@ -1543,14 +1620,16 @@ impl SpaceCleanerApp {
                     )
                 });
                 div()
+                    .id("dupes-scroll")
                     .flex_1()
+                    .min_h_0()
                     .size_full()
                     .p(px(16.0))
                     .bg(theme.window_bg)
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
-                    .overflow_hidden()
+                    .overflow_y_scroll()
                     .child(
                         div()
                             .flex()
@@ -1719,14 +1798,16 @@ impl SpaceCleanerApp {
             .sum();
 
         div()
+            .id("cleanup-scroll")
             .flex_1()
+            .min_h_0()
             .size_full()
             .p(px(14.0))
             .bg(theme.window_bg)
             .flex()
             .flex_col()
             .gap(px(10.0))
-            .overflow_hidden()
+            .overflow_y_scroll()
             .child(
                 // Top bar: summary + redline badge + select helpers + execute
                 div()
@@ -2385,8 +2466,10 @@ impl SpaceCleanerApp {
                             .text_xs()
                             .text_color(theme.text_tertiary)
                             .child(format!(
-                                "{} · {}",
-                                self.persisted.provider.name, self.persisted.provider.model
+                                "{} · {} · 思考:{}",
+                                self.persisted.provider.name,
+                                self.persisted.provider.model,
+                                self.persisted.provider.reasoning_effort.label()
                             ))
                             .child(format!("摘要约 {} tok", self.ai_preview_tokens.unwrap_or(0))),
                     )
@@ -2436,7 +2519,52 @@ impl SpaceCleanerApp {
                     ),
             )
             .child(selected_card)
-            .when_some(self.ai_reply_text.as_ref(), |el, reply| {
+            .when(self.ai_progress.is_some() || self.ai_reply_text.is_some(), |el| {
+                let progress_card = self.ai_progress.as_ref().map(|p| {
+                    let secs = p.started.elapsed().as_secs_f32();
+                    let dots = match ((secs * 2.5) as usize) % 3 {
+                        0 => "●",
+                        1 => "●●",
+                        _ => "●●●",
+                    };
+                    div()
+                        .w_full()
+                        .p(px(10.0))
+                        .rounded(px(9.0))
+                        .bg(theme.accent_soft)
+                        .border_1()
+                        .border_color(theme.accent)
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme.accent)
+                                        .child(format!("{}  {dots}", p.title)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme.accent)
+                                        .child(format!("{secs:.1}s")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.text_secondary)
+                                .child(p.detail.clone()),
+                        )
+                });
+
                 el.child(
                     div()
                         .flex_1()
@@ -2448,21 +2576,41 @@ impl SpaceCleanerApp {
                         .border_color(theme.border)
                         .flex()
                         .flex_col()
-                        .gap(px(5.0))
-                        .overflow_hidden()
+                        .gap(px(6.0))
                         .child(
                             div()
-                                .text_xs()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme.accent)
-                                .child("AI 分析结果"),
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme.accent)
+                                        .child("AI 分析结果"),
+                                )
+                                .when_some(self.ai_last_meta.as_ref(), |h, meta| {
+                                    h.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.text_tertiary)
+                                            .child(meta.clone()),
+                                    )
+                                }),
                         )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.text_secondary)
-                                .child(reply.clone()),
-                        ),
+                        .when_some(progress_card, |c, pc| c.child(pc))
+                        .when_some(self.ai_reply_text.as_ref(), |c, reply| {
+                            c.child(
+                                div()
+                                    .id("ai-reply-scroll")
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
+                                    .pr(px(4.0))
+                                    .overflow_y_scroll()
+                                    .child(render_markdown(reply, theme)),
+                            )
+                        }),
                 )
             })
     }

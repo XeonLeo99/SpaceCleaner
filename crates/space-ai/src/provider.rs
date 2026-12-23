@@ -63,6 +63,51 @@ impl Default for ModelPricing {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    #[default]
+    Auto,
+    Off,
+    Low,
+    Medium,
+    High,
+    XHigh,
+}
+
+impl ReasoningEffort {
+    pub const ALL: &'static [Self] = &[
+        Self::Auto,
+        Self::Off,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::XHigh,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "自动",
+            Self::Off => "关闭",
+            Self::Low => "低",
+            Self::Medium => "中",
+            Self::High => "高",
+            Self::XHigh => "极高",
+        }
+    }
+
+    pub fn from_config_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "disabled" | "minimal" => Self::Off,
+            "low" => Self::Low,
+            "medium" | "med" => Self::Medium,
+            "high" => Self::High,
+            "xhigh" | "very_high" | "max" => Self::XHigh,
+            _ => Self::Auto,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProviderConfig {
     pub id: String,
@@ -72,6 +117,8 @@ pub struct ProviderConfig {
     pub model: String,
     #[serde(default)]
     pub available_models: Vec<String>,
+    #[serde(default)]
+    pub reasoning_effort: ReasoningEffort,
     pub currency: Currency,
     pub pricing: ModelPricing,
     /// User-defined local budget (`0` or `None` means unlimited).
@@ -207,6 +254,7 @@ impl ProviderConfig {
             base_url: preset.base_url.to_string(),
             model: preset.default_model.to_string(),
             available_models: preset.models.iter().map(|s| s.to_string()).collect(),
+            reasoning_effort: ReasoningEffort::Auto,
             currency: preset.currency,
             pricing: preset.pricing,
             budget_limit: Some(0.0), // 0 = unlimited by default

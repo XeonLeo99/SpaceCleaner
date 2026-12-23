@@ -3,7 +3,9 @@
 //! plan parsing with mandatory Rust-side hard-redline sanitization.
 
 use crate::context::{AiDiskSummary, NodeQuestionContext};
-use crate::provider::{AiProtocol, ProviderConfig, sanitize_error_text, validate_endpoint};
+use crate::provider::{
+    AiProtocol, ProviderConfig, ReasoningEffort, sanitize_error_text, validate_endpoint,
+};
 use crate::quota::TokenUsage;
 use crate::rules::{RiskTier, check_hard_redline};
 use anyhow::{Result, bail};
@@ -113,6 +115,183 @@ pub fn ask_about_node(
     })
 }
 
+fn build_request_payload(
+    provider: &ProviderConfig,
+    system_prompt: &str,
+    user_prompt: &str,
+    effort: ReasoningEffort,
+) -> Value {
+    match provider.protocol {
+        AiProtocol::OpenAi => {
+            let mut body = json!({
+                "model": provider.model,
+                "messages": [
+                    { "role": "system", "content": system_prompt },
+                    { "role": "user", "content": user_prompt }
+                ],
+                "temperature": 0.2
+            });
+            let eff_str = match effort {
+                ReasoningEffort::Auto => None,
+                ReasoningEffort::Off => Some("none"),
+                ReasoningEffort::Low => Some("low"),
+                ReasoningEffort::Medium => Some("medium"),
+                ReasoningEffort::High => Some("high"),
+                ReasoningEffort::XHigh => Some("xhigh"),
+            };
+            if let Some(e) = eff_str {
+                body["reasoning_effort"] = json!(e);
+            }
+            body
+        }
+        AiProtocol::OpenAiResponses => {
+            let mut body = json!({
+                "model": provider.model,
+                "instructions": system_prompt,
+                "input": user_prompt
+            });
+            let eff_str = match effort {
+                ReasoningEffort::Auto => None,
+                ReasoningEffort::Off => Some("none"),
+                ReasoningEffort::Low => Some("low"),
+                ReasoningEffort::Medium => Some("medium"),
+                ReasoningEffort::High => Some("high"),
+                ReasoningEffort::XHigh => Some("xhigh"),
+            };
+            if let Some(e) = eff_str {
+                body["reasoning"] = json!({ "effort": e });
+            }
+            body
+        }
+        AiProtocol::Anthropic => {
+            let (max_tokens, thinking) = match effort {
+                ReasoningEffort::Auto => (2048u64, None),
+                ReasoningEffort::Off => (2048u64, Some(json!({ "type": "disabled" }))),
+                ReasoningEffort::Low => (
+                    4096u64,
+                    Some(json!({ "type": "enabled", "budget_tokens": 1024 })),
+                ),
+                ReasoningEffort::Medium => (
+                    8192u64,
+                    Some(json!({ "type": "enabled", "budget_tokens": 4096 })),
+                ),
+                ReasoningEffort::High => (
+                    16384u64,
+                    Some(json!({ "type": "enabled", "budget_tokens": 10000 })),
+                ),
+                ReasoningEffort::XHigh => (
+                    24576u64,
+                    Some(json!({ "type": "enabled", "budget_tokens": 16000 })),
+                ),
+            };
+            let mut body = json!({
+                "model": provider.model,
+                "max_tokens": max_tokens,
+                "system": system_prompt,
+                "messages": [{ "role": "user", "content": user_prompt }]
+            });
+            if let Some(t) = thinking {
+                body["thinking"] = t;
+            }
+            body
+        }
+        AiProtocol::Gemini => {
+            let mut body = json!({
+                "systemInstruction": { "parts": [{ "text": system_prompt }] },
+                "contents": [{ "role": "user", "parts": [{ "text": user_prompt }] }]
+            });
+            let budget = match effort {
+                ReasoningEffort::Auto => None,
+                ReasoningEffort::Off => Some(0u64),
+                ReasoningEffort::Low => Some(1024u64),
+                ReasoningEffort::Medium => Some(4096u64),
+                ReasoningEffort::High => Some(12288u64),
+                ReasoningEffort::XHigh => Some(24576u64),
+            };
+            if let Some(b) = budget {
+                body["generationConfig"] = json!({
+                    "thinkingConfig": { "thinkingBudget": b }
+                });
+            }
+            body
+        }
+    }
+}
+
+fn send_protocol_request(
+    agent: &Agent,
+    provider: &ProviderConfig,
+    base: &str,
+    key: &str,
+    payload: &Value,
+) -> Result<(u16, String)> {
+    match provider.protocol {
+        AiProtocol::OpenAi => {
+            let url = format!("{base}/chat/completions");
+            let mut req = agent.post(&url).header("Content-Type", "application/json");
+            if !key.is_empty() {
+                req = req.header("Authorization", &format!("Bearer {key}"));
+            }
+            let mut resp = req
+                .send_json(payload)
+                .map_err(|e| anyhow::anyhow!(sanitize_error_text(&e.to_string(), key)))?;
+            let status = resp.status().as_u16();
+            let text = resp
+                .body_mut()
+                .read_to_string()
+                .map_err(|e| anyhow::anyhow!(sanitize_error_text(&e.to_string(), key)))?;
+            Ok((status, text))
+        }
+        AiProtocol::OpenAiResponses => {
+            let url = format!("{base}/responses");
+            let mut req = agent.post(&url).header("Content-Type", "application/json");
+            if !key.is_empty() {
+                req = req.header("Authorization", &format!("Bearer {key}"));
+            }
+            let mut resp = req
+                .send_json(payload)
+                .map_err(|e| anyhow::anyhow!(sanitize_error_text(&e.to_string(), key)))?;
+            let status = resp.status().as_u16();
+            let text = resp
+                .body_mut()
+                .read_to_string()
+                .map_err(|e| anyhow::anyhow!(sanitize_error_text(&e.to_string(), key)))?;
+            Ok((status, text))
+        }
+        AiProtocol::Anthropic => {
+            let url = format!("{base}/messages");
+            let mut resp = agent
+                .post(&url)
+                .header("Content-Type", "application/json")
+                .header("x-api-key", key)
+                .header("anthropic-version", "2023-06-01")
+                .send_json(payload)
+                .map_err(|e| anyhow::anyhow!(sanitize_error_text(&e.to_string(), key)))?;
+            let status = resp.status().as_u16();
+            let text = resp
+                .body_mut()
+                .read_to_string()
+                .map_err(|e| anyhow::anyhow!(sanitize_error_text(&e.to_string(), key)))?;
+            Ok((status, text))
+        }
+        AiProtocol::Gemini => {
+            let url = format!("{base}/models/{}:generateContent", provider.model);
+            let mut resp = agent
+                .post(&url)
+                .header("Content-Type", "application/json")
+                .header("x-goog-api-key", key)
+                .send_json(payload)
+                .map_err(|e| anyhow::anyhow!(sanitize_error_text(&e.to_string(), key)))?;
+            let status = resp.status().as_u16();
+            let text = resp
+                .body_mut()
+                .read_to_string()
+                .map_err(|e| anyhow::anyhow!(sanitize_error_text(&e.to_string(), key)))?;
+            Ok((status, text))
+        }
+    }
+}
+
 fn call_llm(
     provider: &ProviderConfig,
     api_key: &str,
@@ -125,94 +304,25 @@ fn call_llm(
     let agent = build_agent();
     let started = Instant::now();
 
-    let (status, body_str) = match provider.protocol {
-        AiProtocol::OpenAi => {
-            let url = format!("{base}/chat/completions");
-            let payload = json!({
-                "model": provider.model,
-                "messages": [
-                    { "role": "system", "content": system_prompt },
-                    { "role": "user", "content": user_prompt }
-                ],
-                "temperature": 0.2
-            });
-            let mut req = agent.post(&url).header("Content-Type", "application/json");
-            if !key.is_empty() {
-                req = req.header("Authorization", &format!("Bearer {key}"));
-            }
-            let mut resp = req
-                .send_json(&payload)
-                .map_err(|e| anyhow::anyhow!(sanitize_error_text(&e.to_string(), key)))?;
-            let status = resp.status().as_u16();
-            let text = resp
-                .body_mut()
-                .read_to_string()
-                .map_err(|e| anyhow::anyhow!(sanitize_error_text(&e.to_string(), key)))?;
-            (status, text)
-        }
-        AiProtocol::OpenAiResponses => {
-            let url = format!("{base}/responses");
-            let payload = json!({
-                "model": provider.model,
-                "instructions": system_prompt,
-                "input": user_prompt
-            });
-            let mut req = agent.post(&url).header("Content-Type", "application/json");
-            if !key.is_empty() {
-                req = req.header("Authorization", &format!("Bearer {key}"));
-            }
-            let mut resp = req
-                .send_json(&payload)
-                .map_err(|e| anyhow::anyhow!(sanitize_error_text(&e.to_string(), key)))?;
-            let status = resp.status().as_u16();
-            let text = resp
-                .body_mut()
-                .read_to_string()
-                .map_err(|e| anyhow::anyhow!(sanitize_error_text(&e.to_string(), key)))?;
-            (status, text)
-        }
-        AiProtocol::Anthropic => {
-            let url = format!("{base}/messages");
-            let payload = json!({
-                "model": provider.model,
-                "max_tokens": 2048,
-                "system": system_prompt,
-                "messages": [{ "role": "user", "content": user_prompt }]
-            });
-            let mut resp = agent
-                .post(&url)
-                .header("Content-Type", "application/json")
-                .header("x-api-key", key)
-                .header("anthropic-version", "2023-06-01")
-                .send_json(&payload)
-                .map_err(|e| anyhow::anyhow!(sanitize_error_text(&e.to_string(), key)))?;
-            let status = resp.status().as_u16();
-            let text = resp
-                .body_mut()
-                .read_to_string()
-                .map_err(|e| anyhow::anyhow!(sanitize_error_text(&e.to_string(), key)))?;
-            (status, text)
-        }
-        AiProtocol::Gemini => {
-            let url = format!("{base}/models/{}:generateContent", provider.model);
-            let payload = json!({
-                "systemInstruction": { "parts": [{ "text": system_prompt }] },
-                "contents": [{ "role": "user", "parts": [{ "text": user_prompt }] }]
-            });
-            let mut resp = agent
-                .post(&url)
-                .header("Content-Type", "application/json")
-                .header("x-goog-api-key", key)
-                .send_json(&payload)
-                .map_err(|e| anyhow::anyhow!(sanitize_error_text(&e.to_string(), key)))?;
-            let status = resp.status().as_u16();
-            let text = resp
-                .body_mut()
-                .read_to_string()
-                .map_err(|e| anyhow::anyhow!(sanitize_error_text(&e.to_string(), key)))?;
-            (status, text)
-        }
-    };
+    let payload = build_request_payload(
+        provider,
+        system_prompt,
+        user_prompt,
+        provider.reasoning_effort,
+    );
+    let (mut status, mut body_str) =
+        send_protocol_request(&agent, provider, &base, key, &payload)?;
+
+    // Graceful fallback: if a model rejects reasoning/thinking parameters with 400/422,
+    // retry once automatically with ReasoningEffort::Auto (no reasoning parameter).
+    if (status == 400 || status == 422) && provider.reasoning_effort != ReasoningEffort::Auto {
+        let fallback_payload =
+            build_request_payload(provider, system_prompt, user_prompt, ReasoningEffort::Auto);
+        let (retry_status, retry_body) =
+            send_protocol_request(&agent, provider, &base, key, &fallback_payload)?;
+        status = retry_status;
+        body_str = retry_body;
+    }
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
     if !(200..300).contains(&status) {
@@ -611,5 +721,25 @@ mod tests {
         assert_eq!(blocked, 1);
         assert_eq!(clean.len(), 1);
         assert_eq!(clean[0].title, "内核转储");
+    }
+
+    #[test]
+    fn reasoning_effort_maps_cleanly_for_all_protocols() {
+        let mut cfg = ProviderConfig::from_preset(&crate::provider::PROVIDER_PRESETS[1]);
+        let p_oa = build_request_payload(&cfg, "sys", "usr", ReasoningEffort::High);
+        assert_eq!(p_oa["reasoning_effort"], "high");
+
+        cfg.protocol = AiProtocol::OpenAiResponses;
+        let p_resp = build_request_payload(&cfg, "sys", "usr", ReasoningEffort::Medium);
+        assert_eq!(p_resp["reasoning"]["effort"], "medium");
+
+        cfg.protocol = AiProtocol::Anthropic;
+        let p_ant = build_request_payload(&cfg, "sys", "usr", ReasoningEffort::Low);
+        assert_eq!(p_ant["thinking"]["type"], "enabled");
+        assert_eq!(p_ant["thinking"]["budget_tokens"], 1024);
+
+        cfg.protocol = AiProtocol::Gemini;
+        let p_gem = build_request_payload(&cfg, "sys", "usr", ReasoningEffort::Off);
+        assert_eq!(p_gem["generationConfig"]["thinkingConfig"]["thinkingBudget"], 0);
     }
 }
