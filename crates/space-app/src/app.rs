@@ -2,7 +2,7 @@ use crate::theme::{AppleTheme, ThemeMode};
 use crate::treemap::TreemapState;
 use gpui::{
     ClipboardItem, Context, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ScrollEvent, Window, div, prelude::*, px,
+    MouseMoveEvent, MouseUpEvent, ScrollEvent, Window, div, prelude::*,
 };
 use space_ai::cleaner::{
     BackupManifest, CleanupActionKind, CleanupBatchReport, CleanupJobItem, OfficialCmd,
@@ -862,7 +862,12 @@ impl SpaceCleanerApp {
         });
     }
 
-    fn handle_root_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+    fn handle_root_mouse_move(
+        &mut self,
+        ev: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(drag) = self.splitter_drag {
             let dx = f32::from(ev.position.x) - drag.start_x;
             match drag.kind {
@@ -877,7 +882,12 @@ impl SpaceCleanerApp {
         }
     }
 
-    fn handle_root_mouse_up(&mut self, _ev: &MouseUpEvent, cx: &mut Context<Self>) {
+    fn handle_root_mouse_up(
+        &mut self,
+        _ev: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.splitter_drag.take().is_some() {
             cx.notify();
         }
