@@ -9,11 +9,12 @@ use space_ai::cleaner::{
     delete_backup, detect_running_blockers, execute_cleanup_batch, list_backups, restore_backup,
 };
 use space_ai::client::{
-    AiAnalysisResult, RemoteBalanceResult, ask_about_node, diagnose_disk, query_remote_balance,
+    AiAnalysisResult, RemoteBalanceResult, ask_about_node, diagnose_disk, fetch_remote_models,
+    query_remote_balance,
 };
 use space_ai::context::{build_ai_summary, build_node_question_context};
 use space_ai::discovery::{DiscoveredProvider, discover_local_providers};
-use space_ai::provider::{Currency, PROVIDER_PRESETS, ProviderConfig};
+use space_ai::provider::{PROVIDER_PRESETS, ProviderConfig};
 use space_ai::quota::{QuotaSource, QuotaTracker};
 use space_ai::rules::{QuickScanReport, RiskTier, quick_scan_tree};
 use space_ai::store::{PersistedConfig, load_config, save_config};
@@ -119,6 +120,8 @@ pub(crate) enum AsyncAiMsg {
     NodeAnswer(Result<AiAnalysisResult, String>),
     DiskDiagnosis(Result<AiAnalysisResult, String>),
     Balance(Result<RemoteBalanceResult, String>),
+    ModelsFetched(Result<Vec<String>, String>),
+    ElevationDone(Result<(), String>),
     CleanupDone(CleanupBatchReport),
 }
 
@@ -127,6 +130,7 @@ pub struct SpaceCleanerApp {
     pub(crate) active_field: ActiveField,
     pub(crate) theme_mode: ThemeMode,
     pub(crate) elevated: bool,
+    pub(crate) elev_busy: bool,
     pub(crate) last_used_mft: bool,
     pub(crate) drives: Vec<DriveInfo>,
     pub(crate) tree: Option<Arc<Tree>>,
@@ -147,6 +151,8 @@ pub struct SpaceCleanerApp {
     pub(crate) tab: MainTab,
     pub(crate) show_inspector: bool,
     pub(crate) show_settings: bool,
+    pub(crate) show_model_picker: bool,
+    pub(crate) settings_feedback: Option<(bool, String)>,
     pub(crate) active_scan: Option<ActiveScan>,
     pub(crate) status_notice: Option<String>,
     pub(crate) treemap_state: Rc<RefCell<TreemapState>>,
@@ -214,10 +220,34 @@ impl SpaceCleanerApp {
             }
         }
 
+        // Ensure available_models is always populated for the model dropdown list.
+        if persisted.provider.available_models.is_empty() {
+            let mut models = Vec::new();
+            if !persisted.provider.model.trim().is_empty() {
+                models.push(persisted.provider.model.clone());
+            }
+            if let Some(preset) = PROVIDER_PRESETS.get(persisted.active_preset_idx) {
+                for &m in preset.models {
+                    if !models.iter().any(|x| x == m) {
+                        models.push(m.to_string());
+                    }
+                }
+            }
+            persisted.provider.available_models = models;
+        }
+
+        // Migrate untouched old default (50.0 with zero spend and no saved key) to 0 (unlimited).
+        if persisted.encrypted_api_key.is_empty()
+            && persisted.spent_total == 0.0
+            && persisted.provider.budget_limit == Some(50.0)
+        {
+            persisted.provider.budget_limit = Some(0.0);
+        }
+
         let base_url_draft = persisted.provider.base_url.clone();
         let model_draft = persisted.provider.model.clone();
-        let budget_val = persisted.provider.budget_limit.unwrap_or(50.0);
-        let budget_draft = format!("{budget_val:.2}");
+        let budget_val = persisted.provider.budget_limit.unwrap_or(0.0).max(0.0);
+        let budget_draft = format_budget_input(budget_val);
 
         let quota = QuotaTracker::new(
             persisted.provider.currency,
@@ -234,6 +264,7 @@ impl SpaceCleanerApp {
             active_field: ActiveField::None,
             theme_mode: ThemeMode::Light,
             elevated,
+            elev_busy: false,
             last_used_mft: false,
             drives,
             tree: None,
@@ -254,9 +285,16 @@ impl SpaceCleanerApp {
             tab: MainTab::Treemap,
             show_inspector: true,
             show_settings: false,
+            show_model_picker: false,
+            settings_feedback: None,
             active_scan: None,
-            status_notice: auto_loaded_notice
-                .or_else(|| Some("选择左侧磁盘或快捷目录开始扫描".into())),
+            status_notice: auto_loaded_notice.or_else(|| {
+                if elevated {
+                    Some("当前为管理员模式：点击左侧磁盘即可启用 NTFS MFT 极速扫描".into())
+                } else {
+                    Some("选择左侧磁盘或快捷目录开始扫描".into())
+                }
+            }),
             treemap_state: Rc::new(RefCell::new(TreemapState::default())),
             changes: Vec::new(),
             prev_snapshot_time: None,
@@ -304,10 +342,29 @@ impl SpaceCleanerApp {
         })
         .detach();
 
-        if let Ok(cwd) = std::env::current_dir() {
-            app.start_scan(cwd);
+        // Skip auto-scan when freshly relaunched via UAC or when cwd is Windows\System32.
+        let launched_elevated_arg = std::env::args().any(|a| a == "--elevated");
+        if !launched_elevated_arg {
+            if let Ok(cwd) = std::env::current_dir() {
+                let lower = cwd.to_string_lossy().to_ascii_lowercase();
+                if !lower.contains("\\windows\\system32") && !lower.ends_with("\\windows") {
+                    app.start_scan(cwd);
+                }
+            }
         }
         app
+    }
+
+    fn set_notice(&mut self, msg: impl Into<String>) {
+        self.hovered_node = None;
+        self.status_notice = Some(msg.into());
+    }
+
+    fn set_settings_notice(&mut self, is_err: bool, msg: impl Into<String>) {
+        let s = msg.into();
+        self.hovered_node = None;
+        self.settings_feedback = Some((is_err, s.clone()));
+        self.status_notice = Some(s);
     }
 
     fn poll_background_tasks(&mut self) -> bool {
@@ -320,7 +377,7 @@ impl SpaceCleanerApp {
                     self.active_scan = None;
                     self.last_used_mft = result.used_mft;
                     if let Some(err) = result.error {
-                        self.status_notice = Some(err);
+                        self.set_notice(err);
                     } else if let Some(raw) = result.root {
                         let tree = Arc::new(Tree::from_scan(raw, target.clone()));
                         self.view_root = tree.root;
@@ -336,7 +393,7 @@ impl SpaceCleanerApp {
                             self.update_history_snapshots(&target);
                         }
                         let mode_tag = if result.used_mft { "NTFS MFT" } else { "并行遍历" };
-                        self.status_notice = Some(if result.cancelled {
+                        self.set_notice(if result.cancelled {
                             format!("已中止扫描（耗时 {} ms）", result.elapsed_ms)
                         } else {
                             format!(
@@ -353,7 +410,7 @@ impl SpaceCleanerApp {
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.active_scan = None;
-                    self.status_notice = Some("扫描线程意外退出".into());
+                    self.set_notice("扫描线程意外退出");
                     changed = true;
                 }
             }
@@ -364,7 +421,7 @@ impl SpaceCleanerApp {
                 Ok(groups) => {
                     self.active_dupes = None;
                     let total_wasted: u64 = groups.iter().map(|g| g.wasted_bytes()).sum();
-                    self.status_notice = Some(format!(
+                    self.set_notice(format!(
                         "查重完成：发现 {} 组重复文件，可节省约 {}",
                         groups.len(),
                         format_bytes(total_wasted)
@@ -393,6 +450,7 @@ impl SpaceCleanerApp {
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.async_rx = None;
                     self.ai_busy = false;
+                    self.elev_busy = false;
                     self.cleanup_busy = false;
                     changed = true;
                 }
@@ -428,11 +486,11 @@ impl SpaceCleanerApp {
                     Ok(ans) => {
                         self.record_usage("点选研判", ans.usage);
                         self.ai_reply_text = Some(ans.summary_markdown);
-                        self.status_notice = Some("AI 单项研判已完成".into());
+                        self.set_notice("AI 单项研判已完成");
                     }
                     Err(e) => {
                         self.ai_reply_text = Some(format!("请求失败：{e}"));
-                        self.status_notice = Some(format!("AI 请求失败：{e}"));
+                        self.set_notice(format!("AI 请求失败：{e}"));
                     }
                 }
             }
@@ -443,7 +501,6 @@ impl SpaceCleanerApp {
                         self.record_usage("全盘诊断", ans.usage);
                         self.ai_blocked_redlines = ans.blocked_redline_count;
                         self.ai_reply_text = Some(ans.summary_markdown);
-                        // Merge sanitized AI suggestions into Cleanup checklist (dedup by path).
                         for s in ans.suggestions {
                             let exists = self
                                 .cleanup_items
@@ -476,14 +533,14 @@ impl SpaceCleanerApp {
                             }
                         }
                         self.tab = MainTab::Cleanup;
-                        self.status_notice = Some(format!(
+                        self.set_notice(format!(
                             "AI 全盘诊断完成（红线已强制拦截 {} 条越界建议）",
                             ans.blocked_redline_count
                         ));
                     }
                     Err(e) => {
                         self.ai_reply_text = Some(format!("全盘诊断失败：{e}"));
-                        self.status_notice = Some(format!("AI 诊断失败：{e}"));
+                        self.set_notice(format!("AI 诊断失败：{e}"));
                     }
                 }
             }
@@ -493,13 +550,51 @@ impl SpaceCleanerApp {
                     Ok(bal) => {
                         self.quota
                             .update_remote_balance(bal.remaining, bal.total, now_unix_secs());
-                        self.status_notice = Some(format!(
-                            "{}：{:.2}",
-                            bal.note, bal.remaining
-                        ));
+                        self.set_settings_notice(
+                            false,
+                            format!("{}：{:.2}", bal.note, bal.remaining),
+                        );
                     }
                     Err(e) => {
-                        self.status_notice = Some(e);
+                        self.set_settings_notice(true, e);
+                    }
+                }
+            }
+            AsyncAiMsg::ModelsFetched(res) => {
+                self.ai_busy = false;
+                match res {
+                    Ok(models) => {
+                        let count = models.len();
+                        self.persisted.provider.available_models = models;
+                        if !self
+                            .persisted
+                            .provider
+                            .available_models
+                            .iter()
+                            .any(|m| m == &self.model_draft)
+                        {
+                            if let Some(first) = self.persisted.provider.available_models.first() {
+                                self.model_draft = first.clone();
+                                self.persisted.provider.model = first.clone();
+                            }
+                        }
+                        self.show_model_picker = true;
+                        let _ = save_config(&self.persisted);
+                        self.set_settings_notice(false, format!("已拉取 {count} 个可用模型，请在下方列表选择"));
+                    }
+                    Err(e) => {
+                        self.set_settings_notice(true, e);
+                    }
+                }
+            }
+            AsyncAiMsg::ElevationDone(res) => {
+                self.elev_busy = false;
+                match res {
+                    Ok(()) => {
+                        self.set_notice("已打开管理员模式新窗口（请在新窗口中扫描 C 盘以启用 MFT 极速模式）");
+                    }
+                    Err(e) => {
+                        self.set_notice(e);
                     }
                 }
             }
@@ -510,7 +605,7 @@ impl SpaceCleanerApp {
                 self.backups = list_backups();
                 self.running_blockers = report.running_blockers.clone();
                 let ok_n = report.outcomes.iter().filter(|o| o.ok).count();
-                self.status_notice = Some(format!(
+                self.set_notice(format!(
                     "清理完成：成功 {}/{} 项，实测释放 {}",
                     ok_n,
                     report.outcomes.len(),
@@ -546,34 +641,45 @@ impl SpaceCleanerApp {
         let p_clone = progress.clone();
         let path_clone = target.clone();
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let res = scan_path(&path_clone, p_clone);
-            let _ = tx.send(res);
-        });
+        let spawn_res = std::thread::Builder::new()
+            .name("spacecleaner-scan".into())
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || {
+                let res = scan_path(&path_clone, p_clone);
+                let _ = tx.send(res);
+            });
+        if let Err(e) = spawn_res {
+            self.set_notice(format!("启动扫描线程失败：{e}"));
+            return;
+        }
         self.active_scan = Some(ActiveScan {
             target: target.clone(),
             progress,
             rx,
         });
-        self.status_notice = Some(format!("正在扫描 {} ...", target.display()));
+        self.set_notice(format!("正在扫描 {} ...", target.display()));
     }
 
     pub(crate) fn cancel_scan(&mut self) {
         if let Some(scan) = &self.active_scan {
             scan.progress.cancel.store(true, Relaxed);
-            self.status_notice = Some("正在取消扫描...".into());
+            self.set_notice("正在取消扫描...");
         }
     }
 
     pub(crate) fn trigger_uac_relaunch(&mut self) {
-        match relaunch_as_admin() {
-            Ok(()) => {
-                self.status_notice = Some("已请求管理员权限重启，请在新窗口中使用 MFT 极速扫描".into());
-            }
-            Err(e) => {
-                self.status_notice = Some(format!("提权请求未完成：{e}"));
-            }
+        if self.elev_busy || self.elevated {
+            return;
         }
+        let cwd = std::env::current_dir().ok();
+        let (tx, rx) = mpsc::channel();
+        self.elev_busy = true;
+        self.async_rx = Some(rx);
+        self.set_notice("正在后台请求 UAC 管理员授权（请留意系统弹窗）...");
+        std::thread::spawn(move || {
+            let res = relaunch_as_admin(cwd.as_deref()).map_err(|e| e.to_string());
+            let _ = tx.send(AsyncAiMsg::ElevationDone(res));
+        });
     }
 
     pub(crate) fn start_dupes_scan(&mut self) {
@@ -591,7 +697,7 @@ impl SpaceCleanerApp {
             let _ = tx.send(groups);
         });
         self.active_dupes = Some(ActiveDupes { progress, rx });
-        self.status_notice = Some("正在执行三阶段 xxh3 重复文件扫描...".into());
+        self.set_notice("正在执行三阶段 xxh3 重复文件扫描...");
     }
 
     pub(crate) fn recompute_values(&mut self) {
@@ -705,9 +811,10 @@ impl SpaceCleanerApp {
         self.api_key_draft = item.api_key;
         self.base_url_draft = item.config.base_url;
         self.model_draft = item.config.model.clone();
-        let budget = item.config.budget_limit.unwrap_or(50.0);
-        self.budget_draft = format!("{budget:.2}");
+        let budget = item.config.budget_limit.unwrap_or(0.0).max(0.0);
+        self.budget_draft = format_budget_input(budget);
         self.active_discovered_label = Some(item.source_label.clone());
+        self.show_model_picker = false;
         self.quota = QuotaTracker::new(
             item.config.currency,
             QuotaSource::LocalBudget {
@@ -716,10 +823,15 @@ impl SpaceCleanerApp {
             },
         );
         self.save_provider_settings();
-        self.status_notice = Some(format!(
-            "已切换并导入本机配置：{}（{}）",
-            item.source_label, item.config.model
-        ));
+        self.set_settings_notice(
+            false,
+            format!(
+                "已切换本机配置：{}（模型：{}，可选 {} 个模型）",
+                item.source_label,
+                item.config.model,
+                item.config.available_models.len()
+            ),
+        );
         if item.config.supports_remote_balance {
             self.trigger_balance_refresh();
         }
@@ -727,10 +839,26 @@ impl SpaceCleanerApp {
 
     pub(crate) fn refresh_discovered_providers(&mut self) {
         self.discovered_providers = discover_local_providers();
-        self.status_notice = Some(format!(
-            "重新扫描完成：共发现 {} 个本机已有 AI 配置",
-            self.discovered_providers.len()
-        ));
+        if self.discovered_providers.is_empty() {
+            self.set_settings_notice(
+                false,
+                "重扫完成：未在 Powertools / Claude Code / Codex / OpenCode / 环境变量中检测到带 Key 的配置",
+            );
+        } else {
+            let names: Vec<String> = self
+                .discovered_providers
+                .iter()
+                .map(|d| d.source_label.clone())
+                .collect();
+            self.set_settings_notice(
+                false,
+                format!(
+                    "重扫完成：发现 {} 个本机配置（{}）",
+                    names.len(),
+                    names.join("、")
+                ),
+            );
+        }
     }
 
     pub(crate) fn select_provider_preset(&mut self, idx: usize) {
@@ -738,60 +866,125 @@ impl SpaceCleanerApp {
             return;
         }
         self.active_discovered_label = None;
+        self.show_model_picker = false;
         let preset = &PROVIDER_PRESETS[idx];
         self.persisted.active_preset_idx = idx;
         self.persisted.provider = ProviderConfig::from_preset(preset);
         self.base_url_draft = self.persisted.provider.base_url.clone();
         self.model_draft = self.persisted.provider.model.clone();
-        let default_budget = if self.persisted.provider.currency == Currency::Cny {
-            50.0
-        } else {
-            20.0
-        };
-        self.budget_draft = format!("{default_budget:.2}");
-        self.persisted.provider.budget_limit = Some(default_budget);
+        self.budget_draft = "0".to_string();
         self.quota = QuotaTracker::new(
             self.persisted.provider.currency,
             QuotaSource::LocalBudget {
-                total_budget: default_budget,
+                total_budget: 0.0,
                 spent_total: self.persisted.spent_total,
             },
         );
+        self.set_settings_notice(
+            false,
+            format!("已切换供应商预设：{}（预算默认 0 = 无限）", preset.name),
+        );
+    }
+
+    pub(crate) fn select_model(&mut self, model: String) {
+        self.model_draft = model.clone();
+        self.persisted.provider.model = model.clone();
+        self.show_model_picker = false;
+        if !self
+            .persisted
+            .provider
+            .available_models
+            .iter()
+            .any(|m| m == &model)
+        {
+            self.persisted.provider.available_models.insert(0, model.clone());
+        }
+        let _ = save_config(&self.persisted);
+        self.set_settings_notice(false, format!("已选择模型：{model}"));
     }
 
     pub(crate) fn save_provider_settings(&mut self) {
         self.persisted.provider.base_url = self.base_url_draft.trim().to_string();
         self.persisted.provider.model = self.model_draft.trim().to_string();
-        if let Ok(b) = self.budget_draft.trim().parse::<f64>() {
-            let clean = b.max(0.0);
-            self.persisted.provider.budget_limit = Some(clean);
-            self.quota.set_local_budget(clean, self.persisted.spent_total);
+        if !self.persisted.provider.model.is_empty()
+            && !self
+                .persisted
+                .provider
+                .available_models
+                .iter()
+                .any(|m| m == &self.persisted.provider.model)
+        {
+            self.persisted
+                .provider
+                .available_models
+                .insert(0, self.persisted.provider.model.clone());
         }
+        let parsed_budget = if self.budget_draft.trim().is_empty() {
+            0.0
+        } else {
+            self.budget_draft.trim().parse::<f64>().unwrap_or(0.0).max(0.0)
+        };
+        self.budget_draft = format_budget_input(parsed_budget);
+        self.persisted.provider.budget_limit = Some(parsed_budget);
+        self.quota
+            .set_local_budget(parsed_budget, self.persisted.spent_total);
+
         if let Err(e) = self.persisted.set_api_key_plaintext(&self.api_key_draft) {
-            self.status_notice = Some(format!("DPAPI 加密保存 API Key 失败：{e}"));
+            self.set_settings_notice(true, format!("DPAPI 加密保存 API Key 失败：{e}"));
             return;
         }
         match save_config(&self.persisted) {
             Ok(()) => {
-                self.status_notice = Some("配置已通过 Windows DPAPI 加密保存".into());
+                let b_desc = if parsed_budget <= 0.0 {
+                    "无限".to_string()
+                } else {
+                    format!("{parsed_budget:.2}")
+                };
                 self.active_field = ActiveField::None;
+                self.set_settings_notice(
+                    false,
+                    format!(
+                        "已通过 DPAPI 加密保存（模型：{} · 预算：{b_desc}）",
+                        self.persisted.provider.model
+                    ),
+                );
             }
             Err(e) => {
-                self.status_notice = Some(format!("写入配置文件失败：{e}"));
+                self.set_settings_notice(true, format!("写入配置文件失败：{e}"));
             }
         }
     }
 
-    pub(crate) fn trigger_balance_refresh(&mut self) {
+    pub(crate) fn trigger_fetch_models(&mut self) {
         if self.ai_busy {
+            self.set_settings_notice(false, "已有 AI 请求进行中，请稍候...");
             return;
         }
+        self.persisted.provider.base_url = self.base_url_draft.trim().to_string();
         let provider = self.persisted.provider.clone();
         let key = self.api_key_draft.clone();
         let (tx, rx) = mpsc::channel();
         self.ai_busy = true;
         self.async_rx = Some(rx);
-        self.status_notice = Some("正在查询供应商实时余额...".into());
+        self.set_settings_notice(false, "正在从 API 拉取可用模型列表 (GET /models)...");
+        std::thread::spawn(move || {
+            let res = fetch_remote_models(&provider, &key).map_err(|e| e.to_string());
+            let _ = tx.send(AsyncAiMsg::ModelsFetched(res));
+        });
+    }
+
+    pub(crate) fn trigger_balance_refresh(&mut self) {
+        if self.ai_busy {
+            self.set_settings_notice(false, "已有 AI 请求进行中，请稍候...");
+            return;
+        }
+        self.persisted.provider.base_url = self.base_url_draft.trim().to_string();
+        let provider = self.persisted.provider.clone();
+        let key = self.api_key_draft.clone();
+        let (tx, rx) = mpsc::channel();
+        self.ai_busy = true;
+        self.async_rx = Some(rx);
+        self.set_settings_notice(false, "正在查询供应商实时余额...");
         std::thread::spawn(move || {
             let res = query_remote_balance(&provider, &key).map_err(|e| e.to_string());
             let _ = tx.send(AsyncAiMsg::Balance(res));
@@ -803,7 +996,7 @@ impl SpaceCleanerApp {
             return;
         }
         let (Some(tree), Some(vals)) = (&self.tree, &self.vals) else {
-            self.status_notice = Some("请先完成磁盘扫描".into());
+            self.set_notice("请先完成磁盘扫描");
             return;
         };
         let summary = build_ai_summary(
@@ -821,7 +1014,7 @@ impl SpaceCleanerApp {
         self.ai_busy = true;
         self.async_rx = Some(rx);
         self.show_inspector = true;
-        self.status_notice = Some("正在调用 AI 进行全盘双层安全诊断...".into());
+        self.set_notice("正在调用 AI 进行全盘双层安全诊断...");
         std::thread::spawn(move || {
             let res = diagnose_disk(&provider, &key, &summary).map_err(|e| e.to_string());
             let _ = tx.send(AsyncAiMsg::DiskDiagnosis(res));
@@ -834,7 +1027,7 @@ impl SpaceCleanerApp {
         }
         let (Some(tree), Some(vals), Some(id)) = (&self.tree, &self.vals, self.selected_node)
         else {
-            self.status_notice = Some("请先在分布图中选中一个文件或目录".into());
+            self.set_notice("请先在分布图中选中一个文件或目录");
             return;
         };
         if tree.nodes[id as usize].is_pseudo() {
@@ -846,7 +1039,7 @@ impl SpaceCleanerApp {
         let (tx, rx) = mpsc::channel();
         self.ai_busy = true;
         self.async_rx = Some(rx);
-        self.status_notice = Some("正在询问 AI 该项用途与清理风险...".into());
+        self.set_notice("正在询问 AI 该项用途与清理风险...");
         std::thread::spawn(move || {
             let res = ask_about_node(&provider, &key, &ctx).map_err(|e| e.to_string());
             let _ = tx.send(AsyncAiMsg::NodeAnswer(res));
@@ -869,13 +1062,13 @@ impl SpaceCleanerApp {
             })
             .collect();
         if jobs.is_empty() {
-            self.status_notice = Some("请先勾选至少一条待清理项".into());
+            self.set_notice("请先勾选至少一条待清理项");
             return;
         }
         if !self.confirm_armed {
             self.confirm_armed = true;
-            self.status_notice = Some(format!(
-                "请再次点击“确认执行”以清理已勾选的 {} 项（将遵守红线与备份策略）",
+            self.set_notice(format!(
+                "请再次点击“确认执行清理”以清理已勾选的 {} 项（将遵守红线与备份策略）",
                 jobs.len()
             ));
             return;
@@ -884,7 +1077,7 @@ impl SpaceCleanerApp {
         let (tx, rx) = mpsc::channel();
         self.cleanup_busy = true;
         self.async_rx = Some(rx);
-        self.status_notice = Some("正在执行安全清理并计量真实释放空间...".into());
+        self.set_notice("正在执行安全清理并计量真实释放空间...");
         std::thread::spawn(move || {
             let report = execute_cleanup_batch(&jobs);
             let _ = tx.send(AsyncAiMsg::CleanupDone(report));
@@ -904,7 +1097,7 @@ impl SpaceCleanerApp {
         let (tx, rx) = mpsc::channel();
         self.cleanup_busy = true;
         self.async_rx = Some(rx);
-        self.status_notice = Some(format!("正在执行官方清理：{} ...", cmd.label()));
+        self.set_notice(format!("正在执行官方清理：{} ...", cmd.label()));
         std::thread::spawn(move || {
             let report = execute_cleanup_batch(&[job]);
             let _ = tx.send(AsyncAiMsg::CleanupDone(report));
@@ -917,10 +1110,10 @@ impl SpaceCleanerApp {
         };
         match restore_backup(&manifest) {
             Ok(n) => {
-                self.status_notice = Some(format!("已回滚备份 {}（恢复 {} 项）", manifest.id, n));
+                self.set_notice(format!("已回滚备份 {}（恢复 {} 项）", manifest.id, n));
             }
             Err(e) => {
-                self.status_notice = Some(format!("回滚失败：{e}"));
+                self.set_notice(format!("回滚失败：{e}"));
             }
         }
     }
@@ -933,10 +1126,10 @@ impl SpaceCleanerApp {
             Ok(()) => {
                 self.backups = list_backups();
                 self.drives = list_windows_drives();
-                self.status_notice = Some(format!("已删除过期备份 {}", manifest.id));
+                self.set_notice(format!("已删除过期备份 {}", manifest.id));
             }
             Err(e) => {
-                self.status_notice = Some(format!("删除备份失败：{e}"));
+                self.set_notice(format!("删除备份失败：{e}"));
             }
         }
     }
@@ -947,6 +1140,7 @@ impl SpaceCleanerApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.hovered_node = None;
         self.active_field = field;
         window.focus(&self.focus_handle, cx);
         cx.notify();
@@ -971,9 +1165,14 @@ impl SpaceCleanerApp {
             if key == "backspace" || (ks.modifiers.alt && key == "up") {
                 self.navigate_up();
                 cx.notify();
-            } else if key == "escape" && self.show_settings {
-                self.show_settings = false;
-                cx.notify();
+            } else if key == "escape" {
+                if self.show_model_picker {
+                    self.show_model_picker = false;
+                    cx.notify();
+                } else if self.show_settings {
+                    self.show_settings = false;
+                    cx.notify();
+                }
             }
             return;
         }
@@ -1121,6 +1320,16 @@ impl SpaceCleanerApp {
                 cx.notify();
             }
         }
+    }
+}
+
+fn format_budget_input(val: f64) -> String {
+    if val <= 0.0 {
+        "0".to_string()
+    } else if (val.fract()).abs() < 1e-6 {
+        format!("{:.0}", val)
+    } else {
+        format!("{:.2}", val)
     }
 }
 

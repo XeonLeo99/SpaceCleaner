@@ -47,6 +47,12 @@ impl SpaceCleanerApp {
             .bg(theme.toolbar_bg)
             .border_b_1()
             .border_color(theme.border)
+            .on_mouse_move(cx.listener(|this, _, _, cx| {
+                if this.hovered_node.is_some() {
+                    this.hovered_node = None;
+                    cx.notify();
+                }
+            }))
             .child(
                 div()
                     .flex()
@@ -85,11 +91,12 @@ impl SpaceCleanerApp {
                             .text_xs()
                             .text_color(theme.warning)
                             .cursor_pointer()
+                            .hover(|s| s.opacity(0.8))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.trigger_uac_relaunch();
                                 cx.notify();
                             }))
-                            .child("提权 MFT")
+                            .child(if self.elev_busy { "授权中..." } else { "提权 MFT" })
                             .into_any_element()
                     })
                     .child(
@@ -313,6 +320,12 @@ impl SpaceCleanerApp {
             .bg(theme.sidebar_bg)
             .border_r_1()
             .border_color(theme.border)
+            .on_mouse_move(cx.listener(|this, _, _, cx| {
+                if this.hovered_node.is_some() {
+                    this.hovered_node = None;
+                    cx.notify();
+                }
+            }))
             .child(
                 div()
                     .flex()
@@ -708,11 +721,15 @@ impl SpaceCleanerApp {
         };
         let model_val = if self.active_field == ActiveField::Model {
             format!("{}|", self.model_draft)
+        } else if self.model_draft.is_empty() {
+            "点击输入或展开列表选择".to_string()
         } else {
             self.model_draft.clone()
         };
         let budget_val = if self.active_field == ActiveField::Budget {
             format!("{}|", self.budget_draft)
+        } else if self.budget_draft == "0" || self.budget_draft.is_empty() {
+            "0（无限）".to_string()
         } else {
             self.budget_draft.clone()
         };
@@ -725,7 +742,13 @@ impl SpaceCleanerApp {
             .border_color(theme.border_strong)
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(9.0))
+            .on_mouse_move(cx.listener(|this, _, _, cx| {
+                if this.hovered_node.is_some() {
+                    this.hovered_node = None;
+                    cx.notify();
+                }
+            }))
             .child(
                 // Auto-discovered local AI configs bar (Powertools / Claude Code / Codex / OpenCode / Env)
                 div()
@@ -784,6 +807,7 @@ impl SpaceCleanerApp {
                                             theme.text
                                         })
                                         .cursor_pointer()
+                                        .hover(|s| s.opacity(0.8))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.apply_discovered_provider(idx);
                                             cx.notify();
@@ -798,15 +822,16 @@ impl SpaceCleanerApp {
                     .child(
                         div()
                             .id("rescan-local-ai")
-                            .px(px(8.0))
-                            .py(px(3.0))
+                            .px(px(9.0))
+                            .py(px(4.0))
                             .rounded(px(7.0))
                             .bg(theme.card_bg)
                             .border_1()
-                            .border_color(theme.border)
+                            .border_color(theme.border_strong)
                             .text_xs()
-                            .text_color(theme.text_secondary)
+                            .text_color(theme.text)
                             .cursor_pointer()
+                            .hover(|s| s.opacity(0.78))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.refresh_discovered_providers();
                                 cx.notify();
@@ -832,7 +857,8 @@ impl SpaceCleanerApp {
                                     .child("供应商预设："),
                             )
                             .children(PROVIDER_PRESETS.iter().enumerate().map(|(idx, p)| {
-                                let active = self.persisted.active_preset_idx == idx;
+                                let active = self.active_discovered_label.is_none()
+                                    && self.persisted.active_preset_idx == idx;
                                 div()
                                     .id(SharedString::from(format!("prov-{idx}")))
                                     .px(px(8.0))
@@ -852,6 +878,7 @@ impl SpaceCleanerApp {
                                         theme.text_secondary
                                     })
                                     .cursor_pointer()
+                                    .hover(|s| s.opacity(0.82))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.select_provider_preset(idx);
                                         cx.notify();
@@ -869,8 +896,10 @@ impl SpaceCleanerApp {
                             .text_xs()
                             .text_color(theme.text_secondary)
                             .cursor_pointer()
+                            .hover(|s| s.opacity(0.8))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.show_settings = false;
+                                this.show_model_picker = false;
                                 this.active_field = ActiveField::None;
                                 cx.notify();
                             }))
@@ -897,23 +926,169 @@ impl SpaceCleanerApp {
                         ActiveField::ApiKey,
                         cx,
                     ))
-                    .child(field_box(
-                        "input-model",
-                        "Model",
-                        model_val,
-                        self.active_field == ActiveField::Model,
-                        ActiveField::Model,
-                        cx,
-                    ))
+                    .child(
+                        // Model selector + inline editable field + dropdown toggle + fetch remote list
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.text_tertiary)
+                                            .child("Model（可选列表或手输）"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-fetch-models")
+                                            .text_xs()
+                                            .text_color(theme.accent)
+                                            .cursor_pointer()
+                                            .hover(|s| s.opacity(0.75))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.trigger_fetch_models();
+                                                cx.notify();
+                                            }))
+                                            .child(if self.ai_busy { "拉取中..." } else { "拉取列表 ↻" }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .id("input-model")
+                                            .flex_1()
+                                            .px(px(9.0))
+                                            .py(px(5.0))
+                                            .rounded(px(8.0))
+                                            .bg(theme.card_bg)
+                                            .border_1()
+                                            .border_color(if self.active_field == ActiveField::Model {
+                                                theme.accent
+                                            } else {
+                                                theme.border_strong
+                                            })
+                                            .text_xs()
+                                            .text_color(theme.text)
+                                            .overflow_hidden()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.focus_field(ActiveField::Model, window, cx);
+                                            }))
+                                            .child(model_val),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("toggle-model-picker")
+                                            .px(px(8.0))
+                                            .py(px(5.0))
+                                            .rounded(px(8.0))
+                                            .bg(if self.show_model_picker {
+                                                theme.accent_soft
+                                            } else {
+                                                theme.card_bg
+                                            })
+                                            .border_1()
+                                            .border_color(if self.show_model_picker {
+                                                theme.accent
+                                            } else {
+                                                theme.border_strong
+                                            })
+                                            .text_xs()
+                                            .text_color(if self.show_model_picker {
+                                                theme.accent
+                                            } else {
+                                                theme.text
+                                            })
+                                            .cursor_pointer()
+                                            .hover(|s| s.opacity(0.8))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.show_model_picker = !this.show_model_picker;
+                                                this.hovered_node = None;
+                                                cx.notify();
+                                            }))
+                                            .child(if self.show_model_picker { "▴" } else { "▾" }),
+                                    ),
+                            ),
+                    )
                     .child(field_box(
                         "input-budget",
-                        "本地预算上限",
+                        "预算上限 (0=无限)",
                         budget_val,
                         self.active_field == ActiveField::Budget,
                         ActiveField::Budget,
                         cx,
                     )),
             )
+            .when(self.show_model_picker, |el| {
+                let models = self.persisted.provider.available_models.clone();
+                el.child(
+                    div()
+                        .p(px(8.0))
+                        .rounded(px(10.0))
+                        .bg(theme.card_bg)
+                        .border_1()
+                        .border_color(theme.border_strong)
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(6.0))
+                        .children(models.into_iter().take(24).enumerate().map(|(i, m)| {
+                            let active = self.model_draft == m;
+                            let m_click = m.clone();
+                            div()
+                                .id(SharedString::from(format!("mdl-{i}")))
+                                .px(px(9.0))
+                                .py(px(4.0))
+                                .rounded(px(999.0))
+                                .bg(if active {
+                                    theme.accent
+                                } else {
+                                    theme.card_muted
+                                })
+                                .text_xs()
+                                .text_color(if active {
+                                    gpui::rgb(0xffffff)
+                                } else {
+                                    theme.text
+                                })
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.82))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.select_model(m_click.clone());
+                                    cx.notify();
+                                }))
+                                .child(m)
+                        })),
+                )
+            })
+            .when_some(self.settings_feedback.as_ref(), |el, (is_err, msg)| {
+                el.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .rounded(px(8.0))
+                        .bg(if *is_err {
+                            theme.danger_soft
+                        } else {
+                            theme.success_soft
+                        })
+                        .text_xs()
+                        .text_color(if *is_err {
+                            theme.danger
+                        } else {
+                            theme.success
+                        })
+                        .child(msg.clone()),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -923,7 +1098,7 @@ impl SpaceCleanerApp {
                         div()
                             .text_xs()
                             .text_color(theme.text_tertiary)
-                            .child("提示：点击输入框后可直接打字、退格、Ctrl+V 粘贴或 Ctrl+A 清空，回车立即保存"),
+                            .child("提示：点击 ▾ 展开模型列表，或点「拉取列表」获取服务端模型；预算填 0 表示无限"),
                     )
                     .child(
                         div()
@@ -941,6 +1116,7 @@ impl SpaceCleanerApp {
                                     .text_xs()
                                     .text_color(theme.text)
                                     .cursor_pointer()
+                                    .hover(|s| s.opacity(0.78))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.save_provider_settings();
                                         this.trigger_balance_refresh();
@@ -959,6 +1135,7 @@ impl SpaceCleanerApp {
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(gpui::rgb(0xffffff))
                                     .cursor_pointer()
+                                    .hover(|s| s.opacity(0.85))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.save_provider_settings();
                                         cx.notify();

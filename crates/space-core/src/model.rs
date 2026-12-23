@@ -131,30 +131,33 @@ impl Tree {
         tree
     }
 
-    fn insert_raw(&mut self, raw: RawNode, parent: u32) -> u32 {
-        let id = self.nodes.len() as u32;
-        let lname = raw.name.to_lowercase().into_boxed_str();
-        self.nodes.push(Node {
-            name: raw.name,
-            lname,
-            parent,
-            children: Vec::new(),
-            kind: raw.kind,
-            flags: raw.flags,
-            alloc: raw.alloc,
-            apparent: raw.apparent,
-            mtime: raw.mtime,
-            ctime: raw.ctime,
-            atime: raw.atime,
-        });
-        if !raw.children.is_empty() {
-            let mut ids = Vec::with_capacity(raw.children.len());
-            for child in raw.children {
-                ids.push(self.insert_raw(child, id));
+    fn insert_raw(&mut self, raw: RawNode, root_parent: u32) -> u32 {
+        let root_id = self.nodes.len() as u32;
+        let mut stack: Vec<(RawNode, u32)> = vec![(raw, root_parent)];
+        while let Some((cur, parent)) = stack.pop() {
+            let id = self.nodes.len() as u32;
+            let lname = cur.name.to_lowercase().into_boxed_str();
+            self.nodes.push(Node {
+                name: cur.name,
+                lname,
+                parent,
+                children: Vec::with_capacity(cur.children.len()),
+                kind: cur.kind,
+                flags: cur.flags,
+                alloc: cur.alloc,
+                apparent: cur.apparent,
+                mtime: cur.mtime,
+                ctime: cur.ctime,
+                atime: cur.atime,
+            });
+            if parent != NONE {
+                self.nodes[parent as usize].children.push(id);
             }
-            self.nodes[id as usize].children = ids;
+            for child in cur.children.into_iter().rev() {
+                stack.push((child, id));
+            }
         }
-        id
+        root_id
     }
 
     fn attach_pseudo_nodes(&mut self) {

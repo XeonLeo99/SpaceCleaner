@@ -70,9 +70,11 @@ pub struct ProviderConfig {
     pub protocol: AiProtocol,
     pub base_url: String,
     pub model: String,
+    #[serde(default)]
+    pub available_models: Vec<String>,
     pub currency: Currency,
     pub pricing: ModelPricing,
-    /// Optional user-defined budget for providers without a public balance API.
+    /// User-defined local budget (`0` or `None` means unlimited).
     pub budget_limit: Option<f64>,
     /// Whether this provider exposes a known balance query endpoint (e.g., DeepSeek/OpenRouter).
     pub supports_remote_balance: bool,
@@ -84,6 +86,7 @@ pub struct ProviderPreset {
     pub protocol: AiProtocol,
     pub base_url: &'static str,
     pub default_model: &'static str,
+    pub models: &'static [&'static str],
     pub currency: Currency,
     pub pricing: ModelPricing,
     pub supports_remote_balance: bool,
@@ -96,6 +99,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         protocol: AiProtocol::OpenAi,
         base_url: "https://api.deepseek.com/v1",
         default_model: "deepseek-chat",
+        models: &["deepseek-chat", "deepseek-reasoner"],
         currency: Currency::Cny,
         pricing: ModelPricing {
             input_per_million: 2.0,
@@ -110,6 +114,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         protocol: AiProtocol::OpenAi,
         base_url: "https://api.openai.com/v1",
         default_model: "gpt-4.1-mini",
+        models: &["gpt-4.1-mini", "gpt-4.1", "gpt-4o-mini", "gpt-4o", "o4-mini"],
         currency: Currency::Usd,
         pricing: ModelPricing {
             input_per_million: 0.4,
@@ -124,6 +129,11 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         protocol: AiProtocol::Anthropic,
         base_url: "https://api.anthropic.com/v1",
         default_model: "claude-sonnet-4-20250514",
+        models: &[
+            "claude-sonnet-4-20250514",
+            "claude-3-7-sonnet-latest",
+            "claude-3-5-haiku-latest",
+        ],
         currency: Currency::Usd,
         pricing: ModelPricing {
             input_per_million: 3.0,
@@ -138,6 +148,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         protocol: AiProtocol::Gemini,
         base_url: "https://generativelanguage.googleapis.com/v1beta",
         default_model: "gemini-2.5-flash",
+        models: &["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"],
         currency: Currency::Usd,
         pricing: ModelPricing {
             input_per_million: 0.3,
@@ -152,6 +163,11 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         protocol: AiProtocol::OpenAi,
         base_url: "https://api.siliconflow.cn/v1",
         default_model: "Qwen/Qwen2.5-72B-Instruct",
+        models: &[
+            "Qwen/Qwen2.5-72B-Instruct",
+            "deepseek-ai/DeepSeek-V3",
+            "deepseek-ai/DeepSeek-R1",
+        ],
         currency: Currency::Cny,
         pricing: ModelPricing {
             input_per_million: 4.13,
@@ -166,6 +182,12 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         protocol: AiProtocol::OpenAi,
         base_url: "https://openrouter.ai/api/v1",
         default_model: "anthropic/claude-sonnet-4",
+        models: &[
+            "anthropic/claude-sonnet-4",
+            "openai/gpt-4.1-mini",
+            "google/gemini-2.5-flash",
+            "deepseek/deepseek-chat-v3-0324",
+        ],
         currency: Currency::Usd,
         pricing: ModelPricing {
             input_per_million: 3.0,
@@ -184,13 +206,10 @@ impl ProviderConfig {
             protocol: preset.protocol,
             base_url: preset.base_url.to_string(),
             model: preset.default_model.to_string(),
+            available_models: preset.models.iter().map(|s| s.to_string()).collect(),
             currency: preset.currency,
             pricing: preset.pricing,
-            budget_limit: if preset.supports_remote_balance {
-                None
-            } else {
-                Some(20.0)
-            },
+            budget_limit: Some(0.0), // 0 = unlimited by default
             supports_remote_balance: preset.supports_remote_balance,
         }
     }

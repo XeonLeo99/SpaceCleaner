@@ -353,6 +353,87 @@ fn extract_text_and_usage(protocol: AiProtocol, v: &Value) -> (String, TokenUsag
     }
 }
 
+/// Fetches the live model list (`GET /models`) from the configured endpoint.
+pub fn fetch_remote_models(provider: &ProviderConfig, api_key: &str) -> Result<Vec<String>> {
+    let base = validate_endpoint(provider.protocol, &provider.base_url, api_key)
+        .map_err(|e| anyhow::anyhow!(e))?;
+    let key = api_key.trim();
+    let agent = build_agent();
+
+    let (status, body) = match provider.protocol {
+        AiProtocol::OpenAi | AiProtocol::OpenAiResponses => {
+            let url = format!("{base}/models");
+            let mut req = agent.get(&url);
+            if !key.is_empty() {
+                req = req.header("Authorization", &format!("Bearer {key}"));
+            }
+            let mut resp = req
+                .call()
+                .map_err(|e| anyhow::anyhow!(sanitize_error_text(&e.to_string(), key)))?;
+            (resp.status().as_u16(), resp.body_mut().read_to_string()?)
+        }
+        AiProtocol::Anthropic => {
+            let url = format!("{base}/models");
+            let mut resp = agent
+                .get(&url)
+                .header("x-api-key", key)
+                .header("anthropic-version", "2023-06-01")
+                .call()
+                .map_err(|e| anyhow::anyhow!(sanitize_error_text(&e.to_string(), key)))?;
+            (resp.status().as_u16(), resp.body_mut().read_to_string()?)
+        }
+        AiProtocol::Gemini => {
+            let url = format!("{base}/models");
+            let mut resp = agent
+                .get(&url)
+                .header("x-goog-api-key", key)
+                .call()
+                .map_err(|e| anyhow::anyhow!(sanitize_error_text(&e.to_string(), key)))?;
+            (resp.status().as_u16(), resp.body_mut().read_to_string()?)
+        }
+    };
+
+    if !(200..300).contains(&status) {
+        bail!(
+            "拉取模型列表失败 (HTTP {status}): {}",
+            sanitize_error_text(&body, key)
+        );
+    }
+
+    let v: Value = serde_json::from_str(&body)
+        .map_err(|e| anyhow::anyhow!("解析模型列表 JSON 失败: {e}"))?;
+
+    let mut models = Vec::new();
+    if let Some(arr) = v["data"].as_array() {
+        for item in arr {
+            if let Some(id) = item["id"].as_str().map(str::trim) {
+                if !id.is_empty() && !models.iter().any(|m| m == id) {
+                    models.push(id.to_string());
+                }
+            }
+        }
+    } else if let Some(arr) = v["models"].as_array() {
+        for item in arr {
+            let raw_id = item["name"]
+                .as_str()
+                .or_else(|| item["id"].as_str())
+                .map(str::trim);
+            if let Some(id) = raw_id {
+                let clean = id.strip_prefix("models/").unwrap_or(id);
+                if !clean.is_empty() && !models.iter().any(|m| m == clean) {
+                    models.push(clean.to_string());
+                }
+            }
+        }
+    }
+
+    models.sort();
+    if models.is_empty() {
+        bail!("接口返回成功，但未解析到可用模型 ID");
+    }
+    Ok(models)
+}
+
 /// Queries remaining balance for supported providers (DeepSeek, OpenRouter, SiliconFlow).
 pub fn query_remote_balance(
     provider: &ProviderConfig,

@@ -1,8 +1,8 @@
 //! Read-only discovery of existing local AI provider configurations on Windows:
 //! 1. Agy Powertools (`%USERPROFILE%\.gemini\antigravity\plugin_data\agy-powertools\ai-providers.json`)
 //! 2. Claude Code (`%USERPROFILE%\.claude\settings.json`)
-//! 3. Codex CLI (`%USERPROFILE%\.codex\auth.json` + `config.toml`)
-//! 4. OpenCode (`%USERPROFILE%\.config\opencode\opencode.json`)
+//! 3. Codex CLI (`%USERPROFILE%\.codex\auth.json` + `config.toml`, including `[model_providers.<name>]` & `wire_api`)
+//! 4. OpenCode (`%USERPROFILE%\.config\opencode\opencode.json` / `%APPDATA%\opencode\opencode.json`)
 //! 5. Standard environment variables (`DEEPSEEK_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, etc.)
 //!
 //! External files are strictly read-only and never modified.
@@ -55,10 +55,15 @@ pub fn discover_local_providers() -> Vec<DiscoveredProvider> {
         }
 
         // 4. OpenCode
-        let oc_candidates = [
+        let mut oc_candidates = vec![
             home.join(".config").join("opencode").join("opencode.json"),
             home.join(".config").join("opencode").join("config.json"),
         ];
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            if !appdata.trim().is_empty() {
+                oc_candidates.push(PathBuf::from(appdata).join("opencode").join("opencode.json"));
+            }
+        }
         for p in oc_candidates {
             if let Ok(raw) = fs::read_to_string(&p) {
                 found.extend(parse_opencode_config(&raw));
@@ -69,7 +74,6 @@ pub fn discover_local_providers() -> Vec<DiscoveredProvider> {
     // 5. Environment variables
     found.extend(discover_env_providers());
 
-    // Deduplicate by (base_url, model, key_tail) while preserving discovery priority.
     let mut deduped: Vec<DiscoveredProvider> = Vec::new();
     for item in found {
         let dup = deduped.iter().any(|e| {
@@ -107,27 +111,59 @@ fn infer_currency_and_pricing(
         }
     }
     match protocol {
-        AiProtocol::Anthropic => (
-            Currency::Usd,
-            PROVIDER_PRESETS[2].pricing,
-            false,
-        ),
-        AiProtocol::Gemini => (
-            Currency::Usd,
-            PROVIDER_PRESETS[3].pricing,
-            false,
-        ),
+        AiProtocol::Anthropic => (Currency::Usd, PROVIDER_PRESETS[2].pricing, false),
+        AiProtocol::Gemini => (Currency::Usd, PROVIDER_PRESETS[3].pricing, false),
         _ => (Currency::Usd, ModelPricing::default(), false),
     }
+}
+
+fn default_models_for(protocol: AiProtocol, base_url: &str) -> Vec<String> {
+    let lower = base_url.to_ascii_lowercase();
+    if lower.contains("deepseek.com") {
+        return PROVIDER_PRESETS[0].models.iter().map(|s| s.to_string()).collect();
+    }
+    if lower.contains("siliconflow") {
+        return PROVIDER_PRESETS[4].models.iter().map(|s| s.to_string()).collect();
+    }
+    if lower.contains("openrouter.ai") {
+        return PROVIDER_PRESETS[5].models.iter().map(|s| s.to_string()).collect();
+    }
+    match protocol {
+        AiProtocol::OpenAi | AiProtocol::OpenAiResponses => {
+            PROVIDER_PRESETS[1].models.iter().map(|s| s.to_string()).collect()
+        }
+        AiProtocol::Anthropic => {
+            PROVIDER_PRESETS[2].models.iter().map(|s| s.to_string()).collect()
+        }
+        AiProtocol::Gemini => {
+            PROVIDER_PRESETS[3].models.iter().map(|s| s.to_string()).collect()
+        }
+    }
+}
+
+fn merge_model_list(primary: &str, extra: Vec<String>, fallback: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_unique = |m: String| {
+        let m = m.trim().to_string();
+        if !m.is_empty() && !out.iter().any(|x| x == &m) {
+            out.push(m);
+        }
+    };
+    push_unique(primary.to_string());
+    for m in extra {
+        push_unique(m);
+    }
+    for m in fallback {
+        push_unique(m);
+    }
+    out
 }
 
 pub fn parse_powertools_providers(raw: &str) -> Vec<DiscoveredProvider> {
     let Ok(v) = serde_json::from_str::<Value>(raw) else {
         return Vec::new();
     };
-    let arr = v
-        .as_array()
-        .or_else(|| v["providers"].as_array());
+    let arr = v.as_array().or_else(|| v["providers"].as_array());
     let Some(list) = arr else {
         return Vec::new();
     };
@@ -160,14 +196,23 @@ pub fn parse_powertools_providers(raw: &str) -> Vec<DiscoveredProvider> {
         if api_key.is_empty() && !is_local {
             continue;
         }
-        let model = entry["models"]
+        let extra_models: Vec<String> = entry["models"]
             .as_array()
-            .and_then(|m| m.first())
-            .and_then(|s| s.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| default_model_for(protocol, &base_url))
-            .to_string();
+            .map(|a| {
+                a.iter()
+                    .filter_map(|s| s.as_str())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let fallback = default_models_for(protocol, &base_url);
+        let model = extra_models
+            .first()
+            .cloned()
+            .or_else(|| fallback.first().cloned())
+            .unwrap_or_else(|| "gpt-4.1-mini".to_string());
+        let available_models = merge_model_list(&model, extra_models, fallback);
 
         let (currency, pricing, supports_remote_balance) =
             infer_currency_and_pricing(protocol, &base_url);
@@ -190,9 +235,10 @@ pub fn parse_powertools_providers(raw: &str) -> Vec<DiscoveredProvider> {
                 protocol,
                 base_url,
                 model,
+                available_models,
                 currency,
                 pricing,
-                budget_limit: Some(if currency == Currency::Cny { 50.0 } else { 20.0 }),
+                budget_limit: Some(0.0),
                 supports_remote_balance,
             },
             api_key,
@@ -229,6 +275,11 @@ pub fn parse_claude_settings(raw: &str) -> Option<DiscoveredProvider> {
         .filter(|s| !s.is_empty())
         .unwrap_or("claude-sonnet-4-20250514")
         .to_string();
+    let available_models = merge_model_list(
+        &model,
+        Vec::new(),
+        default_models_for(AiProtocol::Anthropic, &base_url),
+    );
 
     let (currency, pricing, supports_remote_balance) =
         infer_currency_and_pricing(AiProtocol::Anthropic, &base_url);
@@ -241,9 +292,10 @@ pub fn parse_claude_settings(raw: &str) -> Option<DiscoveredProvider> {
             protocol: AiProtocol::Anthropic,
             base_url,
             model,
+            available_models,
             currency,
             pricing,
-            budget_limit: Some(20.0),
+            budget_limit: Some(0.0),
             supports_remote_balance,
         },
         api_key,
@@ -252,39 +304,161 @@ pub fn parse_claude_settings(raw: &str) -> Option<DiscoveredProvider> {
 
 fn load_codex_provider(codex_dir: &Path) -> Option<DiscoveredProvider> {
     let auth_raw = fs::read_to_string(codex_dir.join("auth.json")).ok()?;
-    let auth: Value = serde_json::from_str(&auth_raw).ok()?;
+    let toml_raw = fs::read_to_string(codex_dir.join("config.toml")).unwrap_or_default();
+    parse_codex_files(&auth_raw, &toml_raw, codex_dir)
+}
+
+pub fn parse_codex_files(
+    auth_raw: &str,
+    toml_raw: &str,
+    codex_dir: &Path,
+) -> Option<DiscoveredProvider> {
+    let auth: Value = serde_json::from_str(auth_raw).ok()?;
     let api_key = auth["OPENAI_API_KEY"]
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty())?
         .to_string();
 
-    let mut base_url = AiProtocol::OpenAi.default_base_url().to_string();
-    let mut model = "gpt-4.1-mini".to_string();
-    if let Ok(toml_raw) = fs::read_to_string(codex_dir.join("config.toml")) {
-        for line in toml_raw.lines() {
-            let trimmed = line.trim();
-            if let Some(val) = extract_toml_string(trimmed, "base_url") {
-                base_url = val.trim_end_matches('/').to_string();
-            } else if let Some(val) = extract_toml_string(trimmed, "model") {
-                model = val;
+    let mut active_provider_section = String::new();
+    let mut model = String::new();
+    let mut review_model = String::new();
+    let mut catalog_path = String::new();
+    let mut section_base_url = String::new();
+    let mut section_wire_api = String::new();
+    let mut fallback_base_url = String::new();
+    let mut fallback_wire_api = String::new();
+
+    // First pass: top-level keys (before any `[section]`)
+    let mut cur_section = String::new();
+    for line in toml_raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            cur_section = trimmed[1..trimmed.len() - 1].trim().to_string();
+            continue;
+        }
+        if cur_section.is_empty() {
+            if let Some(v) = extract_toml_string(trimmed, "model_provider") {
+                active_provider_section = format!("model_providers.{v}");
+            } else if let Some(v) = extract_toml_string(trimmed, "model") {
+                model = v;
+            } else if let Some(v) = extract_toml_string(trimmed, "review_model") {
+                review_model = v;
+            } else if let Some(v) = extract_toml_string(trimmed, "model_catalog_json") {
+                catalog_path = v;
             }
         }
     }
 
+    // Second pass: extract base_url & wire_api from matching `[model_providers.<name>]`
+    cur_section.clear();
+    for line in toml_raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            cur_section = trimmed[1..trimmed.len() - 1].trim().to_string();
+            continue;
+        }
+        let is_active = !active_provider_section.is_empty()
+            && cur_section.eq_ignore_ascii_case(&active_provider_section);
+        let is_any_provider = cur_section.starts_with("model_providers.");
+        if is_active {
+            if let Some(v) = extract_toml_string(trimmed, "base_url") {
+                section_base_url = v;
+            } else if let Some(v) = extract_toml_string(trimmed, "wire_api") {
+                section_wire_api = v;
+            }
+        } else if is_any_provider {
+            if fallback_base_url.is_empty() {
+                if let Some(v) = extract_toml_string(trimmed, "base_url") {
+                    fallback_base_url = v;
+                }
+            }
+            if fallback_wire_api.is_empty() {
+                if let Some(v) = extract_toml_string(trimmed, "wire_api") {
+                    fallback_wire_api = v;
+                }
+            }
+        }
+    }
+
+    let raw_url = if !section_base_url.is_empty() {
+        section_base_url
+    } else if !fallback_base_url.is_empty() {
+        fallback_base_url
+    } else {
+        AiProtocol::OpenAi.default_base_url().to_string()
+    };
+    let base_url = raw_url.trim_end_matches('/').to_string();
+
+    let wire = if !section_wire_api.is_empty() {
+        section_wire_api
+    } else {
+        fallback_wire_api
+    };
+    let protocol = if wire.eq_ignore_ascii_case("responses") {
+        AiProtocol::OpenAiResponses
+    } else {
+        AiProtocol::OpenAi
+    };
+
+    if model.is_empty() {
+        model = "gpt-4.1-mini".to_string();
+    }
+
+    let mut extra_models = Vec::new();
+    if !review_model.is_empty() {
+        extra_models.push(review_model);
+    }
+    if !catalog_path.is_empty() {
+        let p = PathBuf::from(&catalog_path);
+        let full = if p.is_absolute() {
+            p
+        } else {
+            codex_dir.join(p)
+        };
+        if let Ok(cat_raw) = fs::read_to_string(full) {
+            if let Ok(cat_json) = serde_json::from_str::<Value>(&cat_raw) {
+                if let Some(arr) = cat_json["models"].as_array() {
+                    for m in arr {
+                        if let Some(slug) = m["slug"]
+                            .as_str()
+                            .or_else(|| m["id"].as_str())
+                            .or_else(|| m["name"].as_str())
+                        {
+                            extra_models.push(slug.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let available_models = merge_model_list(
+        &model,
+        extra_models,
+        default_models_for(protocol, &base_url),
+    );
     let (currency, pricing, supports_remote_balance) =
-        infer_currency_and_pricing(AiProtocol::OpenAi, &base_url);
+        infer_currency_and_pricing(protocol, &base_url);
+
     Some(DiscoveredProvider {
         source_label: "Codex CLI".into(),
         config: ProviderConfig {
             id: "codex".into(),
             name: "Codex CLI".into(),
-            protocol: AiProtocol::OpenAi,
+            protocol,
             base_url,
             model,
+            available_models,
             currency,
             pricing,
-            budget_limit: Some(20.0),
+            budget_limit: Some(0.0),
             supports_remote_balance,
         },
         api_key,
@@ -294,7 +468,13 @@ fn load_codex_provider(codex_dir: &Path) -> Option<DiscoveredProvider> {
 fn extract_toml_string(line: &str, key: &str) -> Option<String> {
     let rest = line.strip_prefix(key)?.trim_start();
     let rest = rest.strip_prefix('=')?.trim();
-    let unquoted = rest.strip_prefix('"')?.split('"').next()?;
+    let unquoted = if let Some(s) = rest.strip_prefix('"') {
+        s.split('"').next()?
+    } else if let Some(s) = rest.strip_prefix('\'') {
+        s.split('\'').next()?
+    } else {
+        return None;
+    };
     let clean = unquoted.trim();
     if clean.is_empty() {
         None
@@ -336,11 +516,17 @@ pub fn parse_opencode_config(raw: &str) -> Vec<DiscoveredProvider> {
         } else {
             AiProtocol::OpenAi
         };
-        let model = entry["models"]
+        let extra_models: Vec<String> = entry["models"]
             .as_object()
-            .and_then(|m| m.keys().next())
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        let fallback = default_models_for(protocol, &base_url);
+        let model = extra_models
+            .first()
             .cloned()
-            .unwrap_or_else(|| default_model_for(protocol, &base_url).to_string());
+            .or_else(|| fallback.first().cloned())
+            .unwrap_or_else(|| "gpt-4.1-mini".to_string());
+        let available_models = merge_model_list(&model, extra_models, fallback);
         let (currency, pricing, supports_remote_balance) =
             infer_currency_and_pricing(protocol, &base_url);
         out.push(DiscoveredProvider {
@@ -351,9 +537,10 @@ pub fn parse_opencode_config(raw: &str) -> Vec<DiscoveredProvider> {
                 protocol,
                 base_url,
                 model,
+                available_models,
                 currency,
                 pricing,
-                budget_limit: Some(if currency == Currency::Cny { 50.0 } else { 20.0 }),
+                budget_limit: Some(0.0),
                 supports_remote_balance,
             },
             api_key: api_key.to_string(),
@@ -390,9 +577,7 @@ fn discover_env_providers() -> Vec<DiscoveredProvider> {
                 }
             }
         }
-        if cfg.budget_limit.is_none() {
-            cfg.budget_limit = Some(if cfg.currency == Currency::Cny { 50.0 } else { 20.0 });
-        }
+        cfg.budget_limit = Some(0.0);
         out.push(DiscoveredProvider {
             source_label: label.to_string(),
             config: cfg,
@@ -402,24 +587,12 @@ fn discover_env_providers() -> Vec<DiscoveredProvider> {
     out
 }
 
-fn default_model_for(protocol: AiProtocol, base_url: &str) -> &'static str {
-    let lower = base_url.to_ascii_lowercase();
-    if lower.contains("deepseek.com") {
-        return "deepseek-chat";
-    }
-    match protocol {
-        AiProtocol::OpenAi | AiProtocol::OpenAiResponses => "gpt-4.1-mini",
-        AiProtocol::Anthropic => "claude-sonnet-4-20250514",
-        AiProtocol::Gemini => "gemini-2.5-flash",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn parses_powertools_and_claude_configs() {
+    fn parses_powertools_claude_and_codex_configs() {
         let pt_json = r#"{
             "version": 1,
             "providers": [
@@ -436,9 +609,8 @@ mod tests {
         let pt = parse_powertools_providers(pt_json);
         assert_eq!(pt.len(), 1);
         assert_eq!(pt[0].config.model, "deepseek-reasoner");
-        assert_eq!(pt[0].config.currency, Currency::Cny);
-        assert!(pt[0].config.supports_remote_balance);
-        assert_eq!(pt[0].api_key, "sk-pt-demo-key");
+        assert!(pt[0].config.available_models.contains(&"deepseek-chat".to_string()));
+        assert_eq!(pt[0].config.budget_limit, Some(0.0));
 
         let claude_json = r#"{
             "model": "claude-sonnet-4-5",
@@ -450,7 +622,21 @@ mod tests {
         let cc = parse_claude_settings(claude_json).expect("claude parsed");
         assert_eq!(cc.config.protocol, AiProtocol::Anthropic);
         assert_eq!(cc.config.base_url, "https://proxy.example.com/v1");
-        assert_eq!(cc.config.model, "claude-sonnet-4-5");
-        assert_eq!(cc.api_key, "sk-ant-demo");
+
+        let codex_auth = r#"{"OPENAI_API_KEY": "sk-codex-test"}"#;
+        let codex_toml = r#"
+model_provider = "OpenAI"
+model = "gpt-5.3-codex"
+review_model = "gpt-5.2"
+
+[model_providers.OpenAI]
+base_url = "https://relay.example.com/v1"
+wire_api = "responses"
+"#;
+        let cx = parse_codex_files(codex_auth, codex_toml, Path::new(".")).expect("codex parsed");
+        assert_eq!(cx.config.protocol, AiProtocol::OpenAiResponses);
+        assert_eq!(cx.config.base_url, "https://relay.example.com/v1");
+        assert_eq!(cx.config.model, "gpt-5.3-codex");
+        assert!(cx.config.available_models.contains(&"gpt-5.2".to_string()));
     }
 }

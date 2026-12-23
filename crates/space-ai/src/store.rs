@@ -24,9 +24,7 @@ pub struct PersistedConfig {
 impl Default for PersistedConfig {
     fn default() -> Self {
         let mut provider = ProviderConfig::from_preset(&PROVIDER_PRESETS[0]);
-        if provider.budget_limit.is_none() {
-            provider.budget_limit = Some(50.0);
-        }
+        provider.budget_limit = Some(0.0);
         Self {
             active_preset_idx: 0,
             provider,

@@ -12,6 +12,17 @@ use std::sync::atomic::Ordering::Relaxed;
 
 #[cfg(windows)]
 pub fn try_scan_ntfs_mft(drive_root: &Path, progress: &Arc<ScanProgress>) -> Option<RawNode> {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        scan_ntfs_mft_inner(drive_root, progress)
+    }));
+    match result {
+        Ok(opt) => opt,
+        Err(_) => None,
+    }
+}
+
+#[cfg(windows)]
+fn scan_ntfs_mft_inner(drive_root: &Path, progress: &Arc<ScanProgress>) -> Option<RawNode> {
     use ntfs_reader::{DefaultPathCache, FileInfo, MftScan, Volume};
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
@@ -108,7 +119,6 @@ pub fn try_scan_ntfs_mft(drive_root: &Path, progress: &Arc<ScanProgress>) -> Opt
                 apparent.div_ceil(CLUSTER) * CLUSTER
             };
 
-            // Walk path segments to insert into flat tree.
             let mut parent_idx = 0usize;
             let mut seg_iter = rel.split('\\').filter(|s| !s.is_empty()).peekable();
             while let Some(seg) = seg_iter.next() {
@@ -168,16 +178,30 @@ pub fn try_scan_ntfs_mft(drive_root: &Path, progress: &Arc<ScanProgress>) -> Opt
         }
     }
 
-    // Materialize into RawNode tree iteratively? Depth on NTFS is bounded; recursive conversion
-    // of the already-built flat Vec<Option<FlatBuilderNode>> is clean and fast.
+    // Iterative post-order materialization into RawNode (zero recursion, stack-safe).
+    let n = nodes.len();
+    let mut order = Vec::with_capacity(n);
+    let mut stack = vec![0usize];
+    while let Some(idx) = stack.pop() {
+        order.push(idx);
+        for &c in &nodes[idx].children {
+            stack.push(c);
+        }
+    }
+
+    let mut built: Vec<Option<RawNode>> = (0..n).map(|_| None).collect();
     let mut slots: Vec<Option<FlatBuilderNode>> = nodes.into_iter().map(Some).collect();
-    fn take_raw(slots: &mut [Option<FlatBuilderNode>], idx: usize) -> RawNode {
-        let node = slots[idx].take().expect("unique tree index");
+    for idx in order.into_iter().rev() {
+        let Some(node) = slots[idx].take() else {
+            continue;
+        };
         let mut children = Vec::with_capacity(node.children.len());
         for c in node.children {
-            children.push(take_raw(slots, c));
+            if let Some(child_raw) = built[c].take() {
+                children.push(child_raw);
+            }
         }
-        RawNode {
+        built[idx] = Some(RawNode {
             name: node.name,
             kind: node.kind,
             alloc: node.alloc,
@@ -187,10 +211,10 @@ pub fn try_scan_ntfs_mft(drive_root: &Path, progress: &Arc<ScanProgress>) -> Opt
             atime: node.atime,
             flags: node.flags,
             children,
-        }
+        });
     }
 
-    Some(take_raw(&mut slots, 0))
+    built[0].take()
 }
 
 #[cfg(not(windows))]

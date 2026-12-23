@@ -62,7 +62,7 @@ pub enum QuotaSource {
         total: Option<f64>,
         refreshed_at_secs: i64,
     },
-    /// User-defined local budget tracked by deducting estimated costs per request.
+    /// User-defined local budget (`total_budget <= 0.0` means unlimited).
     LocalBudget {
         total_budget: f64,
         spent_total: f64,
@@ -78,6 +78,7 @@ pub struct QuotaSnapshot {
     pub session_cache_read_tokens: u64,
     pub session_output_tokens: u64,
     pub session_cost: f64,
+    pub is_unlimited: bool,
     pub remaining_amount: Option<f64>,
     pub total_amount: Option<f64>,
     pub remaining_ratio: Option<f32>,
@@ -91,9 +92,12 @@ impl QuotaSnapshot {
     }
 
     pub fn format_remaining(&self) -> String {
+        if self.is_unlimited {
+            return "无限".to_string();
+        }
         match self.remaining_amount {
             Some(rem) => format!("{}{:.2}", self.currency.symbol(), rem.max(0.0)),
-            None => "未配置".to_string(),
+            None => "无限".to_string(),
         }
     }
 
@@ -208,24 +212,36 @@ impl QuotaTracker {
     }
 
     pub fn snapshot(&self) -> QuotaSnapshot {
-        let (remaining_amount, total_amount, source_label) = match &self.source {
+        let (is_unlimited, remaining_amount, total_amount, source_label) = match &self.source {
             QuotaSource::RemoteBalance {
                 remaining, total, ..
-            } => (Some(*remaining), *total, "API 实时余额"),
+            } => (false, Some(*remaining), *total, "API 实时余额"),
             QuotaSource::LocalBudget {
                 total_budget,
                 spent_total,
-            } => (
-                Some((*total_budget - *spent_total).max(0.0)),
-                Some(*total_budget),
-                "本地预算扣减",
-            ),
-            QuotaSource::Unconfigured => (None, None, "未配置额度"),
+            } => {
+                if *total_budget <= 0.0 {
+                    (true, None, None, "无上限")
+                } else {
+                    (
+                        false,
+                        Some((*total_budget - *spent_total).max(0.0)),
+                        Some(*total_budget),
+                        "本地预算扣减",
+                    )
+                }
+            }
+            QuotaSource::Unconfigured => (true, None, None, "无上限"),
         };
 
-        let remaining_ratio = match (remaining_amount, total_amount) {
-            (Some(rem), Some(tot)) if tot > 0.0 => Some((rem / tot).clamp(0.0, 1.0) as f32),
-            _ => None,
+        let remaining_ratio = if is_unlimited {
+            Some(1.0)
+        } else {
+            match (remaining_amount, total_amount) {
+                (Some(rem), Some(tot)) if tot > 0.0 => Some((rem / tot).clamp(0.0, 1.0) as f32),
+                (Some(rem), None) if rem > 0.0 => Some(1.0),
+                _ => None,
+            }
         };
 
         let total_in = self
@@ -244,6 +260,7 @@ impl QuotaTracker {
             session_cache_read_tokens: self.session_cache_read_tokens,
             session_output_tokens: self.session_output_tokens,
             session_cost: self.session_cost,
+            is_unlimited,
             remaining_amount,
             total_amount,
             remaining_ratio,
@@ -258,7 +275,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn quota_tracker_deducts_local_budget_and_tracks_cache_hit() {
+    fn quota_tracker_supports_unlimited_zero_and_budget_deduction() {
+        let unlimited = QuotaTracker::new(
+            Currency::Cny,
+            QuotaSource::LocalBudget {
+                total_budget: 0.0,
+                spent_total: 0.0,
+            },
+        );
+        let usnap = unlimited.snapshot();
+        assert!(usnap.is_unlimited);
+        assert_eq!(usnap.format_remaining(), "无限");
+
         let mut tracker = QuotaTracker::new(
             Currency::Cny,
             QuotaSource::LocalBudget {
@@ -280,10 +308,10 @@ mod tests {
             duration_ms: Some(2_400),
         };
         let cost = tracker.record_request("deepseek", "deepseek-chat", "全盘诊断", usage, &pricing, 100);
-        // 0.05*2 + 0.15*0.2 + 0.01*8 = 0.1 + 0.03 + 0.08 = 0.21
         assert!((cost - 0.21).abs() < 1e-6);
 
         let snap = tracker.snapshot();
+        assert!(!snap.is_unlimited);
         assert_eq!(snap.session_requests, 1);
         assert!((snap.session_cost - 0.21).abs() < 1e-6);
         assert!((snap.remaining_amount.unwrap() - 39.79).abs() < 1e-6);
