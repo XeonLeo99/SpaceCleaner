@@ -25,8 +25,24 @@ fn main() {
                 ..Default::default()
             },
             |window, cx| {
-                let app=cx.new(SpaceCleanerApp::new);
-                window.focus(&app.read(cx).focus_handle.clone(),cx);
+                let app = cx.new(SpaceCleanerApp::new);
+                window.focus(&app.read(cx).focus_handle.clone(), cx);
+                let weak = app.downgrade();
+                window.on_window_should_close(cx, move |_, cx| {
+                    weak.update(cx, |a, cx| {
+                        if a.cleanup_busy {
+                            a.close_pending = true;
+                            cx.notify();
+                            false
+                        } else {
+                            if let Some(p) = &a.ai_progress {
+                                p.cancel.stop();
+                            }
+                            true
+                        }
+                    })
+                    .unwrap_or(true)
+                });
                 app
             },
         )

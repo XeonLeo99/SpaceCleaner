@@ -38,7 +38,12 @@ impl RectF {
     pub fn shrink(&self, gx: f32, gy: f32) -> Self {
         let sx = gx.min((self.w - 1.0).max(0.0) * 0.5);
         let sy = gy.min((self.h - 1.0).max(0.0) * 0.5);
-        Self::new(self.x + sx, self.y + sy, self.w - 2.0 * sx, self.h - 2.0 * sy)
+        Self::new(
+            self.x + sx,
+            self.y + sy,
+            self.w - 2.0 * sx,
+            self.h - 2.0 * sy,
+        )
     }
 }
 
@@ -68,6 +73,7 @@ pub struct LayoutItem {
 pub struct LayoutParams<'a> {
     pub max_depth: u32,
     pub expanded: &'a HashSet<u32>,
+    pub collapsed: &'a HashSet<u32>,
     pub min_box: f32,
     pub header_h: f32,
     pub pad: f32,
@@ -193,6 +199,7 @@ impl Layouter<'_> {
         );
 
         let can_open = (depth < p.max_depth || p.expanded.contains(&id))
+            && (depth == 0 || !p.collapsed.contains(&id))
             && inner.w >= p.min_box.max(4.0)
             && inner.h >= p.min_box.max(4.0)
             && !node.children.is_empty();
@@ -228,7 +235,7 @@ impl Layouter<'_> {
             self.out[idx].has_header = false;
             return;
         }
-        kids.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        kids.sort_unstable_by_key(|&(id, size)| (std::cmp::Reverse(size), id));
 
         let total: u64 = kids.iter().map(|k| k.1).sum();
         if total == 0 {
@@ -445,6 +452,7 @@ mod tests {
         let vals = tree.compute_values(SizeMode::OnDisk, &Filter::default(), false, false);
         let expanded = HashSet::new();
         let params = LayoutParams {
+            collapsed: &HashSet::new(),
             max_depth: 4,
             expanded: &expanded,
             min_box: 12.0,

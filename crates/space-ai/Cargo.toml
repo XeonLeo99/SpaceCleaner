@@ -10,4 +10,6 @@ serde.workspace = true
 serde_json.workspace = true
 space-core = { path = "../space-core" }
 ureq.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "json", "system-proxy"] }
+tokio = { version = "1", features = ["rt", "time", "sync", "macros"] }
 windows-sys.workspace = true

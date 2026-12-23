@@ -55,6 +55,11 @@ impl SpaceCleanerApp {
             ActiveField::Model => Some(&mut self.model_draft),
             ActiveField::Budget => Some(&mut self.budget_draft),
             ActiveField::ModelSearch => Some(&mut self.model_search),
+            ActiveField::Question => Some(&mut self.assistant.question),
+            ActiveField::Goal => Some(&mut self.assistant.goal),
+            ActiveField::InputPrice => Some(&mut self.prices[0]),
+            ActiveField::OutputPrice => Some(&mut self.prices[1]),
+            ActiveField::CachePrice => Some(&mut self.prices[2]),
         }
     }
     fn buffer(&self, f: ActiveField) -> &str {
@@ -66,6 +71,11 @@ impl SpaceCleanerApp {
             ActiveField::Model => &self.model_draft,
             ActiveField::Budget => &self.budget_draft,
             ActiveField::ModelSearch => &self.model_search,
+            ActiveField::Question => &self.assistant.question,
+            ActiveField::Goal => &self.assistant.goal,
+            ActiveField::InputPrice => &self.prices[0],
+            ActiveField::OutputPrice => &self.prices[1],
+            ActiveField::CachePrice => &self.prices[2],
         }
     }
     fn selection(&self) -> Range<usize> {
@@ -204,6 +214,13 @@ impl SpaceCleanerApp {
     ) {
         let key = ev.keystroke.key.as_str();
         let m = ev.keystroke.modifiers;
+        if self.close_pending {
+            if key == "escape" {
+                self.close_pending = false;
+                cx.notify();
+            }
+            return;
+        }
         if self.confirmation.is_some()
             || self.show_quota
             || self.show_drives
@@ -227,6 +244,10 @@ impl SpaceCleanerApp {
                 self.close_settings();
             } else if self.show_filters {
                 self.show_filters = false;
+            } else if self.assistant.history_open {
+                self.assistant.history_open = false;
+            } else if !self.explorer.multi.is_empty() {
+                self.explorer.multi.clear();
             } else {
                 self.show_result = false;
             }
@@ -246,6 +267,41 @@ impl SpaceCleanerApp {
                 return;
             }
             match key {
+                "a" if m.control
+                    && self.tab == MainTab::Treemap
+                    && self.explorer.mode != explorer::Mode::Map =>
+                {
+                    self.explorer.multi = self
+                        .explorer
+                        .rows
+                        .iter()
+                        .take(self.explorer.limit)
+                        .copied()
+                        .collect();
+                }
+                "c" if m.control => {
+                    if let Some(tree) = &self.tree {
+                        let paths = if self.explorer.multi.is_empty() {
+                            self.selected_node.into_iter().collect::<Vec<_>>()
+                        } else {
+                            self.explorer.multi.iter().copied().collect()
+                        };
+                        let text = paths
+                            .iter()
+                            .map(|&id| tree.path_of(id).display().to_string())
+                            .collect::<Vec<_>>()
+                            .join("\r\n");
+                        if !text.is_empty() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            self.set_notice("已复制路径");
+                        }
+                    }
+                }
+                "enter" if m.alt => {
+                    if let Some(id) = self.selected_node {
+                        self.ctx_show_properties(id);
+                    }
+                }
                 "backspace" => self.open_parent(),
                 "up" if m.alt => self.open_parent(),
                 "left" if m.alt => self.navigate_back(),
@@ -261,7 +317,7 @@ impl SpaceCleanerApp {
         }
         let text = self.buffer(self.active_field);
         let sel = self.selection();
-        let pos = self.edit.caret.min(text.len());
+        let pos = text.floor_char_boundary(self.edit.caret.min(text.len()));
         let prev = text[..pos].char_indices().next_back().map_or(0, |(i, _)| i);
         let next = text[pos..]
             .chars()
@@ -271,6 +327,10 @@ impl SpaceCleanerApp {
             "enter" => {
                 if self.active_field == ActiveField::Filter {
                     self.apply_filter(None);
+                } else if self.active_field == ActiveField::Question {
+                    self.ask(false);
+                } else if self.active_field == ActiveField::Goal {
+                    self.plan();
                 }
                 self.active_field = ActiveField::None;
             }
@@ -376,6 +436,9 @@ impl EntityInputHandler for SpaceCleanerApp {
             buf.replace_range(r, &value);
             self.edit.caret = end;
             self.edit.anchor = end;
+            if self.active_field == ActiveField::Model {
+                self.load_rates();
+            }
         }
         w.notify_text_input_changed(&self.focus_handle);
         cx.notify();

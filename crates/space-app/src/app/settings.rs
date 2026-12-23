@@ -1,6 +1,23 @@
 use super::*;
 
 impl SpaceCleanerApp {
+    pub(crate) fn load_rates(&mut self) {
+        let mut p = self.draft.clone();
+        p.model = self.model_draft.trim().into();
+        p.base_url = self.base_url_draft.trim().into();
+        let rate = self
+            .persisted
+            .prefs
+            .tariffs
+            .get(&tariff(&p))
+            .copied()
+            .unwrap_or(p.pricing);
+        self.prices = [
+            rate.input_per_million.to_string(),
+            rate.output_per_million.to_string(),
+            rate.cache_read_per_million.to_string(),
+        ];
+    }
     pub(crate) fn stop_models(&mut self) {
         self.models_epoch += 1;
         self.models_busy = false;
@@ -41,6 +58,10 @@ impl SpaceCleanerApp {
         self.api_key_draft = key;
         self.budget_draft = format_budget_input(provider.budget_limit.unwrap_or(0.));
         self.draft = provider;
+        if let Some((amount, _)) = self.persisted.prefs.budgets.get(&account(&self.draft)) {
+            self.budget_draft = amount.to_string();
+        }
+        self.load_rates();
         self.model_search.clear();
         self.show_model_picker = false;
     }
@@ -68,11 +89,43 @@ impl SpaceCleanerApp {
             return;
         }
         let mut cfg = self.persisted.clone();
+        cfg.prefs.budgets.insert(
+            account(&cfg.provider),
+            (
+                cfg.provider.budget_limit.unwrap_or_default(),
+                cfg.spent_total,
+            ),
+        );
         cfg.active_preset_idx = self.draft_preset;
         cfg.provider = self.draft.clone();
         cfg.provider.budget_limit = Some(budget);
         cfg.provider.model = self.model_draft.trim().into();
         cfg.provider.base_url = self.base_url_draft.trim().into();
+        let [Some(input), Some(output), Some(cache)] = self.prices.each_ref().map(|v| {
+            v.trim()
+                .parse::<f64>()
+                .ok()
+                .filter(|n| n.is_finite() && *n >= 0.)
+        }) else {
+            self.set_settings_notice(true, "模型单价必须为非负数");
+            return;
+        };
+        cfg.provider.pricing = space_ai::provider::ModelPricing {
+            input_per_million: input,
+            output_per_million: output,
+            cache_read_per_million: cache,
+        };
+        cfg.prefs
+            .tariffs
+            .insert(tariff(&cfg.provider), cfg.provider.pricing);
+        cfg.spent_total = cfg
+            .prefs
+            .budgets
+            .get(&account(&cfg.provider))
+            .map_or(0., |x| x.1);
+        cfg.prefs
+            .budgets
+            .insert(account(&cfg.provider), (budget, cfg.spent_total));
         if !cfg.provider.available_models.contains(&cfg.provider.model) {
             cfg.provider
                 .available_models
@@ -85,12 +138,13 @@ impl SpaceCleanerApp {
             self.set_settings_notice(true, format!("保存失败：{e}"));
             return;
         }
-        if cfg.provider.currency != self.persisted.provider.currency
-            || cfg.provider.id != self.persisted.provider.id
-        {
+        if account(&cfg.provider) != account(&self.persisted.provider) {
             self.quota = QuotaTracker::new(cfg.provider.currency, QuotaSource::Unconfigured);
         }
         self.persisted = cfg;
+        if self.assistant.preview.is_some() {
+            self.invalidate_analysis();
+        }
         self.saved_key = self.api_key_draft.trim().into();
         self.quota
             .set_local_budget(budget, self.persisted.spent_total);

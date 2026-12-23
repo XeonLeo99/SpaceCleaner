@@ -15,10 +15,7 @@ pub fn try_scan_ntfs_mft(drive_root: &Path, progress: &Arc<ScanProgress>) -> Opt
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
         scan_ntfs_mft_inner(drive_root, progress)
     }));
-    match result {
-        Ok(opt) => opt,
-        Err(_) => None,
-    }
+    result.unwrap_or_default()
 }
 
 #[cfg(windows)]
@@ -33,13 +30,17 @@ fn scan_ntfs_mft_inner(drive_root: &Path, progress: &Arc<ScanProgress>) -> Optio
         return None;
     }
 
-    let letter = drive_root.to_string_lossy().chars().next()?.to_ascii_uppercase();
+    let letter = drive_root
+        .to_string_lossy()
+        .chars()
+        .next()?
+        .to_ascii_uppercase();
     let volume_path = format!(r"\\.\{letter}:");
     let vol = Volume::new(&volume_path).ok()?;
     let mut scan = MftScan::new(vol).ok()?;
     let mut cache = DefaultPathCache::new();
 
-    const CLUSTER: u64 = 4096;
+    let cluster = crate::scan::cluster_bytes(drive_root);
 
     struct FlatBuilderNode {
         name: Box<str>,
@@ -71,7 +72,7 @@ fn scan_ntfs_mft_inner(drive_root: &Path, progress: &Arc<ScanProgress>) -> Optio
     let prefix_with_slash = format!(r"\\.\{letter}:\");
     let prefix_alt = format!(r"\\?\{letter}:\");
 
-    while let Ok(Some(chunk)) = scan.next_chunk() {
+    while let Some(chunk) = scan.next_chunk().ok()? {
         if progress.cancel.load(Relaxed) {
             break;
         }
@@ -116,7 +117,7 @@ fn scan_ntfs_mft_inner(drive_root: &Path, progress: &Arc<ScanProgress>) -> Optio
             let alloc = if info.is_directory || cloud || apparent == 0 {
                 0
             } else {
-                apparent.div_ceil(CLUSTER) * CLUSTER
+                crate::scan::allocation(&full_path, attrs, apparent, cluster)
             };
 
             let mut parent_idx = 0usize;

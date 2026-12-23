@@ -12,6 +12,8 @@ path = "src/main.rs"
 anyhow.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 space-ai = { path = "../space-ai" }
 space-core = { path = "../space-core" }
 windows-sys.workspace = true

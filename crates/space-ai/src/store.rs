@@ -4,15 +4,70 @@ use crate::provider::{PROVIDER_PRESETS, ProviderConfig};
 use crate::quota::RequestRecord;
 use crate::secrets::{protect_secret, unprotect_secret};
 use anyhow::Result;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use space_core::elevation::app_data_dir;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Density {
+    Compact,
+    #[default]
+    Standard,
+    Comfortable,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Preferences {
+    pub density: Density,
+    pub dark: bool,
+    pub share_paths: bool,
+    pub preview_first: bool,
+    pub protected: Vec<PathBuf>,
+    pub ignored: Vec<PathBuf>,
+    pub budgets: BTreeMap<String, (f64, f64)>,
+    pub tariffs: BTreeMap<String, crate::provider::ModelPricing>,
+}
+
+pub fn account(p: &ProviderConfig) -> String {
+    format!(
+        "{}|{}|{:?}",
+        p.id,
+        p.base_url.trim_end_matches('/'),
+        p.currency
+    )
+}
+pub fn tariff(p: &ProviderConfig) -> String {
+    format!("{}|{}", account(p), p.model)
+}
+
+pub fn overlaps(p: &std::path::Path, blocked: &[PathBuf]) -> bool {
+    if blocked.is_empty() {
+        return false;
+    }
+    let norm = |s: &std::path::Path| {
+        s.to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_lowercase()
+            + "\\"
+    };
+    let p = norm(p);
+    blocked.iter().any(|b| {
+        let b = norm(b);
+        p.starts_with(&b) || b.starts_with(&p)
+    })
+}
 
 const MAX_STORED_RECORDS: usize = 100;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PersistedConfig {
+    #[serde(default)]
+    pub prefs: Preferences,
     pub active_preset_idx: usize,
     pub provider: ProviderConfig,
     /// Always stored encrypted via Windows DPAPI (`dpapi:...`).
@@ -30,6 +85,7 @@ impl Default for PersistedConfig {
         let mut provider = ProviderConfig::from_preset(&PROVIDER_PRESETS[0]);
         provider.budget_limit = Some(0.0);
         Self {
+            prefs: Default::default(),
             active_preset_idx: 0,
             provider,
             encrypted_api_key: String::new(),
@@ -87,7 +143,40 @@ pub fn save_config(cfg: &PersistedConfig) -> Result<()> {
     let tmp = path.with_extension("json.tmp");
     let data = serde_json::to_string_pretty(cfg)?;
     fs::write(&tmp, data)?;
-    let _ = fs::remove_file(&path);
     fs::rename(&tmp, &path)?;
     Ok(())
+}
+
+// Reports contain user paths and questions. Keep them out of the settings JSON.
+pub fn write_private(name: &str, data: &impl Serialize) -> Result<()> {
+    let root = app_data_dir();
+    fs::create_dir_all(&root)?;
+    let tmp = root.join(format!("{name}.tmp"));
+    let bytes = protect_secret(&serde_json::to_string(data)?)?;
+    let mut f = fs::File::create(&tmp)?;
+    std::io::Write::write_all(&mut f, bytes.as_bytes())?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(tmp, root.join(name))?;
+    Ok(())
+}
+pub fn read_private<T: DeserializeOwned>(name: &str) -> Result<T> {
+    let text = unprotect_secret(&fs::read_to_string(app_data_dir().join(name))?)?;
+    Ok(serde_json::from_str(&text)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn policy_blocks_ancestors_and_children_not_siblings() {
+        let protected = [PathBuf::from(r"D:\Data\Archive")];
+        for p in ["D:/DATA/archive/logs", "d:/data", "D:/data/archive/"] {
+            assert!(overlaps(std::path::Path::new(p), &protected));
+        }
+        assert!(!overlaps(
+            std::path::Path::new("D:/Data/Archive2"),
+            &protected
+        ));
+    }
 }

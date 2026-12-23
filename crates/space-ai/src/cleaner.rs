@@ -112,7 +112,7 @@ pub struct BackupManifest {
     pub items: Vec<BackupItem>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CleanupItemOutcome {
     pub action: CleanupActionKind,
     pub estimated_bytes: u64,
@@ -123,8 +123,10 @@ pub struct CleanupItemOutcome {
     pub freed_bytes: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CleanupBatchReport {
+    pub time: i64,
+    pub drive_deltas: Vec<(char, i64)>,
     pub outcomes: Vec<CleanupItemOutcome>,
     pub total_freed_bytes: u64,
     pub backup_id: Option<String>,
@@ -268,7 +270,7 @@ pub fn execute_cleanup_batch(
     progress.total.store(items.len(), Relaxed);
     let running_blockers = detect_running_blockers();
     let mut outcomes = Vec::with_capacity(items.len());
-    let mut total_freed_bytes = 0u64;
+    let before = list_windows_drives();
     let mut backup_manifest: Option<BackupManifest> = None;
 
     for item in items {
@@ -351,7 +353,8 @@ pub fn execute_cleanup_batch(
                         bail!("已备份，按要求停止清理");
                     }
                     item.recheck()?;
-                    let skipped = clean_path_contents(&valid)?;
+                    let saved = manifest.items.last().unwrap();
+                    let skipped = clean_verified(&valid, Path::new(&saved.backup_path), progress)?;
                     if skipped > 0 {
                         bail!("已备份，部分完成（跳过 {skipped} 个占用项目）")
                     } else {
@@ -370,7 +373,6 @@ pub fn execute_cleanup_batch(
             (Some(b), Some(a)) => a.saturating_sub(b),
             _ => 0,
         };
-        total_freed_bytes = total_freed_bytes.saturating_add(freed);
 
         match res {
             Ok(msg) => outcomes.push(CleanupItemOutcome {
@@ -394,7 +396,34 @@ pub fn execute_cleanup_batch(
         }
     }
 
+    let mut volumes: HashSet<_> = items
+        .iter()
+        .filter_map(|j| j.path.to_str()?.chars().next())
+        .map(|l| l.to_ascii_uppercase())
+        .collect();
+    if let Some(m) = &backup_manifest
+        && let Some(l) = m.backup_dir.chars().next()
+    {
+        volumes.insert(l.to_ascii_uppercase());
+    }
+    let drive_deltas: Vec<_> = before
+        .into_iter()
+        .filter(|d| volumes.contains(&d.letter))
+        .filter_map(|d| {
+            Some((
+                d.letter,
+                query_fs_space(&d.root)?.avail as i64 - d.avail as i64,
+            ))
+        })
+        .collect();
+    let total_freed_bytes = drive_deltas
+        .iter()
+        .map(|(_, delta)| *delta)
+        .sum::<i64>()
+        .max(0) as u64;
     CleanupBatchReport {
+        time: now_unix_secs(),
+        drive_deltas,
         outcomes,
         total_freed_bytes,
         backup_id: backup_manifest.map(|m| m.id),
@@ -468,26 +497,59 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<u64> {
     Ok(total)
 }
 
-fn clean_path_contents(path: &Path) -> Result<usize> {
-    if path.is_file() {
-        fs::remove_file(path)?;
+pub fn same_file_contents(a: &Path, b: &Path) -> Result<bool> {
+    use std::io::Read;
+    let mut left = fs::File::open(a)?;
+    let mut right = fs::File::open(b)?;
+    if left.metadata()?.len() != right.metadata()?.len() {
+        return Ok(false);
+    }
+    let mut buf = vec![0u8; 128 * 1024];
+    let mut other = vec![0u8; buf.len()];
+    loop {
+        let n = left.read(&mut buf)?;
+        if n == 0 {
+            return Ok(right.read(&mut other)? == 0);
+        }
+        right.read_exact(&mut other[..n])?;
+        if buf[..n] != other[..n] {
+            return Ok(false);
+        }
+    }
+}
+
+// Walk the saved copy, not the live tree. Never recursively delete a live directory.
+fn clean_verified(live: &Path, saved: &Path, progress: &CleanupProgress) -> Result<usize> {
+    if progress.cancel.load(Relaxed) {
+        bail!("已停止，未处理的文件保留原位");
+    }
+    validate_cleanup_target(live)?;
+    if saved.is_file() {
+        if !same_file_contents(live, saved)? {
+            return Ok(1);
+        }
+        fs::remove_file(live)?;
         return Ok(0);
     }
-    let mut skipped = 0usize;
-    for entry in fs::read_dir(path)? {
-        let Ok(entry) = entry else {
-            skipped += 1;
-            continue;
-        };
-        let p = entry.path();
-        let res = if p.is_dir() {
-            fs::remove_dir_all(&p)
-        } else {
-            fs::remove_file(&p)
-        };
-        if res.is_err() {
-            skipped += 1;
+    let mut skipped = 0;
+    for entry in fs::read_dir(saved)? {
+        let e = entry?;
+        let file = live.join(e.file_name());
+        if progress.cancel.load(Relaxed) {
+            bail!("已停止，未处理的文件保留原位");
         }
+        match clean_verified(&file, &e.path(), progress) {
+            Ok(0) if e.file_type()?.is_dir() => {
+                if fs::remove_dir(&file).is_err() {
+                    skipped += 1;
+                }
+            }
+            Ok(n) => skipped += n,
+            Err(_) => skipped += 1,
+        }
+    }
+    if skipped == 0 && fs::read_dir(live)?.next().is_some() {
+        skipped = 1;
     }
     Ok(skipped)
 }
@@ -495,7 +557,12 @@ fn clean_path_contents(path: &Path) -> Result<usize> {
 fn write_manifest(m: &BackupManifest) -> Result<()> {
     let path = Path::new(&m.backup_dir).join("manifest.json");
     let data = serde_json::to_string_pretty(m)?;
-    fs::write(path, data)?;
+    let tmp = path.with_extension("tmp");
+    let mut f = fs::File::create(&tmp)?;
+    std::io::Write::write_all(&mut f, data.as_bytes())?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(tmp, path)?;
     Ok(())
 }
 
@@ -528,23 +595,86 @@ pub fn list_backups() -> Vec<BackupManifest> {
     out
 }
 
-pub fn restore_backup(manifest: &BackupManifest) -> Result<usize> {
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub enum Conflict {
+    #[default]
+    KeepBoth,
+    Skip,
+    Replace,
+}
+
+fn restore_entry(
+    src: &Path,
+    dst: &Path,
+    conflict: Conflict,
+    progress: &CleanupProgress,
+) -> Result<usize> {
+    if progress.cancel.load(Relaxed) {
+        bail!("已停止恢复，备份仍保留");
+    }
+    if check_hard_redline(dst).is_some() || !dst.is_absolute() || dst.parent().is_none() {
+        bail!("无效恢复路径");
+    }
+    if let Some(existing) = dst.ancestors().find(|p| p.exists())
+        && existing.parent().is_some()
+    {
+        validate_cleanup_target(existing)?;
+    }
+    if fs::symlink_metadata(src)?.is_symlink() {
+        bail!("备份中含有链接");
+    }
+    if src.is_dir() {
+        fs::create_dir_all(dst)?;
+        let mut count = 0;
+        for e in fs::read_dir(src)? {
+            let e = e?;
+            count += restore_entry(&e.path(), &dst.join(e.file_name()), conflict, progress)?;
+        }
+        return Ok(count);
+    }
+    if let Some(parent) = dst.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut target = dst.to_path_buf();
+    if dst.exists() {
+        match conflict {
+            Conflict::Skip => return Ok(0),
+            Conflict::Replace => {}
+            Conflict::KeepBoth => {
+                let name = dst.file_name().unwrap().to_string_lossy();
+                for i in 1.. {
+                    target = dst.with_file_name(format!("恢复-{i}-{name}"));
+                    if !target.exists() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if conflict == Conflict::Replace {
+        fs::copy(src, &target)?;
+    } else {
+        let mut file = fs::File::create_new(&target)?;
+        std::io::copy(&mut fs::File::open(src)?, &mut file)?;
+    }
+    Ok(1)
+}
+pub fn restore_backup(
+    manifest: &BackupManifest,
+    conflict: Conflict,
+    progress: &CleanupProgress,
+) -> Result<usize> {
     let mut restored = 0usize;
     for item in &manifest.items {
         let src = Path::new(&item.backup_path);
         let dst = Path::new(&item.original_path);
-        if !src.exists() {
-            continue;
+        if !src
+            .canonicalize()?
+            .starts_with(Path::new(&manifest.backup_dir).canonicalize()?)
+        {
+            bail!("备份路径不匹配");
         }
-        if item.is_dir {
-            copy_dir_recursive(src, dst)?;
-        } else {
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::copy(src, dst)?;
-        }
-        restored += 1;
+        restored += restore_entry(src, dst, conflict, progress)?;
     }
     Ok(restored)
 }
@@ -698,13 +828,29 @@ mod tests {
         };
         write_manifest(&manifest).unwrap();
 
-        let skipped = clean_path_contents(&target_dir).unwrap();
+        let progress = CleanupProgress::default();
+        let saved = Path::new(&manifest.items[0].backup_path);
+        fs::write(&sample_file, b"different contents").unwrap();
+        let extra = target_dir.join("new.txt");
+        fs::write(&extra, b"new").unwrap();
+        assert!(clean_verified(&target_dir, saved, &progress).unwrap() > 0);
+        assert!(sample_file.exists() && extra.exists());
+        fs::remove_file(extra).unwrap();
+        fs::write(&sample_file, b"hello-spacecleaner").unwrap();
+        let skipped = clean_verified(&target_dir, saved, &progress).unwrap();
         assert_eq!(skipped, 0);
         assert!(!sample_file.exists());
 
-        let restored = restore_backup(&manifest).unwrap();
+        let restored = restore_backup(&manifest, Conflict::KeepBoth, &progress).unwrap();
         assert_eq!(restored, 1);
         assert_eq!(fs::read(&sample_file).unwrap(), b"hello-spacecleaner");
+        fs::write(&sample_file, b"newer").unwrap();
+        restore_backup(&manifest, Conflict::KeepBoth, &progress).unwrap();
+        assert_eq!(fs::read(&sample_file).unwrap(), b"newer");
+        assert_eq!(
+            fs::read(target_dir.join("恢复-1-entry.dat")).unwrap(),
+            b"hello-spacecleaner"
+        );
 
         delete_backup(&manifest).unwrap();
         assert!(!backup_dir.exists());

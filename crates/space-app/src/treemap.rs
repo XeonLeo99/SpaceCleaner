@@ -1,3 +1,4 @@
+use crate::app::explorer::Paint;
 use crate::theme::AppleTheme;
 use gpui::{
     App, Bounds, FontWeight, Hsla, Pixels, SharedString, TextAlign, TextRun, Window, canvas, point,
@@ -30,6 +31,12 @@ pub struct TreemapState {
 }
 
 pub struct TreemapRenderProps {
+    pub paint: Paint,
+    pub growth: Arc<std::collections::HashMap<u32, i64>>,
+    pub collapsed: Arc<HashSet<u32>>,
+    pub marked: HashSet<u32>,
+    pub pending: HashSet<u32>,
+    pub protected: Vec<std::path::PathBuf>,
     pub tree: Arc<Tree>,
     pub vals: Arc<Values>,
     pub view_root: u32,
@@ -83,6 +90,7 @@ pub fn treemap_canvas(props: TreemapRenderProps) -> impl IntoElement {
             st.origin_y = oy;
             if st.key != Some(key) {
                 let params = LayoutParams {
+                    collapsed: &props.collapsed,
                     max_depth,
                     expanded: &prepaint_expanded,
                     min_box,
@@ -121,8 +129,48 @@ pub fn treemap_canvas(props: TreemapRenderProps) -> impl IntoElement {
                     origin: point(px(ox + r.x), px(oy + r.y)),
                     size: size(px(r.w), px(r.h)),
                 };
-                let fill_color = theme.treemap_fill(item.kind, item.section, item.depth);
-                let border_color = theme.treemap_border(item.kind);
+                let normal = theme.treemap_fill(item.kind, item.section, item.depth);
+                let fill_color = match props.paint {
+                    Paint::Folders => normal,
+                    Paint::Growth => match props.growth.get(&item.node) {
+                        Some(&n) if n > 0 => theme.warning_soft.into(),
+                        Some(_) => theme.accent_soft.into(),
+                        None => theme.card_muted.into(),
+                    },
+                    Paint::Kind => {
+                        let name = &paint_tree.nodes[item.node as usize].lname;
+                        let section = name.rsplit_once('.').map_or(0, |(_, ext)| {
+                            ext.bytes()
+                                .fold(0u16, |h, b| h.wrapping_mul(31).wrapping_add(b as u16))
+                        });
+                        theme.treemap_fill(item.kind, section, item.depth)
+                    }
+                    Paint::Risk => {
+                        use space_ai::rules::{RiskTier, classify_path};
+                        let path = paint_tree.path_of(item.node);
+                        let tier = if space_ai::store::overlaps(&path, &props.protected) {
+                            Some(RiskTier::Redline)
+                        } else {
+                            classify_path(&path).map(|r| r.tier)
+                        };
+                        match tier {
+                            Some(RiskTier::Tier0Safe) => theme.success_soft,
+                            Some(RiskTier::Redline) => theme.danger_soft,
+                            Some(_) => theme.warning_soft,
+                            None => theme.card_muted,
+                        }
+                        .into()
+                    }
+                };
+                let pending = item.kind != ItemKind::Group && props.pending.contains(&item.node);
+                let marked = item.kind != ItemKind::Group && props.marked.contains(&item.node);
+                let border_color = if pending {
+                    theme.success.into()
+                } else if marked {
+                    theme.accent.into()
+                } else {
+                    theme.treemap_border(item.kind)
+                };
                 let radius = if r.w >= 14.0 && r.h >= 14.0 {
                     px(5.0)
                 } else {
@@ -133,7 +181,7 @@ pub fn treemap_canvas(props: TreemapRenderProps) -> impl IntoElement {
                     item_bounds,
                     radius,
                     fill_color,
-                    px(1.0),
+                    px(if pending || marked { 2. } else { 1. }),
                     border_color,
                     Default::default(),
                 ));
@@ -141,7 +189,10 @@ pub fn treemap_canvas(props: TreemapRenderProps) -> impl IntoElement {
                 // Draw crisp labels for boxes large enough to remain uncluttered.
                 let label_color = theme.treemap_label_color(item.kind);
                 if item.has_header && r.w >= 64.0 && r.h >= 24.0 {
-                    let name = paint_tree.chain_label(item.chain_start, item.node);
+                    let mut name = paint_tree.chain_label(item.chain_start, item.node);
+                    if pending {
+                        name.insert_str(0, "✓ ");
+                    }
                     let text_str = if r.w >= 150.0 {
                         format!("{name}  {}", format_bytes(item.value))
                     } else {
@@ -158,10 +209,13 @@ pub fn treemap_canvas(props: TreemapRenderProps) -> impl IntoElement {
                         label_color,
                     );
                 } else if item.kind != ItemKind::DirOpen && r.w >= 54.0 && r.h >= 22.0 {
-                    let title = match item.kind {
+                    let mut title = match item.kind {
                         ItemKind::Group => format!("+{} 项", item.count),
                         _ => paint_tree.chain_label(item.chain_start, item.node),
                     };
+                    if pending {
+                        title.insert_str(0, "✓ ");
+                    }
                     paint_clipped_label(
                         window,
                         cx,
@@ -190,15 +244,13 @@ pub fn treemap_canvas(props: TreemapRenderProps) -> impl IntoElement {
             }
 
             // Overlay Apple Blue highlight border for hovered and selected boxes.
-            for (target, border_w, alpha) in [(hovered, 1.5f32, 0.75f32), (selected, 2.2f32, 1.0f32)]
+            for (target, border_w, alpha) in
+                [(hovered, 1.5f32, 0.75f32), (selected, 2.2f32, 1.0f32)]
             {
                 let Some(tid) = target else { continue };
-                if let Some(it) = st
-                    .items
-                    .iter()
-                    .rev()
-                    .find(|it| it.kind != ItemKind::Group && (it.node == tid || it.chain_start == tid))
-                {
+                if let Some(it) = st.items.iter().rev().find(|it| {
+                    it.kind != ItemKind::Group && (it.node == tid || it.chain_start == tid)
+                }) {
                     let mut border: Hsla = theme.accent.into();
                     border.a = alpha;
                     let mut glow: Hsla = theme.accent.into();

@@ -18,7 +18,7 @@ fn fit_widths(width: f32, mut left: f32, mut right: f32, drag: Option<SplitterKi
 
 impl SpaceCleanerApp {
     pub(crate) fn fit_panels(&mut self) {
-        let (left, right) = self.persisted.panel_widths.unwrap_or((230., 316.));
+        let (left, right) = self.persisted.panel_widths.unwrap_or((200., 360.));
         let drag = self.splitter_drag.map(|s| s.kind);
         if drag.is_none() {
             self.sidebar_width = left.clamp(160., 420.);
@@ -60,9 +60,8 @@ impl SpaceCleanerApp {
     }
     pub(crate) fn render_toolbar(&self, t: AppleTheme, cx: &mut Context<Self>) -> Div {
         let wide = self.viewport.0 >= 1140.;
-        let snap = self.quota.snapshot();
         let tabs = [
-            (MainTab::Treemap, "分布图"),
+            (MainTab::Treemap, "空间分析"),
             (MainTab::Ranking, "大文件"),
             (MainTab::Changes, "空间变化"),
             (MainTab::Dupes, "重复文件"),
@@ -72,7 +71,7 @@ impl SpaceCleanerApp {
             .justify_between()
             .w_full()
             .px(px(12.))
-            .py(px(9.))
+            .py(px(t.spacing + 1.))
             .bg(t.toolbar_bg)
             .border_b_1()
             .border_color(t.border)
@@ -113,31 +112,10 @@ impl SpaceCleanerApp {
             )
             .child(
                 row()
-                    .child(
-                        btn(
-                            "quota",
-                            if wide {
-                                format!(
-                                    "本次 {} · 剩余 {}",
-                                    snap.format_session_cost(),
-                                    snap.format_remaining()
-                                )
-                            } else {
-                                "额度".into()
-                            },
-                            t,
-                            cx,
-                            |a, _| {
-                                a.show_quota = true;
-                                a.settings_feedback = None;
-                            },
-                        )
-                        .text_color(t.quota_health_color(snap.remaining_ratio)),
-                    )
                     .child(btn(
                         "inspector-toggle",
                         if self.show_inspector {
-                            "收起详情"
+                            "收起助手"
                         } else {
                             "详情 / AI"
                         },
@@ -166,14 +144,16 @@ impl SpaceCleanerApp {
             ThemeMode::Dark => ThemeMode::Light,
             ThemeMode::Light => ThemeMode::Dark,
         };
+        self.persisted.prefs.dark = self.theme_mode == ThemeMode::Dark;
+        self.save_preferences();
     }
 
     pub(crate) fn render_sidebar(&self, t: AppleTheme, cx: &mut Context<Self>) -> impl IntoElement {
         let compact = self.sidebar_width < 210.;
-        let wide = self.sidebar_width >= 310.;
         let mut pane = scroll("disks")
             .flex_none()
             .w(px(self.sidebar_width))
+            .gap(px(t.spacing + 2.))
             .h_full()
             .p(px(10.))
             .bg(t.sidebar_bg)
@@ -201,58 +181,59 @@ impl SpaceCleanerApp {
             };
             let title = row()
                 .flex_nowrap()
+                .gap(px(3.))
                 .child(heading(format!("{}:", d.letter), t).flex_shrink_0())
-                .child(label(name.to_string(), t).flex_1())
-                .when(!compact, |el| {
-                    el.child(label(d.fs_name.clone(), t).flex_shrink_0())
-                });
-            let usage = if wide {
+                .child(label(name.to_owned(), t).flex_1())
+                .child(
+                    btn(
+                        format!("diag-{i}"),
+                        if compact { "AI" } else { "✦ AI" },
+                        t,
+                        cx,
+                        move |a, _| a.open_scope(diag.clone(), true),
+                    )
+                    .text_color(t.accent)
+                    .bg(t.accent_soft)
+                    .px(px(5.))
+                    .py(px(1.))
+                    .tooltip(tooltip("诊断整个磁盘".into(), t)),
+                )
+                .child(
+                    btn(format!("scan-{i}"), "↻", t, cx, move |a, _| {
+                        a.start_scan(scan.clone())
+                    })
+                    .px(px(4.))
+                    .py(px(1.))
+                    .tooltip(tooltip("重新扫描".into(), t)),
+                );
+            let usage = if self.sidebar_width >= 222. {
                 format!("可用 {} / {}", format_bytes(d.avail), format_bytes(d.total))
             } else {
                 format!("可用 {}", format_bytes(d.avail))
             };
-            let details = column()
-                .gap(px(7.))
-                .id(SharedString::from(format!("drive-{i}")))
-                .cursor_pointer()
-                .hover(|s| s.opacity(0.78))
-                .tooltip(tooltip(
-                    format!("{name} ({}:) · {}", d.letter, d.fs_name),
-                    t,
-                ))
-                .on_click(cx.listener(move |a, _, _, cx| {
-                    a.open_scope(root.clone(), false);
-                    cx.notify();
-                }))
-                .child(title)
-                .child(meter(ratio, color, t))
-                .child(label(usage, t).text_color(t.text))
-                .when(!wide, |el| {
-                    el.child(label(format!("共 {}", format_bytes(d.total)), t))
-                });
             pane = pane.child(
                 card(t)
-                    .p(px(8.))
+                    .gap(px(t.spacing))
+                    .p(px(t.spacing + 2.))
                     .border_color(if current { t.accent } else { t.border })
-                    .child(details)
-                    .child(
-                        row()
-                            .justify_between()
-                            .child(btn(
-                                format!("scan-{i}"),
-                                if compact { "↻" } else { "↻ 重扫" },
-                                t,
-                                cx,
-                                move |a, _| a.start_scan(scan.clone()),
-                            ))
-                            .child(
-                                btn(format!("diag-{i}"), "AI 诊断", t, cx, move |a, _| {
-                                    a.open_scope(diag.clone(), true)
-                                })
-                                .bg(t.accent_soft)
-                                .text_color(t.accent),
-                            ),
-                    ),
+                    .id(SharedString::from(format!("drive-{i}")))
+                    .cursor_pointer()
+                    .tooltip(tooltip(
+                        format!(
+                            "{name} ({}:) · {} · 共 {}",
+                            d.letter,
+                            d.fs_name,
+                            format_bytes(d.total)
+                        ),
+                        t,
+                    ))
+                    .on_click(cx.listener(move |a, _, _, cx| {
+                        a.open_scope(root.clone(), false);
+                        cx.notify();
+                    }))
+                    .child(title)
+                    .child(meter(ratio, color, t))
+                    .child(label(usage, t)),
             );
         }
         pane = pane.child(heading("快捷位置", t));
@@ -341,62 +322,83 @@ impl SpaceCleanerApp {
             }
             id = n.parent;
         }
-        let mut nav = row()
-            .flex_nowrap()
-            .overflow_hidden()
-            .px(px(10.))
-            .pt(px(9.))
-            .child(btn("back", "←", t, cx, |a, _| a.navigate_back()).opacity(
-                if self.history_back.is_empty() {
-                    0.4
-                } else {
-                    1.
-                },
-            ))
-            .child(
-                btn("forward", "→", t, cx, |a, _| a.navigate_forward()).opacity(
-                    if self.history_forward.is_empty() {
+        let search = matches!(self.tab, MainTab::Treemap | MainTab::Ranking);
+        let narrow = self.center_width() < 550.;
+        let editing =
+            search && narrow && (self.active_field == ActiveField::Filter || self.show_filters);
+        let mut nav = row().flex_nowrap().w_full().px(px(8.)).py(px(t.spacing));
+        if !editing {
+            nav = nav
+                .child(btn("back", "←", t, cx, |a, _| a.navigate_back()).opacity(
+                    if self.history_back.is_empty() {
                         0.4
                     } else {
                         1.
                     },
-                ),
-            )
-            .child(
-                btn("up", "↑", t, cx, |a, _| a.open_parent())
-                    .tooltip(tooltip("返回上级".into(), t)),
-            )
-            .child(btn("reload", "↻", t, cx, |a, _| a.rescan()));
-        let count = (((self.center_width() - 145.) / 125.) as usize).clamp(1, 5);
-        for (id, name) in crumbs.into_iter().take(count).rev() {
+                ))
+                .child(
+                    btn("forward", "→", t, cx, |a, _| a.navigate_forward()).opacity(
+                        if self.history_forward.is_empty() {
+                            0.4
+                        } else {
+                            1.
+                        },
+                    ),
+                )
+                .child(btn("up", "↑", t, cx, |a, _| a.open_parent()))
+                .child(btn("reload", "↻", t, cx, |a, _| a.rescan()));
+            let count = (((self.center_width() - 340.) / 110.) as usize).clamp(1, 5);
+            let mut path = row().flex_1().flex_nowrap().overflow_hidden().gap(px(2.));
+            for (id, name) in crumbs.into_iter().take(count).rev() {
+                path = path.child(
+                    btn(format!("crumb-{id}"), name, t, cx, move |a, _| {
+                        a.navigate_to(id)
+                    })
+                    .flex_shrink_1()
+                    .text_ellipsis_middle()
+                    .px(px(5.))
+                    .bg(t.window_bg)
+                    .text_color(t.accent)
+                    .tooltip(tooltip(tree.path_of(id).display().to_string(), t)),
+                );
+            }
+            nav = nav.child(path);
+        }
+        if !search {
+            return nav;
+        }
+        if !narrow || editing {
             nav = nav.child(
-                btn(format!("crumb-{id}"), name, t, cx, move |a, _| {
-                    a.navigate_to(id)
-                })
-                .flex_shrink_1()
-                .text_ellipsis_middle()
-                .text_color(t.accent),
+                row()
+                    .flex_nowrap()
+                    .when(narrow, |el| el.flex_1())
+                    .when(!narrow, |el| el.w(px(162.)))
+                    .child(self.field(ActiveField::Filter, "搜索 · Ctrl+F", t, cx)),
+            );
+        } else {
+            nav = nav.child(
+                div()
+                    .id("focus-search")
+                    .cursor_pointer()
+                    .text_xs()
+                    .text_color(t.accent)
+                    .on_click(cx.listener(|a, _, w, cx| a.focus_field(ActiveField::Filter, w, cx)))
+                    .child("搜索"),
             );
         }
-        nav
-    }
-    pub(crate) fn render_filter_strip(&self, t: AppleTheme, cx: &mut Context<Self>) -> Div {
-        let mut bar = row()
-            .p(px(10.))
-            .child(self.field(ActiveField::Filter, "搜索或筛选 · 回车应用", t, cx))
-            .child(btn("clear", "全部", t, cx, |a, _| {
+        if self.filter_idx.is_some() || !self.applied_query.is_empty() {
+            nav = nav.child(btn("clear", "清除", t, cx, |a, _| {
                 a.filter_input.clear();
                 a.apply_filter(None);
-            }))
-            .child(btn(
-                "presets",
-                self.filter_idx
-                    .map(|i| PRESET_FILTERS[i].label)
-                    .unwrap_or("筛选 ▾"),
-                t,
-                cx,
-                |a, _| a.show_filters = !a.show_filters,
-            ));
+            }));
+        }
+        nav = nav.child(
+            btn("presets", "筛选 ▾", t, cx, |a, _| {
+                a.show_filters = !a.show_filters
+            })
+            .when(self.show_filters, |el| el.text_color(t.accent)),
+        );
+        let mut bar = column().gap(px(0.)).child(nav);
         if self.show_filters {
             let mut presets = row().w_full();
             for (idx, f) in PRESET_FILTERS.iter().enumerate() {
@@ -468,8 +470,11 @@ impl SpaceCleanerApp {
             message = "磁盘内容已变化，请等待重新扫描或按 F5 刷新".into();
         }
         let pending = self.cleanup_items.iter().filter(|i| i.selected);
-        let count = pending.clone().count();
-        let bytes = pending.map(|i| i.bytes).sum();
+        let count = pending.clone().count() + self.parked.values().map(Vec::len).sum::<usize>();
+        let bytes = pending
+            .chain(self.parked.values().flatten())
+            .map(|i| i.bytes)
+            .sum();
         let mut status = row()
             .flex_nowrap()
             .px(px(12.))

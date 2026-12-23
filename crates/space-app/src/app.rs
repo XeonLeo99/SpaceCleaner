@@ -1,5 +1,7 @@
 mod analysis;
+pub(crate) mod assistant;
 mod cleanup;
+pub(crate) mod explorer;
 mod input;
 mod settings;
 mod workspace;
@@ -16,15 +18,17 @@ use space_ai::cleaner::{
     restore_backup,
 };
 use space_ai::client::{
-    AiAnalysisResult, RemoteBalanceResult, ask_about_node, diagnose_disk, fetch_remote_models,
-    query_remote_balance,
+    AiAnalysisResult, RemoteBalanceResult, fetch_remote_models, query_remote_balance,
 };
 use space_ai::context::{build_ai_summary, build_node_question_context};
-use space_ai::discovery::{DiscoveredProvider, discover_local_providers};
+use space_ai::discovery::DiscoveredProvider;
 use space_ai::provider::{PROVIDER_PRESETS, ProviderConfig};
 use space_ai::quota::{QuotaSource, QuotaTracker, format_tokens};
 use space_ai::rules::{RiskTier, check_hard_redline, classify_path, quick_scan_tree};
-use space_ai::store::{PersistedConfig, load_config, save_config};
+use space_ai::store::{
+    PersistedConfig, account, load_config, overlaps, read_private, save_config, tariff,
+    write_private,
+};
 use space_core::dupes::{DupProgress, DuplicateGroup, collect_candidates, find_duplicates};
 use space_core::elevation::{is_elevated, relaunch_as_admin};
 use space_core::filter::{Filter, PRESET_FILTERS};
@@ -36,7 +40,7 @@ use space_core::model::{
     DriveInfo, SizeMode, Tree, Values, format_bytes, list_windows_drives, now_unix_secs,
     open_file_default, open_in_explorer, show_file_properties,
 };
-use space_core::scan::{ScanProgress, ScanResult, scan_path_with_options};
+use space_core::scan::{ScanProgress, scan_path_with_options};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -97,6 +101,11 @@ pub(crate) enum ActiveField {
     Model,
     Budget,
     ModelSearch,
+    Question,
+    Goal,
+    InputPrice,
+    OutputPrice,
+    CachePrice,
 }
 
 #[derive(Clone, Debug)]
@@ -116,7 +125,7 @@ pub(crate) struct ActiveScan {
     pub(crate) analyze: bool,
     pub(crate) target: PathBuf,
     pub(crate) progress: Arc<ScanProgress>,
-    pub(crate) rx: Receiver<ScanResult>,
+    rx: Receiver<Result<workspace::PreparedScan, String>>,
 }
 
 pub(crate) struct ActiveDupes {
@@ -146,19 +155,20 @@ pub(crate) struct ContextMenuState {
 }
 
 pub(crate) struct AiProgressState {
+    pub(crate) cancel: space_ai::client::Cancel,
     pub(crate) detail: String,
     pub(crate) started: std::time::Instant,
 }
 
 pub(crate) struct AnalysisTarget {
-    pub(crate) path: PathBuf,
     // A node ID belongs to one scan only. The report can outlive that scan.
     pub(crate) node: Option<u32>,
     pub(crate) single: bool,
 }
 
 pub(crate) enum AsyncAiMsg {
-    Analysis(u64, Box<ProviderConfig>, Result<AiAnalysisResult, String>),
+    CleanupRejected(String),
+    Analysis(Box<assistant::Event>),
     Models(u64, Result<Vec<String>, String>),
     Balance(u64, bool, Result<RemoteBalanceResult, String>),
     ElevationDone(Result<(), String>),
@@ -171,6 +181,13 @@ pub(crate) enum AsyncAiMsg {
 }
 
 pub struct SpaceCleanerApp {
+    pub(crate) assistant: assistant::Assistant,
+    pub(crate) explorer: explorer::Explorer,
+    pub(crate) prices: [String; 3],
+    pub(crate) close_pending: bool,
+    pub(crate) interrupted: Vec<String>,
+    pub(crate) quit_when_done: bool,
+    pub(crate) scan_errors: u64,
     pub(crate) viewport: (f32, f32),
     pub(crate) show_sidebar: bool,
     pub(crate) show_quota: bool,
@@ -186,7 +203,7 @@ pub struct SpaceCleanerApp {
     balance_epoch: u64,
     pub(crate) history_forward: Vec<u32>,
     pub(crate) full_values: Option<Arc<Values>>,
-    pub(crate) cached_tree: Option<Arc<Tree>>,
+    pub(crate) cached_tree: Option<workspace::PreparedScan>,
     pub(crate) rank_limit: usize,
     pub(crate) rank_desc: bool,
     pub(crate) ranking_cache: RefCell<Option<workspace::Ranking>>,
@@ -248,16 +265,13 @@ pub struct SpaceCleanerApp {
     pub(crate) model_draft: String,
     pub(crate) budget_draft: String,
     pub(crate) quota: QuotaTracker,
-    pub(crate) ai_preview_tokens: Option<u64>,
     pub(crate) analysis_id: u64,
     pub(crate) analysis_target: Option<AnalysisTarget>,
     pub(crate) show_result: bool,
     pub(crate) ai_progress: Option<AiProgressState>,
-    pub(crate) ai_last_meta: Option<String>,
-    pub(crate) ai_reply_text: Option<String>,
     pub(crate) ai_blocked_redlines: usize,
     pub(crate) ai_matches: Vec<String>,
-    pub(crate) ai_manual: Vec<String>,
+    pub(crate) ai_manual: Vec<(String, String)>,
     async_tx: Sender<AsyncAiMsg>,
     async_rx: Receiver<AsyncAiMsg>,
 
@@ -269,6 +283,9 @@ pub struct SpaceCleanerApp {
     pub(crate) confirmation: Option<Confirmation>,
     pub(crate) cleanup_progress: Arc<CleanupProgress>,
     pub(crate) cleanup_history: Vec<CleanupBatchReport>,
+    pub(crate) parked: std::collections::BTreeMap<PathBuf, Vec<SelectableCleanupItem>>,
+    pub(crate) duplicate_guards: HashSet<Vec<PathBuf>>,
+    pub(crate) conflict: space_ai::cleaner::Conflict,
     pub(crate) stale_tree: bool,
     pub(crate) cleanup_items: Vec<SelectableCleanupItem>,
     pub(crate) cleanup_busy: bool,
@@ -288,25 +305,9 @@ impl SpaceCleanerApp {
         let drives = list_windows_drives();
         let elevated = is_elevated();
         let mut persisted = load_config();
-        let mut api_key_draft = persisted.decrypt_api_key();
-        let discovered_providers = discover_local_providers();
-        let mut active_discovered_label = None;
-        let mut auto_loaded_notice = None;
-        let mut auto_fetch_balance = false;
-
-        if api_key_draft.is_empty() {
-            if let Some(first) = discovered_providers.first() {
-                persisted.provider = first.config.clone();
-                api_key_draft = first.api_key.clone();
-                active_discovered_label = Some(first.source_label.clone());
-                auto_fetch_balance = first.config.supports_remote_balance;
-                auto_loaded_notice = Some(format!(
-                    "已自动读取本机 AI 配置：{}（{}）",
-                    first.source_label, first.config.model
-                ));
-            }
-        }
-
+        let api_key_draft = persisted.decrypt_api_key();
+        let discovered_providers = Vec::new();
+        let active_discovered_label = None;
         // Ensure available_models is always populated for the model dropdown list.
         if persisted.provider.available_models.is_empty() {
             let mut models = Vec::new();
@@ -347,8 +348,21 @@ impl SpaceCleanerApp {
         let backups = list_backups();
         let (async_tx, async_rx) = mpsc::channel();
 
-        let (left, right) = persisted.panel_widths.unwrap_or((230., 316.));
+        let (left, right) = persisted.panel_widths.unwrap_or((200., 360.));
+        let interrupted = space_core::elevation::app_data_dir()
+            .join("operation.pending")
+            .exists();
         let mut app = Self {
+            assistant: assistant::Assistant {
+                preview_first: persisted.prefs.preview_first,
+                ..assistant::Assistant::load()
+            },
+            explorer: Default::default(),
+            prices: Default::default(),
+            close_pending: false,
+            interrupted: read_private("operation.pending").unwrap_or_default(),
+            quit_when_done: false,
+            scan_errors: 0,
             viewport: (1340., 840.),
             show_sidebar: true,
             show_quota: false,
@@ -375,7 +389,11 @@ impl SpaceCleanerApp {
             undo_pending: None,
             focus_handle,
             active_field: ActiveField::None,
-            theme_mode: ThemeMode::Light,
+            theme_mode: if persisted.prefs.dark {
+                ThemeMode::Dark
+            } else {
+                ThemeMode::Light
+            },
             elevated,
             prefer_mft: true,
             elev_busy: false,
@@ -407,13 +425,14 @@ impl SpaceCleanerApp {
             show_model_picker: false,
             settings_feedback: None,
             active_scan: None,
-            status_notice: auto_loaded_notice.or_else(|| {
-                if elevated {
-                    Some("当前为管理员模式：点击左侧磁盘即可启用 NTFS MFT 极速扫描".into())
+            status_notice: Some(
+                if interrupted {
+                    "上次文件操作未完成，请检查备份并重新扫描"
                 } else {
-                    Some("选择左侧磁盘或快捷目录开始扫描".into())
+                    "选择磁盘或文件夹开始扫描"
                 }
-            }),
+                .into(),
+            ),
             treemap_state: Rc::new(RefCell::new(TreemapState::default())),
             changes: Vec::new(),
             prev_snapshot_time: None,
@@ -428,13 +447,10 @@ impl SpaceCleanerApp {
             model_draft,
             budget_draft,
             quota,
-            ai_preview_tokens: None,
             analysis_id: 0,
             analysis_target: None,
             show_result: false,
             ai_progress: None,
-            ai_last_meta: None,
-            ai_reply_text: None,
             ai_blocked_redlines: 0,
             ai_matches: Vec::new(),
             ai_manual: Vec::new(),
@@ -446,17 +462,16 @@ impl SpaceCleanerApp {
             ai_only: false,
             confirmation: None,
             cleanup_progress: Default::default(),
-            cleanup_history: Vec::new(),
+            cleanup_history: read_private("cleanup.dat").unwrap_or_default(),
+            parked: Default::default(),
+            duplicate_guards: Default::default(),
+            conflict: Default::default(),
             stale_tree: false,
             cleanup_items: Vec::new(),
             cleanup_busy: false,
             running_blockers,
             backups,
         };
-
-        if auto_fetch_balance {
-            app.trigger_balance_refresh();
-        }
 
         cx.spawn(async move |this, cx| {
             loop {
@@ -501,13 +516,7 @@ impl SpaceCleanerApp {
     }
 }
 fn format_budget_input(val: f64) -> String {
-    if val <= 0.0 {
-        "0".to_string()
-    } else if (val.fract()).abs() < 1e-6 {
-        format!("{:.0}", val)
-    } else {
-        format!("{:.2}", val)
-    }
+    val.max(0.).to_string()
 }
 
 impl Render for SpaceCleanerApp {
@@ -515,7 +524,13 @@ impl Render for SpaceCleanerApp {
         let size = window.viewport_size();
         self.viewport = (size.width.into(), size.height.into());
         self.fit_panels();
-        let theme = AppleTheme::from_mode(self.theme_mode);
+        self.list_rows();
+        let mut theme = AppleTheme::from_mode(self.theme_mode);
+        theme.spacing = match self.persisted.prefs.density {
+            space_ai::store::Density::Compact => 3.,
+            space_ai::store::Density::Standard => 5.,
+            space_ai::store::Density::Comfortable => 7.,
+        };
 
         div()
             .id("spacecleaner-root")
@@ -554,11 +569,6 @@ impl Render for SpaceCleanerApp {
                             .when(self.tree.is_some() && self.tab != MainTab::Cleanup, |el| {
                                 el.child(self.render_nav_bar(theme, cx))
                             })
-                            .when(
-                                self.tree.is_some()
-                                    && matches!(self.tab, MainTab::Treemap | MainTab::Ranking),
-                                |el| el.child(self.render_filter_strip(theme, cx)),
-                            )
                             .child(self.render_main_stage(theme, cx)),
                     )
                     .when(self.show_inspector, |el| {
@@ -579,6 +589,9 @@ impl Render for SpaceCleanerApp {
             })
             .when(self.show_settings, |el| {
                 el.child(self.render_settings(theme, cx))
+            })
+            .when(self.close_pending, |el| {
+                el.child(self.close_dialog(theme, cx))
             })
             .when_some(self.confirmation.as_ref(), |el, c| {
                 el.child(self.render_confirmation(c, theme, cx))

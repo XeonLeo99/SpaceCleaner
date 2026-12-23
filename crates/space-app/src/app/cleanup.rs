@@ -154,6 +154,26 @@ fn validate_jobs(
     Ok(())
 }
 
+fn verify_retained_copies(
+    jobs: &[CleanupJobItem],
+    groups: &HashSet<Vec<PathBuf>>,
+) -> Result<(), String> {
+    let affected = |path: &Path| jobs.iter().any(|job| path.starts_with(&job.path));
+    for group in groups {
+        for original in group.iter().filter(|p| affected(p)) {
+            if !group.iter().any(|p| {
+                !affected(p) && space_ai::cleaner::same_file_contents(original, p).unwrap_or(false)
+            }) {
+                return Err(format!(
+                    "未确认仍保留相同内容的副本：{}，请重新查重",
+                    original.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 impl SpaceCleanerApp {
     pub(crate) fn center(&mut self, page: CleanupPage) {
         self.tab = MainTab::Cleanup;
@@ -166,6 +186,12 @@ impl SpaceCleanerApp {
             return;
         };
         let report = quick_scan_tree(tree, vals, 10 * 1024 * 1024);
+        self.install_candidates(report);
+    }
+    pub(super) fn install_candidates(&mut self, report: space_ai::rules::QuickScanReport) {
+        let (Some(tree), Some(vals)) = (&self.tree, &self.full_values) else {
+            return;
+        };
         self.protected_count = report.protected_redline_count;
         let previous = std::mem::take(&mut self.cleanup_items);
         for c in report
@@ -174,6 +200,9 @@ impl SpaceCleanerApp {
             .chain(report.tier1)
             .chain(report.tier2)
         {
+            if self.blocked(Path::new(&c.path)) {
+                continue;
+            }
             if let Some(id) = tree.find_node_by_path(Path::new(&c.path))
                 && let Some(item) = candidate(tree, vals, id, false)
             {
@@ -181,6 +210,9 @@ impl SpaceCleanerApp {
             }
         }
         for old in previous.into_iter().filter(|i| i.selected) {
+            if self.blocked(Path::new(&old.path)) {
+                continue;
+            }
             if let Some(id) = tree.find_node_by_path(Path::new(&old.path))
                 && let Some(mut new) = candidate(tree, vals, id, true)
                 && new.action == old.action
@@ -207,6 +239,7 @@ impl SpaceCleanerApp {
             return;
         };
         let root = tree.path_of(scope);
+        let mut manual = Vec::new();
         let mut seen = HashSet::new();
         let mut conflicting = HashSet::new();
         for s in &suggestions {
@@ -221,16 +254,36 @@ impl SpaceCleanerApp {
                 continue;
             };
             let path = tree.path_of(id);
+            if self.blocked(&path) {
+                continue;
+            }
             if !path.starts_with(&root)
-                || (id == scope && tree.nodes[id as usize].is_dir())
+                || (tree.nodes[id as usize].is_dir()
+                    && (id == scope
+                        || self
+                            .assistant
+                            .current
+                            .as_ref()
+                            .is_some_and(|r| r.selected.contains(&path))))
                 || tree.nodes[id as usize].is_pseudo()
                 || check_hard_redline(&path).is_some()
             {
                 continue;
             }
-            let note = format!("{} · {} · {}", path.display(), s.reason, s.side_effect);
+            self.explorer.ai.insert(id);
+            let note = (
+                path.display().to_string(),
+                format!("{} · {}", s.reason, s.side_effect),
+            );
             let Some(mut local) = quick_match(tree, vals, scope, id, &s) else {
-                self.ai_manual.push(note);
+                if !self.assistant.current.as_ref().is_some_and(|r| r.only_safe) {
+                    if let Some(c) = candidate(tree, vals, id, false)
+                        && c.tier != RiskTier::Tier0Safe
+                    {
+                        manual.push((path, c.bytes));
+                    }
+                    self.ai_manual.push(note);
+                }
                 continue;
             };
             if conflicting.contains(&id)
@@ -247,6 +300,17 @@ impl SpaceCleanerApp {
                 self.cleanup_items.push(local);
             }
         }
+        manual.sort_by_key(|(p, _)| p.as_os_str().len());
+        let mut counted = Vec::<PathBuf>::new();
+        self.assistant.manual_bytes = 0;
+        for (p, bytes) in manual {
+            if !self.ai_matches.iter().any(|s| overlap(Path::new(s), &p))
+                && !counted.iter().any(|q| overlap(q, &p))
+            {
+                self.assistant.manual_bytes += bytes;
+                counted.push(p);
+            }
+        }
     }
 
     pub(crate) fn toggle_pending(&mut self, idx: usize) {
@@ -257,6 +321,10 @@ impl SpaceCleanerApp {
             return;
         };
         let adding = !item.selected;
+        if adding && self.blocked(Path::new(&item.path)) {
+            self.set_notice("该路径被保护或已忽略");
+            return;
+        }
         if adding
             && self
                 .cleanup_items
@@ -302,6 +370,10 @@ impl SpaceCleanerApp {
         let (Some(tree), Some(vals)) = (&self.tree, &self.full_values) else {
             return;
         };
+        if self.blocked(&tree.path_of(id)) {
+            self.set_notice("该路径被保护或已忽略");
+            return;
+        }
         let Some(item) = candidate(tree, vals, id, true) else {
             self.set_notice("仅可添加未受保护的文件或本地规则识别的清理项目");
             return;
@@ -317,6 +389,10 @@ impl SpaceCleanerApp {
         self.toggle_pending(idx);
     }
     pub(crate) fn review(&mut self, quick: Option<usize>) {
+        if self.active_dupes.is_some() {
+            self.set_notice("查重仍在进行，请等待副本核验完成");
+            return;
+        }
         if self.cleanup_busy || self.active_scan.is_some() || self.stale_tree {
             return;
         }
@@ -357,6 +433,15 @@ impl SpaceCleanerApp {
         self.confirmation = Some(Confirmation::Jobs(jobs));
     }
     pub(crate) fn confirm(&mut self) {
+        if !self.interrupted.is_empty() {
+            self.confirmation = None;
+            self.center(CleanupPage::History);
+            self.set_notice("请先核对上次中断的操作");
+            return;
+        }
+        if self.elev_busy {
+            return;
+        }
         if self.cleanup_busy || self.active_scan.is_some() || self.stale_tree {
             return;
         }
@@ -364,10 +449,34 @@ impl SpaceCleanerApp {
             return;
         };
         let tx = self.async_tx.clone();
+        let log = space_core::elevation::app_data_dir().join("operation.pending");
+        let intent = match &action {
+            Confirmation::Jobs(jobs) => jobs
+                .iter()
+                .map(|j| j.path.display().to_string())
+                .collect::<Vec<_>>(),
+            Confirmation::Command(c) => vec![c.label().into()],
+            Confirmation::Backup { manifest, .. } => vec![manifest.id.clone()],
+        };
+        if let Err(e) = write_private("operation.pending", &intent) {
+            self.set_notice(format!("无法记录文件操作，已停止：{e}"));
+            return;
+        }
         let jobs = match action {
             Confirmation::Backup { manifest, restore } => {
+                if restore
+                    && manifest.items.iter().any(|i| {
+                        overlaps(Path::new(&i.original_path), &self.persisted.prefs.protected)
+                    })
+                {
+                    let _ = std::fs::remove_file(log);
+                    self.set_notice("恢复目标包含受保护路径");
+                    return;
+                }
                 self.cleanup_busy = true;
                 self.cleanup_progress = Default::default();
+                let conflict = self.conflict;
+                let progress = self.cleanup_progress.clone();
                 self.set_notice(if restore {
                     "正在恢复备份…"
                 } else {
@@ -375,7 +484,8 @@ impl SpaceCleanerApp {
                 });
                 std::thread::spawn(move || {
                     let result = if restore {
-                        restore_backup(&manifest).map(|n| format!("已恢复 {n} 项"))
+                        restore_backup(&manifest, conflict, &progress)
+                            .map(|n| format!("已恢复 {n} 个文件"))
                     } else {
                         delete_backup(&manifest).map(|_| "已删除备份".to_string())
                     }
@@ -388,27 +498,39 @@ impl SpaceCleanerApp {
                 });
                 return;
             }
-            Confirmation::Command(cmd) => vec![CleanupJobItem {
-                path: PathBuf::from(r"C:\"),
-                estimated_bytes: 0,
-                title: cmd.label().to_string(),
-                action: CleanupActionKind::Official(cmd),
-                scanned: None,
-            }],
+            Confirmation::Command(cmd) => {
+                if !self.persisted.prefs.protected.is_empty() || !self.duplicate_guards.is_empty() {
+                    let _ = std::fs::remove_file(log);
+                    self.set_notice("独立命令无法核对保护目录及副本，请从具体缓存项发起");
+                    return;
+                }
+                vec![CleanupJobItem {
+                    path: PathBuf::from(r"C:\"),
+                    estimated_bytes: 0,
+                    title: cmd.label().to_string(),
+                    action: CleanupActionKind::Official(cmd),
+                    scanned: None,
+                }]
+            }
             Confirmation::Jobs(jobs) => {
                 let (Some(tree), Some(vals)) = (&self.tree, &self.full_values) else {
                     return;
                 };
                 if let Err(e) = validate_jobs(tree, &jobs, &self.dup_groups) {
+                    let _ = std::fs::remove_file(log);
                     self.set_notice(e);
                     return;
                 }
                 for job in &jobs {
-                    if !tree
-                        .find_node_by_path(&job.path)
-                        .and_then(|id| candidate(tree, vals, id, true))
-                        .is_some_and(|c| c.action == job.action && c.bytes == job.estimated_bytes)
+                    if self.blocked(&job.path)
+                        || !tree
+                            .find_node_by_path(&job.path)
+                            .and_then(|id| candidate(tree, vals, id, true))
+                            .is_some_and(|c| {
+                                c.action == job.action && c.bytes == job.estimated_bytes
+                            })
                     {
+                        let _ = std::fs::remove_file(log);
                         self.set_notice("清理规则或目标已改变，请重新扫描");
                         return;
                     }
@@ -421,7 +543,12 @@ impl SpaceCleanerApp {
         self.cleanup_busy = true;
         self.cleanup_progress = Default::default();
         let progress = self.cleanup_progress.clone();
+        let groups = self.duplicate_guards.clone();
         std::thread::spawn(move || {
+            if let Err(err) = verify_retained_copies(&jobs, &groups) {
+                let _ = tx.send(AsyncAiMsg::CleanupRejected(err));
+                return;
+            }
             let report = execute_cleanup_batch(&jobs, &progress);
             let _ = tx.send(AsyncAiMsg::CleanupDone(
                 report,
@@ -434,9 +561,14 @@ impl SpaceCleanerApp {
         self.drives = drives;
         self.backups = backups;
         self.cleanup_busy = false;
+        self.close_pending = false;
+        let _ =
+            std::fs::remove_file(space_core::elevation::app_data_dir().join("operation.pending"));
         self.cached_tree = None;
         self.stale_tree = self.tree.is_some();
-        self.rescan();
+        if !self.quit_when_done {
+            self.rescan();
+        }
     }
 }
 
@@ -445,6 +577,29 @@ mod tests {
     use super::*;
     use space_ai::client::AiSuggestion;
     use space_core::{model::NodeKind, scan::RawNode};
+    #[test]
+    fn retained_copy_must_still_be_identical_after_switching_scans() {
+        let dir = std::env::temp_dir().join(format!("sc-copy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a");
+        let b = dir.join("b");
+        std::fs::write(&a, b"original").unwrap();
+        std::fs::write(&b, b"original").unwrap();
+        let groups = HashSet::from([vec![a.clone(), b.clone()]]);
+        let jobs = [CleanupJobItem {
+            path: a.clone(),
+            title: String::new(),
+            estimated_bytes: 8,
+            action: CleanupActionKind::RecycleBin,
+            scanned: None,
+        }];
+        assert!(verify_retained_copies(&jobs, &groups).is_ok());
+        std::fs::write(&b, b"new-data").unwrap();
+        assert!(verify_retained_copies(&jobs, &groups).is_err());
+        std::fs::remove_file(&a).unwrap();
+        std::fs::remove_file(&b).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
     fn node(name: &str, children: Vec<RawNode>) -> RawNode {
         let file = children.is_empty();
         RawNode {

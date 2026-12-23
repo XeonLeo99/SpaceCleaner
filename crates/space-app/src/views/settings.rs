@@ -3,9 +3,97 @@ use super::*;
 impl SpaceCleanerApp {
     pub(crate) fn render_settings(&self, t: AppleTheme, cx: &mut Context<Self>) -> Div {
         let mut content = scroll("settings-body").p(px(2.));
+        use space_ai::store::Density;
+        let mut layout = row().child(label("信息密度", t));
+        for (d, title) in [
+            (Density::Comfortable, "舒适"),
+            (Density::Standard, "标准"),
+            (Density::Compact, "紧凑"),
+        ] {
+            layout = layout.child(
+                btn(title, title, t, cx, move |a, _| {
+                    a.persisted.prefs.density = d;
+                    a.save_preferences();
+                })
+                .when(d == self.persisted.prefs.density, |el| primary(el, t)),
+            );
+        }
+        content = content
+            .child(layout)
+            .child(note("外观和保护规则即时保存；AI 配置需点击保存。", t))
+            .child(btn(
+                "privacy",
+                if self.persisted.prefs.share_paths {
+                    "路径：发送完整路径 · 切换为脱敏"
+                } else {
+                    "路径：隐藏上级目录，保留文件名 · 切换为完整路径"
+                },
+                t,
+                cx,
+                |a, _| {
+                    a.persisted.prefs.share_paths = !a.persisted.prefs.share_paths;
+                    a.invalidate_analysis();
+                    a.save_preferences();
+                },
+            ));
+        for protect in [true, false] {
+            let list = if protect {
+                &self.persisted.prefs.protected
+            } else {
+                &self.persisted.prefs.ignored
+            };
+            for (i, path) in list.iter().enumerate() {
+                content = content.child(
+                    row()
+                        .flex_nowrap()
+                        .child(
+                            label(
+                                format!(
+                                    "{} · {}",
+                                    if protect { "保护" } else { "忽略" },
+                                    path.display()
+                                ),
+                                t,
+                            )
+                            .text_ellipsis_middle()
+                            .flex_1(),
+                        )
+                        .child(btn(
+                            format!("remove-{protect}-{i}"),
+                            "移除",
+                            t,
+                            cx,
+                            move |a, _| {
+                                let prefs = &mut a.persisted.prefs;
+                                if protect {
+                                    prefs.protected.remove(i);
+                                } else {
+                                    prefs.ignored.remove(i);
+                                }
+                                a.reset_policy();
+                            },
+                        )),
+                );
+            }
+        }
+        content = content.child(btn(
+            "always-preview",
+            if self.assistant.preview_first {
+                "发送前预览：开"
+            } else {
+                "发送前预览：关"
+            },
+            t,
+            cx,
+            |a, _| {
+                a.assistant.preview_first = !a.assistant.preview_first;
+                a.persisted.prefs.preview_first = a.assistant.preview_first;
+                a.save_preferences();
+            },
+        ));
         let mut discovered = row().child(note("本机配置", t)).child(btn(
             "discover",
-            "重新检测",
+            "检测并选择",
             t,
             cx,
             |a, _| a.discovered_providers = space_ai::discovery::discover_local_providers(),
@@ -60,6 +148,9 @@ impl SpaceCleanerApp {
             (ActiveField::ApiKey, "API Key", "仅在本机加密保存"),
             (ActiveField::Model, "模型", "手动输入或从列表选择"),
             (ActiveField::Budget, "预算上限", "0 表示无限"),
+            (ActiveField::InputPrice, "输入单价", "每百万 token"),
+            (ActiveField::OutputPrice, "输出单价", "每百万 token"),
+            (ActiveField::CachePrice, "缓存单价", "每百万 token"),
         ] {
             content = content.child(
                 row()
@@ -124,6 +215,7 @@ impl SpaceCleanerApp {
                         list = list.child(
                             btn(format!("model-{i}"), model.clone(), t, cx, move |a, _| {
                                 a.model_draft = a.draft.available_models[i].clone();
+                                a.load_rates();
                                 a.show_model_picker = false;
                                 a.model_search.clear();
                             })
@@ -149,7 +241,10 @@ impl SpaceCleanerApp {
         content = content
             .child(effort)
             .child(note(
-                "预算填 0 表示无限。模型不支持思考参数时自动降级重试。",
+                format!(
+                    "单价按每百万 token（{}）。预算为本地估算，耗尽后停止新请求，0 表示无限。",
+                    self.draft.currency.symbol()
+                ),
                 t,
             ))
             .child(row().child(btn(

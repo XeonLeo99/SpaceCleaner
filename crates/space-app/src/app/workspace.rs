@@ -1,5 +1,35 @@
 use super::*;
 
+pub(crate) struct PreparedScan {
+    tree: Arc<Tree>,
+    full: Arc<Values>,
+    visible: Arc<Values>,
+    report: space_ai::rules::QuickScanReport,
+    errors: u64,
+    mft: bool,
+}
+
+impl PreparedScan {
+    fn build(tree: Arc<Tree>, errors: u64, mft: bool) -> Self {
+        let full =
+            Arc::new(tree.compute_values(SizeMode::OnDisk, &Filter::default(), false, false));
+        let visible = if tree.is_drive_root {
+            Arc::new(tree.compute_values(SizeMode::OnDisk, &Filter::default(), false, true))
+        } else {
+            full.clone()
+        };
+        let report = quick_scan_tree(&tree, &full, 10 * 1024 * 1024);
+        Self {
+            tree,
+            full,
+            visible,
+            report,
+            errors,
+            mft,
+        }
+    }
+}
+
 pub(crate) struct Ranking {
     key: (u64, u32, usize, bool),
     pub(crate) count: usize,
@@ -20,28 +50,31 @@ impl SpaceCleanerApp {
         if let Some(scan) = &self.active_scan {
             match scan.rx.try_recv() {
                 Ok(result) => {
+                    let elapsed = scan.started.elapsed().as_secs_f32();
                     let target = scan.target.clone();
                     let analyze = scan.analyze;
-                    let cancelled = result.cancelled || scan.progress.cancel.load(Relaxed);
+                    let cancelled = scan.progress.cancel.load(Relaxed);
                     self.active_scan = None;
                     if cancelled {
                         self.set_notice("已停止扫描，已丢弃未完成的结果");
-                    } else if let Some(err) = result.error {
+                    } else if let Err(err) = result {
                         self.set_notice(err);
-                    } else if let Some(raw) = result.root {
-                        self.last_used_mft = result.used_mft;
-                        let tree = Arc::new(Tree::from_scan(raw, target.clone()));
-                        self.install_tree(tree, false);
-                        let mode_tag = if result.used_mft {
+                    } else if let Ok(prepared) = result {
+                        self.install_tree(prepared, false);
+                        let mode_tag = if self.last_used_mft {
                             "NTFS MFT"
                         } else {
                             "并行遍历"
                         };
-                        self.set_notice(format!(
-                            "扫描完成（{mode_tag}）：{}（耗时 {:.2}s）",
+                        self.status_notice = Some(format!(
+                            "{} · {} 个文件 · {mode_tag} · {elapsed:.2}s · {} 处读取失败",
                             target.display(),
-                            result.elapsed_ms as f64 / 1000.0
+                            space_core::model::format_count(
+                                self.full_values.as_ref().unwrap().files[self.view_root as usize]
+                            ),
+                            self.scan_errors
                         ));
+                        self.toast_until = None;
                         if analyze {
                             self.analyze(self.tree.as_ref().unwrap().root, false);
                         }
@@ -62,13 +95,22 @@ impl SpaceCleanerApp {
         if let Some(dupes) = &self.active_dupes {
             match dupes.rx.try_recv() {
                 Ok(groups) => {
+                    if let Some(tree) = &self.tree {
+                        for g in &groups {
+                            let mut paths: Vec<_> =
+                                g.nodes.iter().map(|&id| tree.path_of(id)).collect();
+                            paths.sort();
+                            self.duplicate_guards.insert(paths);
+                        }
+                    }
                     self.dup_scope = Some(dupes.scope);
                     self.dup_limit = 25;
+                    let unreadable = dupes.progress.unreadable.load(Relaxed);
                     self.expanded_dupes.clear();
                     self.active_dupes = None;
                     let total_wasted: u64 = groups.iter().map(|g| g.wasted_bytes()).sum();
                     self.set_notice(format!(
-                        "查重完成：发现 {} 组重复文件，可节省约 {}",
+                        "查重完成：{} 组，最多可节省 {} · 跳过 {unreadable} 项",
                         groups.len(),
                         format_bytes(total_wasted)
                     ));
@@ -96,8 +138,24 @@ impl SpaceCleanerApp {
         changed
     }
 
-    fn install_tree(&mut self, tree: Arc<Tree>, cached: bool) {
+    fn install_tree(&mut self, prepared: PreparedScan, cached: bool) {
+        let PreparedScan {
+            tree,
+            full,
+            visible,
+            report,
+            errors,
+            mft,
+        } = prepared;
         self.detach_analysis();
+        self.assistant.generation += 1;
+        self.explorer = explorer::Explorer {
+            split_height: self.explorer.split_height,
+            mode: self.explorer.mode,
+            paint: self.explorer.paint,
+            logical: self.explorer.logical,
+            ..Default::default()
+        };
         self.show_drives = false;
         self.cancel_dupes();
         self.context_menu = None;
@@ -113,11 +171,46 @@ impl SpaceCleanerApp {
             if self.active_field == ActiveField::Filter {
                 self.active_field = ActiveField::None;
             }
+            if let Some(old) = &self.tree {
+                let picked: Vec<_> = self
+                    .cleanup_items
+                    .drain(..)
+                    .filter(|i| i.selected)
+                    .collect();
+                if !picked.is_empty() {
+                    self.parked.insert(old.root_path.clone(), picked);
+                }
+            }
             self.cached_tree = self
                 .tree
                 .take()
-                .filter(|t| !self.stale_tree && t.nodes.len() <= 350_000);
-            self.cleanup_items.clear();
+                .filter(|t| !self.stale_tree && t.nodes.len() <= 350_000)
+                .map(|tree| {
+                    let full = self.full_values.take().unwrap();
+                    let report = quick_scan_tree(&tree, &full, 10 * 1024 * 1024);
+                    let visible = if self.applied_query.is_empty()
+                        && self.filter_idx.is_none()
+                        && !self.explorer.logical
+                    {
+                        self.vals.take().unwrap()
+                    } else {
+                        Arc::new(tree.compute_values(
+                            SizeMode::OnDisk,
+                            &Filter::default(),
+                            false,
+                            true,
+                        ))
+                    };
+                    PreparedScan {
+                        tree,
+                        full,
+                        visible,
+                        report,
+                        errors: self.scan_errors,
+                        mft: self.last_used_mft,
+                    }
+                });
+            self.cleanup_items = self.parked.remove(&target).unwrap_or_default();
             self.tab = MainTab::Treemap;
             self.filter_input.clear();
             self.applied_query.clear();
@@ -142,19 +235,25 @@ impl SpaceCleanerApp {
         self.expanded_dupes.clear();
         self.changes.clear();
         self.prev_snapshot_time = None;
-        self.full_values = Some(Arc::new(tree.compute_values(
-            SizeMode::OnDisk,
-            &Filter::default(),
-            false,
-            false,
-        )));
+        self.scan_errors = errors;
+        self.last_used_mft = mft;
+        self.full_values = Some(full);
+        self.vals = Some(visible);
+        self.vals_ver += 1;
         self.tree = Some(tree);
-        self.recompute_values();
-        self.refresh_candidates();
-        if !cached {
+        if self.explorer.logical || self.filter_idx.is_some() || !self.applied_query.is_empty() {
+            self.recompute_values();
+        }
+        self.install_candidates(report);
+        if !cached && self.scan_errors == 0 {
             self.update_history_snapshots(&target);
         }
-        self.refresh_ai_preview_estimate();
+        self.explorer.growth = Arc::new(
+            self.changes
+                .iter()
+                .filter_map(|c| c.node_id.map(|id| (id, c.delta_bytes)))
+                .collect(),
+        );
         self.persisted.recent_paths.retain(|p| *p != target);
         self.persisted.recent_paths.insert(0, target);
         self.persisted.recent_paths.truncate(5);
@@ -183,6 +282,7 @@ impl SpaceCleanerApp {
     pub(crate) fn open_scope(&mut self, target: PathBuf, analyze: bool) {
         self.show_drives = false;
         if analyze && self.ai_progress.is_some() {
+            self.assistant.history_open = false;
             self.show_inspector = true;
             self.show_result = true;
             self.set_notice("已有分析进行中，可在右侧停止");
@@ -196,7 +296,7 @@ impl SpaceCleanerApp {
             if self
                 .cached_tree
                 .as_ref()
-                .is_some_and(|t| t.root_path == target)
+                .is_some_and(|t| t.tree.root_path == target && !self.parked.contains_key(&target))
             {
                 let cached = self.cached_tree.take().unwrap();
                 self.install_tree(cached, true);
@@ -266,8 +366,19 @@ impl SpaceCleanerApp {
             .name("spacecleaner-scan".into())
             .stack_size(16 * 1024 * 1024)
             .spawn(move || {
-                let res = scan_path_with_options(&path_clone, prefer_mft, p_clone);
-                let _ = tx.send(res);
+                let res = scan_path_with_options(&path_clone, prefer_mft, p_clone.clone());
+                let result = if res.cancelled || p_clone.cancel.load(Relaxed) {
+                    Err("已停止扫描".into())
+                } else if let Some(raw) = res.root {
+                    Ok(PreparedScan::build(
+                        Arc::new(Tree::from_scan(raw, path_clone)),
+                        p_clone.errors.load(Relaxed),
+                        res.used_mft,
+                    ))
+                } else {
+                    Err(res.error.unwrap_or_else(|| "未获取到扫描结果".into()))
+                };
+                let _ = tx.send(result);
             });
         if let Err(e) = spawn_res {
             self.set_notice(format!("启动扫描线程失败：{e}"));
@@ -355,6 +466,11 @@ impl SpaceCleanerApp {
     }
 
     pub(crate) fn start_splitter_drag(&mut self, kind: SplitterKind, ev: &MouseDownEvent) {
+        if ev.click_count == 2 {
+            self.persisted.panel_widths = None;
+            self.save_preferences();
+            return;
+        }
         let start_width = match kind {
             SplitterKind::Left => self.sidebar_width,
             SplitterKind::Right => self.inspector_width,
@@ -374,7 +490,13 @@ impl SpaceCleanerApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(drag) = self.splitter_drag {
+        if let Some((y, start)) = self.explorer.split_drag {
+            self.explorer.split_height = Some(
+                (start + y - f32::from(ev.position.y))
+                    .clamp(70., (self.viewport.1 - 240.).max(70.)),
+            );
+            cx.notify();
+        } else if let Some(drag) = self.splitter_drag {
             let dx = f32::from(ev.position.x) - drag.start_x;
             match drag.kind {
                 SplitterKind::Left => {
@@ -394,6 +516,7 @@ impl SpaceCleanerApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.explorer.split_drag = None;
         if self.splitter_drag.take().is_some() {
             self.persisted.panel_widths = Some((self.sidebar_width, self.inspector_width));
             let _ = save_config(&self.persisted);
@@ -423,10 +546,6 @@ impl SpaceCleanerApp {
     }
     pub(crate) fn start_dupes_scan(&mut self) {
         if self.active_scan.is_some() || self.cleanup_busy || self.stale_tree {
-            return;
-        }
-        if !self.dup_groups.is_empty() && self.cleanup_items.iter().any(|i| i.selected) {
-            self.set_notice("请先处理或移除待清理项目，避免重查后丢失副本保护");
             return;
         }
         let Some(tree) = &self.tree else { return };
@@ -478,7 +597,14 @@ impl SpaceCleanerApp {
         };
         let Some(tree) = &self.tree else { return };
         // Free space is shown on the drive card, never as a weighted map tile.
-        let vals = Arc::new(tree.compute_values(SizeMode::OnDisk, &filter, false, true));
+        let mode = if self.explorer.logical {
+            SizeMode::Apparent
+        } else {
+            SizeMode::OnDisk
+        };
+        let vals = Arc::new(tree.compute_values(mode, &filter, false, !self.explorer.logical));
+        self.explorer.group = None;
+        self.explorer.multi.clear();
         self.rank_limit = 50;
         self.vals = Some(vals);
         self.vals_ver = self.vals_ver.wrapping_add(1);
@@ -527,6 +653,8 @@ impl SpaceCleanerApp {
         std::cell::Ref::map(self.ranking_cache.borrow(), |r| r.as_ref().unwrap())
     }
     pub(crate) fn select_node(&mut self, id: u32) {
+        self.explorer.multi.clear();
+        self.explorer.anchor = Some(id);
         self.selected_node = Some(id);
         self.context_menu = None;
     }
@@ -557,7 +685,8 @@ impl SpaceCleanerApp {
         self.hovered_node = None;
         self.expanded = Arc::new(HashSet::new());
         self.expanded_ver += 1;
-        self.refresh_ai_preview_estimate();
+        self.explorer.group = None;
+        self.explorer.collapsed = Default::default();
     }
 
     pub(crate) fn navigate_up(&mut self) {
@@ -615,6 +744,14 @@ impl SpaceCleanerApp {
             hit_test(&st.items, lx, ly).copied()
         };
         let Some(item) = hit_item else { return };
+        if item.kind == space_core::layout::ItemKind::Group {
+            self.explorer.mode = explorer::Mode::Mixed;
+            self.explorer.group = Some((item.node, item.count as usize));
+            self.explorer.multi.clear();
+            self.last_click = None;
+            cx.notify();
+            return;
+        }
 
         if ev.button == MouseButton::Right {
             self.open_context_menu(
@@ -637,9 +774,9 @@ impl SpaceCleanerApp {
             .map(|(n, t)| n == item.node && now.duration_since(t) < Duration::from_millis(360))
             .unwrap_or(false);
         self.last_click = Some((item.node, now));
-        self.select_node(item.node);
+        self.pick(item.node, ev.modifiers.control, ev.modifiers.shift);
 
-        if is_double {
+        if is_double && !ev.modifiers.control && !ev.modifiers.shift {
             self.last_click = None;
             if let Some(tree) = &self.tree {
                 let node = &tree.nodes[item.node as usize];
@@ -653,11 +790,19 @@ impl SpaceCleanerApp {
         cx.notify();
     }
     pub(crate) fn toggle_expand(&mut self, id: u32) {
-        let mut next = (*self.expanded).clone();
-        if !next.remove(&id) {
-            next.insert(id);
+        let is_open = self
+            .treemap_state
+            .borrow()
+            .items
+            .iter()
+            .any(|it| it.node == id && it.kind == space_core::layout::ItemKind::DirOpen);
+        if is_open {
+            Arc::make_mut(&mut self.expanded).remove(&id);
+            Arc::make_mut(&mut self.explorer.collapsed).insert(id);
+        } else {
+            Arc::make_mut(&mut self.explorer.collapsed).remove(&id);
+            Arc::make_mut(&mut self.expanded).insert(id);
         }
-        self.expanded = Arc::new(next);
         self.expanded_ver += 1;
     }
 

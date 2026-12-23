@@ -1,6 +1,7 @@
 mod browser;
 mod chrome;
 mod cleanup;
+mod explorer;
 mod inspector;
 mod settings;
 use crate::app::{
@@ -41,8 +42,9 @@ fn column() -> Div {
 }
 fn card(t: AppleTheme) -> Div {
     column()
-        .p(px(10.))
-        .rounded(px(11.))
+        .gap(px(t.spacing + 1.))
+        .p(px(t.spacing + 4.))
+        .rounded(px(9.))
         .bg(t.card_bg)
         .border_1()
         .border_color(t.border)
@@ -78,8 +80,8 @@ fn btn(
         .min_w_0()
         .max_w_full()
         .flex_shrink_0()
-        .px(px(8.))
-        .py(px(5.))
+        .px(px(3. + t.spacing))
+        .py(px(t.spacing - 1.))
         .rounded(px(7.))
         .bg(t.card_muted)
         .text_xs()

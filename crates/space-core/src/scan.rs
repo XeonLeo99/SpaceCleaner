@@ -104,7 +104,8 @@ pub fn scan_path_with_options(
     };
 
     let root_name: Box<str> = path.to_string_lossy().into();
-    let root = pool.install(|| scan_dir(&progress, path, root_name, &md));
+    let cluster = cluster_bytes(path);
+    let root = pool.install(|| scan_dir(&progress, path, root_name, &md, cluster));
     ScanResult {
         root: Some(root),
         error: None,
@@ -114,8 +115,46 @@ pub fn scan_path_with_options(
     }
 }
 
-fn scan_dir(progress: &ScanProgress, path: &Path, name: Box<str>, md: &fs::Metadata) -> RawNode {
-    let meta = extract_meta(path, md);
+#[cfg(windows)]
+pub(crate) fn cluster_bytes(path: &Path) -> u64 {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceW;
+    let mut wide: Vec<_> = path.as_os_str().encode_wide().collect();
+    if !wide.ends_with(&[92]) {
+        wide.push(92);
+    }
+    wide.push(0);
+    let (mut sectors, mut bytes, mut free, mut total) = (0, 0, 0, 0);
+    if unsafe {
+        GetDiskFreeSpaceW(
+            wide.as_ptr(),
+            &mut sectors,
+            &mut bytes,
+            &mut free,
+            &mut total,
+        )
+    } != 0
+        && sectors != 0
+        && bytes != 0
+    {
+        u64::from(sectors) * u64::from(bytes)
+    } else {
+        4096
+    }
+}
+#[cfg(not(windows))]
+fn cluster_bytes(_: &Path) -> u64 {
+    4096
+}
+
+fn scan_dir(
+    progress: &ScanProgress,
+    path: &Path,
+    name: Box<str>,
+    md: &fs::Metadata,
+    cluster: u64,
+) -> RawNode {
+    let meta = extract_meta(path, md, cluster);
     let mut node = RawNode {
         name,
         kind: NodeKind::Dir,
@@ -149,6 +188,9 @@ fn scan_dir(progress: &ScanProgress, path: &Path, name: Box<str>, md: &fs::Metad
 
     let mut subdirs: Vec<(PathBuf, Box<str>, fs::Metadata)> = Vec::new();
     for entry in rd {
+        if progress.cancel.load(Relaxed) {
+            break;
+        }
         let Ok(entry) = entry else {
             progress.errors.fetch_add(1, Relaxed);
             continue;
@@ -159,7 +201,7 @@ fn scan_dir(progress: &ScanProgress, path: &Path, name: Box<str>, md: &fs::Metad
             continue;
         };
         let child_path = entry.path();
-        let cmeta = extract_meta(&child_path, &emd);
+        let cmeta = extract_meta(&child_path, &emd, cluster);
         let ft = emd.file_type();
 
         if ft.is_symlink() || (cmeta.flags & F_REPARSE != 0 && ft.is_dir()) {
@@ -205,7 +247,7 @@ fn scan_dir(progress: &ScanProgress, path: &Path, name: Box<str>, md: &fs::Metad
     if subdirs.len() >= 2 && !progress.cancel.load(Relaxed) {
         let scanned: Vec<RawNode> = subdirs
             .into_par_iter()
-            .map(|(p, n, m)| scan_dir(progress, &p, n, &m))
+            .map(|(p, n, m)| scan_dir(progress, &p, n, &m, cluster))
             .collect();
         node.children.extend(scanned);
     } else {
@@ -213,7 +255,7 @@ fn scan_dir(progress: &ScanProgress, path: &Path, name: Box<str>, md: &fs::Metad
             if progress.cancel.load(Relaxed) {
                 break;
             }
-            node.children.push(scan_dir(progress, &p, n, &m));
+            node.children.push(scan_dir(progress, &p, n, &m, cluster));
         }
     }
 
@@ -230,17 +272,34 @@ struct EntryMeta {
 }
 
 #[cfg(windows)]
-fn extract_meta(path: &Path, md: &fs::Metadata) -> EntryMeta {
+pub(crate) fn allocation(path: &Path, attrs: u32, apparent: u64, cluster: u64) -> u64 {
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::fs::MetadataExt;
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_OFFLINE,
-        FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE, GetCompressedFileSizeW,
+        FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_SPARSE_FILE, GetCompressedFileSizeW,
         INVALID_FILE_SIZE,
     };
+    if attrs & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE) != 0 {
+        let wide: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut high = 0;
+        let low = unsafe {
+            windows_sys::Win32::Foundation::SetLastError(0);
+            GetCompressedFileSizeW(wide.as_ptr(), &mut high)
+        };
+        if low != INVALID_FILE_SIZE || std::io::Error::last_os_error().raw_os_error() == Some(0) {
+            return ((high as u64) << 32) | low as u64;
+        }
+    }
+    apparent.div_ceil(cluster).saturating_mul(cluster)
+}
 
-    const CLUSTER: u64 = 4096;
+#[cfg(windows)]
+fn extract_meta(path: &Path, md: &fs::Metadata, cluster: u64) -> EntryMeta {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+        FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+
     const FILETIME_EPOCH_DIFF_SECS: i64 = 11_644_473_600;
 
     fn ft_to_unix(ft: u64) -> i64 {
@@ -267,17 +326,8 @@ fn extract_meta(path: &Path, md: &fs::Metadata) -> EntryMeta {
     let apparent = if md.is_dir() { 0 } else { md.file_size() };
     let alloc = if md.is_dir() || cloud_placeholder || apparent == 0 {
         0
-    } else if attrs & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE) != 0 {
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        let mut high = 0u32;
-        let low = unsafe { GetCompressedFileSizeW(wide.as_ptr(), &mut high) };
-        if low == INVALID_FILE_SIZE && std::io::Error::last_os_error().raw_os_error() != Some(0) {
-            apparent.div_ceil(CLUSTER) * CLUSTER
-        } else {
-            ((high as u64) << 32) | (low as u64)
-        }
     } else {
-        apparent.div_ceil(CLUSTER) * CLUSTER
+        allocation(path, attrs, apparent, cluster)
     };
 
     EntryMeta {
@@ -291,7 +341,7 @@ fn extract_meta(path: &Path, md: &fs::Metadata) -> EntryMeta {
 }
 
 #[cfg(not(windows))]
-fn extract_meta(_path: &Path, md: &fs::Metadata) -> EntryMeta {
+fn extract_meta(_path: &Path, md: &fs::Metadata, _cluster: u64) -> EntryMeta {
     let apparent = if md.is_dir() { 0 } else { md.len() };
     EntryMeta {
         alloc: apparent,

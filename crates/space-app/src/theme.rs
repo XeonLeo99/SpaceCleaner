@@ -9,6 +9,7 @@ pub enum ThemeMode {
 
 #[derive(Clone, Copy, Debug)]
 pub struct AppleTheme {
+    pub spacing: f32,
     pub mode: ThemeMode,
     pub window_bg: Rgba,
     pub sidebar_bg: Rgba,
@@ -34,6 +35,7 @@ impl AppleTheme {
     pub fn light() -> Self {
         Self {
             mode: ThemeMode::Light,
+            spacing: 5.,
             window_bg: rgb(0xffffff),
             sidebar_bg: rgb(0xf5f5f7),
             toolbar_bg: rgb(0xfbfbfd),
@@ -58,6 +60,7 @@ impl AppleTheme {
     pub fn dark() -> Self {
         Self {
             mode: ThemeMode::Dark,
+            spacing: 5.,
             window_bg: rgb(0x1c1c1e),
             sidebar_bg: rgb(0x242426),
             toolbar_bg: rgb(0x222224),

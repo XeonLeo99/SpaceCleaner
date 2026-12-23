@@ -171,8 +171,7 @@ impl Tree {
         let unknown = space.used.saturating_sub(scanned);
         let root = self.root;
         self.free_id = self.push_pseudo(root, "<可用空间>", NodeKind::Free, space.avail);
-        self.unknown_id =
-            self.push_pseudo(root, "<未知 / 无权限空间>", NodeKind::Unknown, unknown);
+        self.unknown_id = self.push_pseudo(root, "<未知 / 无权限空间>", NodeKind::Unknown, unknown);
     }
 
     fn push_pseudo(&mut self, parent: u32, name: &str, kind: NodeKind, bytes: u64) -> u32 {
@@ -408,8 +407,11 @@ impl Tree {
                 }
             }
         }
-        items.sort_unstable_by(|a, b| b.1.cmp(&a.1));
-        items.truncate(limit);
+        if items.len() > limit {
+            items.select_nth_unstable_by_key(limit, |&(id, n)| (std::cmp::Reverse(n), id));
+            items.truncate(limit);
+        }
+        items.sort_unstable_by_key(|&(id, n)| (std::cmp::Reverse(n), id));
         items
     }
 
@@ -435,8 +437,11 @@ impl Tree {
             }
             stack.extend_from_slice(&n.children);
         }
-        items.sort_unstable_by(|a, b| b.1.cmp(&a.1));
-        items.truncate(limit);
+        if items.len() > limit {
+            items.select_nth_unstable_by_key(limit, |&(id, n)| (std::cmp::Reverse(n), id));
+            items.truncate(limit);
+        }
+        items.sort_unstable_by_key(|&(id, n)| (std::cmp::Reverse(n), id));
         items
     }
 }
@@ -496,14 +501,8 @@ pub fn query_fs_space(path: &Path) -> Option<FsSpace> {
     let mut free_avail = 0u64;
     let mut total = 0u64;
     let mut total_free = 0u64;
-    let ok = unsafe {
-        GetDiskFreeSpaceExW(
-            wide.as_ptr(),
-            &mut free_avail,
-            &mut total,
-            &mut total_free,
-        )
-    };
+    let ok =
+        unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free_avail, &mut total, &mut total_free) };
     if ok == 0 || total == 0 {
         return None;
     }
@@ -685,8 +684,8 @@ pub fn show_file_properties(path: &Path) -> std::io::Result<()> {
                 SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, ShellExecuteExW,
             };
             use windows_sys::Win32::UI::WindowsAndMessaging::{
-                DispatchMessageW, EnumThreadWindows, IsWindowVisible, MSG, PM_REMOVE,
-                PeekMessageW, SW_SHOWNORMAL, TranslateMessage,
+                DispatchMessageW, EnumThreadWindows, IsWindowVisible, MSG, PM_REMOVE, PeekMessageW,
+                SW_SHOWNORMAL, TranslateMessage,
             };
 
             const WM_QUIT: u32 = 0x0012;
@@ -863,7 +862,10 @@ mod tests {
         assert_eq!(tree.find_node_by_path(Path::new(r"d:\")), Some(tree.root));
         let found = tree.find_node_by_path(Path::new(r"d:\cache\temp.log"));
         assert!(found.is_some());
-        assert_eq!(tree.nodes[found.unwrap() as usize].name.as_ref(), "Temp.log");
+        assert_eq!(
+            tree.nodes[found.unwrap() as usize].name.as_ref(),
+            "Temp.log"
+        );
         assert!(tree.find_node_by_path(Path::new(r"C:\other")).is_none());
     }
 }

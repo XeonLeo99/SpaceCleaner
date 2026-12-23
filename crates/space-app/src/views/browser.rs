@@ -52,7 +52,7 @@ impl SpaceCleanerApp {
             .w_full()
             .flex_nowrap()
             .px(px(9.))
-            .py(px(4.))
+            .py(px(2.))
             .rounded(px(7.))
             .bg(t.card_muted)
             .cursor_pointer()
@@ -172,31 +172,119 @@ impl SpaceCleanerApp {
         }
 
         let (Some(tree), Some(vals)) = (&self.tree, &self.vals) else {
-            return div()
-                .flex_1()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_sm()
-                .text_color(theme.text_secondary)
-                .child(
+            let mut home = scroll("overview")
+                .p(px(18.))
+                .child(heading("磁盘概览", theme).text_lg())
+                .child(note(
+                    "扫描空间占用，查看可处理项目，或让 AI 制定清理方案。",
+                    theme,
+                ));
+            if !self.interrupted.is_empty() {
+                home = home.child(
+                    btn(
+                        "interrupted",
+                        "上次操作中断 · 查看待核对项目",
+                        theme,
+                        cx,
+                        |a, _| a.center(CleanupPage::History),
+                    )
+                    .text_color(theme.warning),
+                );
+            }
+            for d in &self.drives {
+                let scan = d.root.clone();
+                let diag = scan.clone();
+                let ratio = d.used as f32 / d.total.max(1) as f32;
+                home = home.child(
                     card(theme)
-                        .child(heading("空间去哪了？", theme))
-                        .child(note("选择左侧磁盘，或扫描一个文件夹。", theme))
-                        .child(primary(
-                            btn("start-folder", "选择文件夹…", theme, cx, |a, cx| {
-                                a.choose_folder(cx)
-                            }),
+                        .child(
+                            row()
+                                .justify_between()
+                                .child(heading(format!("{}:  {}", d.letter, d.label), theme))
+                                .child(label(
+                                    format!(
+                                        "可用 {} / {}",
+                                        format_bytes(d.avail),
+                                        format_bytes(d.total)
+                                    ),
+                                    theme,
+                                )),
+                        )
+                        .child(meter(
+                            ratio,
+                            if ratio > 0.85 {
+                                theme.warning
+                            } else {
+                                theme.accent
+                            },
                             theme,
-                        )),
-                )
-                .into_any_element();
+                        ))
+                        .child(
+                            row()
+                                .child(btn(
+                                    format!("local-{}", d.letter),
+                                    "本地扫描",
+                                    theme,
+                                    cx,
+                                    move |a, _| a.open_scope(scan.clone(), false),
+                                ))
+                                .child(primary(
+                                    btn(
+                                        format!("ai-{}", d.letter),
+                                        "✦ 扫描并诊断",
+                                        theme,
+                                        cx,
+                                        move |a, _| a.open_scope(diag.clone(), true),
+                                    ),
+                                    theme,
+                                )),
+                        ),
+                );
+            }
+            home = home.child(btn(
+                "start-folder",
+                "选择文件夹…",
+                theme,
+                cx,
+                |a, cx| a.choose_folder(cx),
+            ));
+            if let Some(last) = self.cleanup_history.first() {
+                home = home.child(btn(
+                    "last-clean",
+                    format!(
+                        "上次清理 · {} · 净释放 {} →",
+                        super::inspector::age(last.time),
+                        format_bytes(last.total_freed_bytes)
+                    ),
+                    theme,
+                    cx,
+                    |a, _| a.center(CleanupPage::History),
+                ));
+            }
+            return home.into_any_element();
         };
 
         match self.tab {
             MainTab::Treemap => {
+                use crate::app::explorer::Mode;
                 let canvas_el = treemap_canvas(TreemapRenderProps {
+                    paint: self.explorer.paint,
+                    collapsed: self.explorer.collapsed.clone(),
+                    growth: self.explorer.growth.clone(),
+                    marked: self
+                        .explorer
+                        .multi
+                        .iter()
+                        .copied()
+                        .chain(self.explorer.ai.iter().copied())
+                        .collect(),
+                    pending: self
+                        .cleanup_items
+                        .iter()
+                        .filter(|i| i.selected)
+                        .filter_map(|i| tree.find_node_by_path(std::path::Path::new(&i.path)))
+                        .collect(),
+                    protected: self.persisted.prefs.protected.clone(),
                     tree: tree.clone(),
                     vals: vals.clone(),
                     view_root: self.view_root,
@@ -215,38 +303,48 @@ impl SpaceCleanerApp {
                     .flex_1()
                     .min_h_0()
                     .size_full()
-                    .p(px(10.0))
+                    .px(px(9.))
+                    .pb(px(7.))
                     .bg(theme.window_bg)
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(px(theme.spacing))
+                    .child(self.explorer_tools(theme, cx))
                     .child(self.treemap_parent(theme, cx))
-                    .child(
-                        div()
-                            .id("treemap-container")
-                            .flex_1()
-                            .min_h_0()
-                            .size_full()
-                            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                                this.handle_canvas_move(ev, cx);
-                            }))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                                    this.handle_canvas_click(ev, cx);
-                                }),
-                            )
-                            .on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                                    this.handle_canvas_click(ev, cx);
-                                }),
-                            )
-                            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
-                                this.handle_canvas_scroll(ev, cx);
-                            }))
-                            .child(canvas_el),
-                    )
+                    .when(vals.size[self.view_root as usize] == 0, |el| {
+                        el.child(note("当前范围没有可显示的占用，请检查筛选条件。", theme))
+                    })
+                    .when(self.explorer.mode != Mode::List, |el| {
+                        el.child(
+                            div()
+                                .id("treemap-container")
+                                .flex_1()
+                                .min_h_0()
+                                .size_full()
+                                .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                                    this.handle_canvas_move(ev, cx);
+                                }))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                        this.handle_canvas_click(ev, cx);
+                                    }),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Right,
+                                    cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                                        this.handle_canvas_click(ev, cx);
+                                    }),
+                                )
+                                .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                                    this.handle_canvas_scroll(ev, cx);
+                                }))
+                                .child(canvas_el),
+                        )
+                    })
+                    .when(self.explorer.mode != Mode::Map, |el| {
+                        el.child(self.directory_list(theme, cx))
+                    })
                     .into_any_element()
             }
             MainTab::Ranking => self.ranking(theme, cx),
@@ -277,7 +375,7 @@ impl SpaceCleanerApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |a, e: &MouseDownEvent, _, cx| {
-                    a.select_node(id);
+                    a.pick(id, e.modifiers.control, e.modifiers.shift);
                     if e.click_count == 2 {
                         if dir {
                             a.locate_node(id)
@@ -315,7 +413,12 @@ impl SpaceCleanerApp {
                         .child(btn(format!("ask-{id}"), "问 AI", t, cx, move |a, _| {
                             a.analyze(id, true)
                         }))
-                        .child(self.queue_button(id, &path, t, cx)),
+                        .when(
+                            !self.blocked(&path)
+                                && check_hard_redline(&path).is_none()
+                                && (!dir || classify_path(&path).is_some()),
+                            |el| el.child(self.queue_button(id, &path, t, cx)),
+                        ),
                 )
             })
     }
@@ -442,11 +545,19 @@ impl SpaceCleanerApp {
             pane = pane.child(
                 row()
                     .child(note(
-                        format!(
-                            "正在比较 {}/{}",
-                            p.files_done.load(Relaxed),
-                            p.files_total.load(Relaxed)
-                        ),
+                        if p.comparing.load(Relaxed) {
+                            format!(
+                                "完整比较 {} / {}",
+                                format_bytes(p.bytes_done.load(Relaxed)),
+                                format_bytes(p.bytes_total.load(Relaxed))
+                            )
+                        } else {
+                            format!(
+                                "正在比较 {}/{}",
+                                p.files_done.load(Relaxed),
+                                p.files_total.load(Relaxed)
+                            )
+                        },
                         t,
                     ))
                     .child(btn("cancel-dupes", "停止查重", t, cx, |a, _| {
@@ -607,7 +718,20 @@ impl SpaceCleanerApp {
                 cx,
                 move |a, _| a.analyze(id, true),
             ));
-        if let Some(reason) = check_hard_redline(&path) {
+        if id != tree.root && !self.blocked(&path) {
+            let protect = path.clone();
+            let ignore = path.clone();
+            popup = popup
+                .child(btn("protect", "保护此路径", t, cx, move |a, _| {
+                    a.exclude_path(protect.clone(), true)
+                }))
+                .child(btn("ignore", "忽略清理建议", t, cx, move |a, _| {
+                    a.exclude_path(ignore.clone(), false)
+                }));
+        }
+        if self.blocked(&path) {
+            popup.child(note("已保护或忽略 · 设置中管理", t))
+        } else if let Some(reason) = check_hard_redline(&path) {
             popup.child(note(reason, t).text_color(t.danger))
         } else if id != tree.root && (!n.is_dir() || classify_path(&path).is_some()) {
             popup.child(self.queue_button(id, &path, t, cx))

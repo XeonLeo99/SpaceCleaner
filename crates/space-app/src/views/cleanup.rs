@@ -10,6 +10,33 @@ pub(super) fn action_label(action: CleanupActionKind) -> &'static str {
 }
 
 impl SpaceCleanerApp {
+    pub(crate) fn close_dialog(&self, t: AppleTheme, cx: &mut Context<Self>) -> Div {
+        overlay().child(
+            modal(t)
+                .max_w(px(430.))
+                .child(heading("文件操作正在进行", t))
+                .child(note(
+                    "安全停止会等待当前文件或命令处理完毕，再关闭窗口。",
+                    t,
+                ))
+                .child(
+                    row()
+                        .justify_end()
+                        .child(btn("wait", "继续等待", t, cx, |a, _| {
+                            a.close_pending = false
+                        }))
+                        .child(
+                            btn("stop-exit", "安全停止后退出", t, cx, |a, _| {
+                                a.quit_when_done = true;
+                                a.close_pending = false;
+                                a.cleanup_progress.cancel.store(true, Relaxed);
+                                a.set_notice("正在等待文件操作安全结束…");
+                            })
+                            .text_color(t.danger),
+                        ),
+                ),
+        )
+    }
     pub(super) fn render_cleanup_tab(&self, t: AppleTheme, cx: &mut Context<Self>) -> AnyElement {
         let selected = self.cleanup_items.iter().filter(|i| i.selected);
         let count = selected.clone().count();
@@ -32,8 +59,34 @@ impl SpaceCleanerApp {
         let locked = self.cleanup_busy || self.active_scan.is_some() || self.stale_tree;
         match self.cleanup_page {
             CleanupPage::History => {
+                if !self.interrupted.is_empty() {
+                    pane = pane.child(
+                        card(t)
+                            .child(heading("上次操作未正常结束", t))
+                            .child(note(
+                                "以下是原计划处理的项目。请重新扫描并核对备份，软件不会自动重试。",
+                                t,
+                            ))
+                            .children(self.interrupted.iter().map(|p| note(p.clone(), t)))
+                            .child(
+                                row()
+                                    .child(btn("check-backup", "查看备份", t, cx, |a, _| {
+                                        a.center(CleanupPage::Backups)
+                                    }))
+                                    .child(btn("acknowledge", "已核对", t, cx, |a, _| {
+                                        if !a.cleanup_busy {
+                                            a.interrupted.clear();
+                                            let _ = std::fs::remove_file(
+                                                space_core::elevation::app_data_dir()
+                                                    .join("operation.pending"),
+                                            );
+                                        }
+                                    })),
+                            ),
+                    );
+                }
                 if self.cleanup_history.is_empty() {
-                    pane = pane.child(note("本次会话还没有清理记录。", t));
+                    pane = pane.child(note("暂无清理记录。", t));
                 }
                 for report in &self.cleanup_history {
                     let ok = report.outcomes.iter().filter(|o| o.ok).count();
@@ -64,6 +117,23 @@ impl SpaceCleanerApp {
                             ),
                             t,
                         ));
+                    summary = summary.child(note(
+                        format!(
+                            "{} · {}",
+                            super::inspector::age(report.time),
+                            report
+                                .drive_deltas
+                                .iter()
+                                .map(|(l, d)| format!(
+                                    "{l}: {}{}",
+                                    if *d >= 0 { "+" } else { "−" },
+                                    format_bytes(d.unsigned_abs())
+                                ))
+                                .collect::<Vec<_>>()
+                                .join("  ")
+                        ),
+                        t,
+                    ));
                     if let Some(id) = &report.backup_id {
                         summary = summary.child(note(format!("已备份 · {id}"), t));
                     }
@@ -93,7 +163,26 @@ impl SpaceCleanerApp {
                                     ),
                                     t,
                                 ))
+                                .child(note(
+                                    format!(
+                                        "{} · 建议观察 {} 天",
+                                        super::inspector::age(b.created_secs),
+                                        b.observe_days
+                                    ),
+                                    t,
+                                ))
                                 .child(note(b.backup_dir.clone(), t))
+                                .child(btn(
+                                    format!("open-bk-{idx}"),
+                                    "打开位置",
+                                    t,
+                                    cx,
+                                    move |a, _| {
+                                        let _ = open_in_explorer(std::path::Path::new(
+                                            &a.backups[idx].backup_dir,
+                                        ));
+                                    },
+                                ))
                                 .when(!locked, |el| {
                                     el.child(row().children([true, false].into_iter().map(
                                         |restore| {
@@ -107,6 +196,7 @@ impl SpaceCleanerApp {
                                                 t,
                                                 cx,
                                                 move |a, _| {
+                                                    a.conflict = Default::default();
                                                     a.confirmation = Some(Confirmation::Backup {
                                                         manifest: a.backups[idx].clone(),
                                                         restore,
@@ -122,6 +212,42 @@ impl SpaceCleanerApp {
             }
             page => {
                 let pending = page == CleanupPage::Pending;
+                if pending {
+                    for (i, (scope, items)) in self.parked.iter().enumerate() {
+                        let path = scope.clone();
+                        let clear = scope.clone();
+                        pane = pane.child(
+                            card(t)
+                                .child(note(
+                                    format!("{} · {} 项待复核", scope.display(), items.len()),
+                                    t,
+                                ))
+                                .child(
+                                    row()
+                                        .child(btn(
+                                            format!("load-{i}"),
+                                            "重扫并复核",
+                                            t,
+                                            cx,
+                                            move |a, _| a.start_scan(path.clone()),
+                                        ))
+                                        .child(btn(
+                                            format!("drop-{i}"),
+                                            "移除清单",
+                                            t,
+                                            cx,
+                                            move |a, _| {
+                                                a.parked.remove(&clear);
+                                            },
+                                        )),
+                                ),
+                        );
+                    }
+                    if let Some(tree) = &self.tree {
+                        pane = pane
+                            .child(note(format!("本次仅处理：{}", tree.root_path.display()), t));
+                    }
+                }
                 if !pending {
                     let summary = if self.ai_only {
                         format!("本次 AI 低风险建议 · {} 项", self.ai_matches.len())
@@ -152,7 +278,7 @@ impl SpaceCleanerApp {
                 } else if self.cleanup_items.is_empty() || pending && count == 0 {
                     pane = pane.child(note(
                         if pending {
-                            "还没有加入待清理的项目"
+                            "当前扫描范围内暂无已选项目"
                         } else {
                             "未发现本地清理建议"
                         },
@@ -193,7 +319,10 @@ impl SpaceCleanerApp {
                     )));
                     for (idx, item) in rows {
                         let path = PathBuf::from(&item.path);
-                        let mut item_card = card(t)
+                        let mut item_card = column()
+                            .gap(px(t.spacing))
+                            .pb(px(t.spacing))
+                            .border_b_1()
                             .border_color(if item.selected { t.accent } else { t.border })
                             .child(
                                 row()
@@ -201,7 +330,12 @@ impl SpaceCleanerApp {
                                     .child(heading(item.title.clone(), t))
                                     .child(label(format_bytes(item.bytes), t)),
                             )
-                            .child(note(item.path.clone(), t))
+                            .child(
+                                label(item.path.clone(), t)
+                                    .text_ellipsis_middle()
+                                    .id(SharedString::from(format!("full-path-{idx}")))
+                                    .tooltip(tooltip(item.path.clone(), t)),
+                            )
                             .child(note(item.side_effect.clone(), t))
                             .child(
                                 note(
@@ -220,6 +354,14 @@ impl SpaceCleanerApp {
                             },
                         ));
                         if !locked {
+                            let p = PathBuf::from(&item.path);
+                            buttons = buttons.child(btn(
+                                format!("ignore-{idx}"),
+                                "忽略",
+                                t,
+                                cx,
+                                move |a, _| a.exclude_path(p.clone(), false),
+                            ));
                             buttons = buttons.child(
                                 btn(
                                     format!("select-{idx}"),
@@ -239,7 +381,12 @@ impl SpaceCleanerApp {
                         pane = pane.child(item_card);
                     }
                 }
-                if !pending && !locked && !self.low_only {
+                if !pending
+                    && !locked
+                    && !self.low_only
+                    && self.persisted.prefs.protected.is_empty()
+                    && self.duplicate_guards.is_empty()
+                {
                     let mut commands = card(t)
                         .child(heading("独立维护工具", t))
                         .child(note("按工具默认范围执行，不受当前目录和筛选限制。", t));
@@ -373,7 +520,20 @@ impl SpaceCleanerApp {
                         .map(|i| note(i.original_path.clone(), t)),
                 );
                 if *restore {
-                    "恢复这些备份？同名文件会被覆盖".into()
+                    use space_ai::cleaner::Conflict;
+                    let mut choices = row();
+                    for (title, policy) in [
+                        ("保留两个版本", Conflict::KeepBoth),
+                        ("跳过已有文件", Conflict::Skip),
+                        ("替换同名文件", Conflict::Replace),
+                    ] {
+                        choices = choices.child(
+                            btn(title, title, t, cx, move |a, _| a.conflict = policy)
+                                .when(policy == self.conflict, |el| primary(el, t)),
+                        );
+                    }
+                    body = body.child(heading("遇到同名文件时", t)).child(choices);
+                    "恢复这些备份？".into()
                 } else {
                     "永久删除这份备份？删除后无法回滚".into()
                 }

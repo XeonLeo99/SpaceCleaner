@@ -29,12 +29,14 @@ pub struct DuplicateGroup {
 
 impl DuplicateGroup {
     pub fn wasted_bytes(&self) -> u64 {
-        self.size.saturating_mul(self.nodes.len().saturating_sub(1) as u64)
+        self.size
+            .saturating_mul(self.nodes.len().saturating_sub(1) as u64)
     }
 }
 
 #[derive(Default)]
 pub struct DupProgress {
+    pub comparing: AtomicBool,
     pub files_total: AtomicU64,
     pub files_done: AtomicU64,
     pub bytes_total: AtomicU64,
@@ -50,7 +52,10 @@ pub fn collect_candidates(tree: &Tree, start: u32, min_bytes: u64) -> Vec<DupCan
         let n = &tree.nodes[id as usize];
         if n.is_dir() {
             stack.extend_from_slice(&n.children);
-        } else if n.kind == NodeKind::File && n.apparent >= min_bytes {
+        } else if n.kind == NodeKind::File
+            && n.apparent >= min_bytes
+            && n.flags & (crate::model::F_CLOUD_PLACEHOLDER | crate::model::F_REPARSE) == 0
+        {
             raw.push((id, n.apparent));
         }
     }
@@ -74,9 +79,7 @@ pub fn find_duplicates(
     candidates: Vec<DupCandidate>,
     progress: Arc<DupProgress>,
 ) -> Vec<DuplicateGroup> {
-    progress
-        .files_total
-        .store(candidates.len() as u64, Relaxed);
+    progress.files_total.store(candidates.len() as u64, Relaxed);
     progress
         .bytes_total
         .store(candidates.iter().map(|c| c.size).sum(), Relaxed);
@@ -101,10 +104,8 @@ pub fn find_duplicates(
     }
 
     // Stage 3: Full 128-bit content hash for files larger than HEAD_BYTES
-    let mut remaining: Vec<Vec<usize>> = head_groups
-        .into_values()
-        .filter(|g| g.len() > 1)
-        .collect();
+    let mut remaining: Vec<Vec<usize>> =
+        head_groups.into_values().filter(|g| g.len() > 1).collect();
     remaining.sort_by_key(|g| std::cmp::Reverse(candidates[g[0]].size));
 
     let still: u64 = remaining
@@ -115,6 +116,7 @@ pub fn find_duplicates(
     progress
         .bytes_total
         .store(progress.bytes_done.load(Relaxed) + still, Relaxed);
+    progress.comparing.store(true, Relaxed);
 
     let mut groups = Vec::new();
     let mut stream_buf = vec![0u8; 1 << 20];
@@ -169,11 +171,13 @@ fn hash_full(path: &PathBuf, progress: &DupProgress, buf: &mut [u8]) -> Option<u
             break;
         }
         h.update(&buf[..n]);
+        let before = read_total;
         read_total += n as u64;
+        progress.bytes_done.fetch_add(
+            read_total.saturating_sub(HEAD_BYTES as u64) - before.saturating_sub(HEAD_BYTES as u64),
+            Relaxed,
+        );
     }
-    progress
-        .bytes_done
-        .fetch_add(read_total.saturating_sub(HEAD_BYTES as u64), Relaxed);
     Some(h.digest128())
 }
 
@@ -198,9 +202,21 @@ mod tests {
         fs::write(&c, &diff).unwrap();
 
         let cands = vec![
-            DupCandidate { node: 1, path: a, size: 90_000 },
-            DupCandidate { node: 2, path: b, size: 90_000 },
-            DupCandidate { node: 3, path: c, size: 90_000 },
+            DupCandidate {
+                node: 1,
+                path: a,
+                size: 90_000,
+            },
+            DupCandidate {
+                node: 2,
+                path: b,
+                size: 90_000,
+            },
+            DupCandidate {
+                node: 3,
+                path: c,
+                size: 90_000,
+            },
         ];
         let groups = find_duplicates(cands, Arc::new(DupProgress::default()));
         let _ = fs::remove_dir_all(&dir);
