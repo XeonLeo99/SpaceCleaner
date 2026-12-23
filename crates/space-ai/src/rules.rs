@@ -31,7 +31,11 @@ struct PatternSpec {
 }
 
 const REDLINE_PATTERNS: &[(&str, &str)] = &[
-    ("\\windows\\winsxs", "Windows 组件存储（含大量硬链接，仅能通过官方 DISM 维护）"),
+    ("\\spacecleanerbackups\\", "清理备份，请从备份管理操作"),
+    (
+        "\\windows\\winsxs",
+        "Windows 组件存储（含大量硬链接，仅能通过官方 DISM 维护）",
+    ),
     ("\\windows\\system32", "Windows 系统核心目录"),
     ("\\windows\\syswow64", "Windows 32位系统兼容层"),
     ("\\windows\\installer", "已安装软件修复与卸载依赖库"),
@@ -41,7 +45,10 @@ const REDLINE_PATTERNS: &[(&str, &str)] = &[
     ("system volume information", "系统还原点与卷影副本"),
     ("\\driverstore\\", "Windows 现役驱动仓库"),
     ("$recycle.bin", "系统回收站元数据目录"),
-    ("package cache", "安装包修复缓存（删除将导致软件无法修复/卸载）"),
+    (
+        "package cache",
+        "安装包修复缓存（删除将导致软件无法修复/卸载）",
+    ),
     ("installercache", "安装器缓存（删除将影响卸载与修复）"),
     ("\\documents\\", "用户文档目录"),
     ("\\desktop\\", "用户桌面目录"),
@@ -51,7 +58,10 @@ const REDLINE_PATTERNS: &[(&str, &str)] = &[
     ("tencent files", "QQ 接收文件与聊天数据"),
     ("xwechat_files", "微信接收文件与聊天数据"),
     ("wechat files", "微信接收文件与聊天数据"),
-    ("jianyingpro user data", "剪映草稿与工程数据（绝不可手动删除）"),
+    (
+        "jianyingpro user data",
+        "剪映草稿与工程数据（绝不可手动删除）",
+    ),
     ("\\.ssh\\", "SSH 密钥与配置"),
     ("\\.gnupg\\", "GPG 密钥目录"),
     ("\\.aws\\", "云服务凭据配置"),
@@ -61,49 +71,49 @@ const REDLINE_PATTERNS: &[(&str, &str)] = &[
 const CLEANABLE_SPECS: &[PatternSpec] = &[
     // Tier 0: safe caches & diagnostic dumps
     PatternSpec {
-        needle: "\\livekernelreports",
+        needle: "\\livekernelreports\\",
         tier: RiskTier::Tier0Safe,
         title: "Windows 内核崩溃转储",
         side_effect: "仅移除历史蓝屏/卡死诊断快照，不影响系统运行",
         recommended_action: "直接删除或移入回收站",
     },
     PatternSpec {
-        needle: "\\minidump",
+        needle: "\\minidump\\",
         tier: RiskTier::Tier0Safe,
         title: "蓝屏小转储",
         side_effect: "仅移除历史诊断快照",
         recommended_action: "直接删除或移入回收站",
     },
     PatternSpec {
-        needle: "crashdumps",
+        needle: "\\crashdumps\\",
         tier: RiskTier::Tier0Safe,
         title: "应用程序崩溃转储",
         side_effect: "仅移除崩溃调试文件",
         recommended_action: "直接删除或移入回收站",
     },
     PatternSpec {
-        needle: "softwaredistribution\\download",
+        needle: "\\softwaredistribution\\download\\",
         tier: RiskTier::Tier0Safe,
         title: "Windows 更新下载缓存",
         side_effect: "删除已下载的更新安装包，必要时系统会自动重下",
         recommended_action: "清理目录内容（保留目录本身）",
     },
     PatternSpec {
-        needle: "\\pip\\cache",
+        needle: "\\pip\\cache\\",
         tier: RiskTier::Tier0Safe,
         title: "Python pip 缓存",
         side_effect: "下次安装 Python 包需重新下载",
         recommended_action: "优先运行 pip cache purge",
     },
     PatternSpec {
-        needle: "\\npm-cache",
+        needle: "\\npm-cache\\",
         tier: RiskTier::Tier0Safe,
         title: "npm 包缓存",
         side_effect: "下次安装依赖需重新拉取",
         recommended_action: "优先运行 npm cache clean --force",
     },
     PatternSpec {
-        needle: "\\electron\\cache",
+        needle: "\\electron\\cache\\",
         tier: RiskTier::Tier0Safe,
         title: "Electron 构建缓存",
         side_effect: "下次构建 Electron 应用时重新下载",
@@ -118,35 +128,35 @@ const CLEANABLE_SPECS: &[PatternSpec] = &[
     },
     // Tier 1: low risk with explicit side effects
     PatternSpec {
-        needle: "optguideondevicemodel",
+        needle: "\\optguideondevicemodel\\",
         tier: RiskTier::Tier1Caution,
         title: "Chrome 端侧 AI 模型",
         side_effect: "通常占 3~4GB；删除后若未在 chrome://flags 关闭 optimization-guide-on-device-model，Chrome 会自动重下",
         recommended_action: "关闭 Chrome 后清理并提示关闭对应 Flag",
     },
     PatternSpec {
-        needle: "$winreagent",
+        needle: "\\$winreagent\\",
         tier: RiskTier::Tier1Caution,
         title: "Windows 更新恢复暂存",
         side_effect: "仅建议在最近一次系统更新稳定运行超过 10 天后清理",
         recommended_action: "确认系统更新稳定后清理",
     },
     PatternSpec {
-        needle: "shadercache",
+        needle: "\\shadercache\\",
         tier: RiskTier::Tier1Caution,
         title: "GPU 着色器缓存",
         side_effect: "删除后首次启动游戏或图形软件会重新编译着色器，略有卡顿",
         recommended_action: "关闭相关应用后清理",
     },
     PatternSpec {
-        needle: "gpucache",
+        needle: "\\gpucache\\",
         tier: RiskTier::Tier1Caution,
         title: "浏览器/应用 GPU 缓存",
         side_effect: "自动重建，无数据丢失",
         recommended_action: "关闭宿主应用后清理",
     },
     PatternSpec {
-        needle: "code cache",
+        needle: "\\code cache\\",
         tier: RiskTier::Tier1Caution,
         title: "应用脚本代码缓存",
         side_effect: "首次启动略变慢，随后自动重建",
@@ -154,28 +164,28 @@ const CLEANABLE_SPECS: &[PatternSpec] = &[
     },
     // Tier 2: requires explicit user decision
     PatternSpec {
-        needle: "\\.gradle\\caches",
+        needle: "\\.gradle\\caches\\",
         tier: RiskTier::Tier2Confirm,
         title: "Gradle 构建缓存",
         side_effect: "下次编译 Java/Android 项目需重新下载依赖",
         recommended_action: "确认无 Gradle 守护进程后清理",
     },
     PatternSpec {
-        needle: "\\.cargo\\registry",
+        needle: "\\.cargo\\registry\\",
         tier: RiskTier::Tier2Confirm,
         title: "Cargo Crate 缓存",
         side_effect: "下次编译 Rust 项目需重新拉取 crate",
         recommended_action: "用户确认后清理",
     },
     PatternSpec {
-        needle: "\\.nuget\\packages",
+        needle: "\\.nuget\\packages\\",
         tier: RiskTier::Tier2Confirm,
         title: "NuGet 包缓存",
         side_effect: "下次还原 .NET 项目需重新下载",
         recommended_action: "用户确认后清理",
     },
     PatternSpec {
-        needle: "\\ms-playwright",
+        needle: "\\ms-playwright\\",
         tier: RiskTier::Tier2Confirm,
         title: "Playwright 测试浏览器内核",
         side_effect: "可随时通过 npx playwright install 重新安装",
@@ -225,7 +235,14 @@ pub fn classify_path(path: &Path) -> Option<RuleMatch> {
         format!("{norm}\\")
     };
     for spec in CLEANABLE_SPECS {
-        if norm.contains(spec.needle) || with_slash.contains(spec.needle) {
+        if with_slash.contains(spec.needle) {
+            // A user project named Temp is not a Windows temporary directory.
+            if spec.needle == "\\temp\\"
+                && !with_slash.contains("\\appdata\\local\\temp\\")
+                && !with_slash.contains("\\windows\\temp\\")
+            {
+                continue;
+            }
             return Some(RuleMatch {
                 tier: spec.tier,
                 title: spec.title,
@@ -348,9 +365,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn similar_names_do_not_authorize_cleanup() {
+        for path in [
+            r"D:\work\Temp\project",
+            r"D:\work\CrashDumpsArchive",
+            r"C:\npm-cache-old",
+            r"C:\MyMinidump",
+        ] {
+            assert!(classify_path(Path::new(path)).is_none());
+        }
+        assert!(
+            check_hard_redline(Path::new(r"D:\SpaceCleanerBackups\backup_1\CrashDumps")).is_some()
+        );
+    }
+
+    #[test]
     fn redlines_are_never_classified_as_cleanable() {
         assert_eq!(
-            classify_path(Path::new(r"C:\Windows\WinSxS\Temp")).unwrap().tier,
+            classify_path(Path::new(r"C:\Windows\WinSxS\Temp"))
+                .unwrap()
+                .tier,
             RiskTier::Redline
         );
         assert_eq!(
@@ -411,7 +445,10 @@ mod tests {
             vec![
                 mk_dir(
                     "AppA",
-                    vec![mk_dir("Assets", vec![mk_file("video.bin", 50 * 1024 * 1024)])],
+                    vec![mk_dir(
+                        "Assets",
+                        vec![mk_file("video.bin", 50 * 1024 * 1024)],
+                    )],
                 ),
                 mk_dir(
                     "AppB",
@@ -419,10 +456,7 @@ mod tests {
                         "AppData",
                         vec![mk_dir(
                             "Local",
-                            vec![mk_dir(
-                                "Temp",
-                                vec![mk_file("b.tmp", 60 * 1024 * 1024)],
-                            )],
+                            vec![mk_dir("Temp", vec![mk_file("b.tmp", 60 * 1024 * 1024)])],
                         )],
                     )],
                 ),

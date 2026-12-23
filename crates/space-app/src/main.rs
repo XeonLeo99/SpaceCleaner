@@ -16,6 +16,7 @@ fn main() {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(size(px(780.), px(490.))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("SpaceCleaner".into()),
                     ..Default::default()
@@ -23,7 +24,11 @@ fn main() {
                 focus: true,
                 ..Default::default()
             },
-            |_, cx| cx.new(SpaceCleanerApp::new),
+            |window, cx| {
+                let app=cx.new(SpaceCleanerApp::new);
+                window.focus(&app.read(cx).focus_handle.clone(),cx);
+                app
+            },
         )
         .detach_and_log_err(cx);
         cx.on_window_closed(|cx, _window_id| {

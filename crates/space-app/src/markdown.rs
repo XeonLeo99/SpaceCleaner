@@ -83,7 +83,7 @@ pub fn render_markdown(raw: &str, theme: AppleTheme, content_width: f32) -> AnyE
 
         // GFM Markdown pipe table
         if let Some((table, next_idx)) = try_parse_table(&lines, i) {
-            blocks.push(render_table_card(&table, theme));
+            blocks.push(render_table_card(&table, theme, content_width));
             i = next_idx;
             continue;
         }
@@ -292,8 +292,37 @@ fn render_code_block(lang: &str, code_text: &str, theme: AppleTheme) -> AnyEleme
     .into_any_element()
 }
 
-fn render_table_card(table: &ParsedTable, theme: AppleTheme) -> AnyElement {
+fn render_table_card(table: &ParsedTable, theme: AppleTheme, width: f32) -> AnyElement {
     let col_count = table.headers.len().max(1);
+    if width / (col_count as f32) < 96. {
+        return div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .children(table.rows.iter().map(|row| {
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .p(px(7.))
+                    .bg(theme.card_muted)
+                    .rounded(px(7.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.))
+                    .children(table.headers.iter().zip(row).map(|(h, value)| {
+                        div()
+                            .text_xs()
+                            .text_color(theme.text_secondary)
+                            .child(render_inline(
+                                &format!("**{}**：{}", clean_cell_text(h), clean_cell_text(value)),
+                                theme,
+                            ))
+                    }))
+            }))
+            .into_any_element();
+    }
     let header_row = div()
         .w_full()
         .bg(theme.card_muted)
@@ -419,13 +448,7 @@ fn render_chart_card(chart: &ParsedChart, theme: AppleTheme, bar_max_w: f32) -> 
                         .h(px(6.0))
                         .rounded(px(999.0))
                         .bg(theme.card_bg)
-                        .child(
-                            div()
-                                .h_full()
-                                .w(px(fill_w))
-                                .rounded(px(999.0))
-                                .bg(color),
-                        ),
+                        .child(div().h_full().w(px(fill_w)).rounded(px(999.0)).bg(color)),
                 ),
         );
     }
@@ -460,9 +483,7 @@ fn is_table_separator(line: &str) -> bool {
     }
     cells.iter().all(|c| {
         let t = c.trim();
-        !t.is_empty()
-            && t.chars().all(|ch| ch == '-' || ch == ':' || ch == ' ')
-            && t.contains('-')
+        !t.is_empty() && t.chars().all(|ch| ch == '-' || ch == ':' || ch == ' ') && t.contains('-')
     })
 }
 
@@ -516,7 +537,11 @@ fn try_parse_table(lines: &[&str], start: usize) -> Option<(ParsedTable, usize)>
 }
 
 fn parse_fenced_chart(lang: &str, code_lines: &[&str]) -> Option<ParsedChart> {
-    if lang == "mermaid" || code_lines.first().map(|l| l.trim().starts_with("pie")).unwrap_or(false)
+    if lang == "mermaid"
+        || code_lines
+            .first()
+            .map(|l| l.trim().starts_with("pie"))
+            .unwrap_or(false)
     {
         if let Some(pie) = parse_mermaid_pie(code_lines) {
             return Some(pie);
@@ -683,7 +708,10 @@ fn parse_mermaid_xychart(lines: &[&str]) -> Option<ParsedChart> {
 }
 
 fn is_bar_glyph(ch: char) -> bool {
-    matches!(ch, '█' | '▓' | '▒' | '░' | '▆' | '▇' | '▅' | '▄' | '▃' | '▂' | '▁' | '■' | '□')
+    matches!(
+        ch,
+        '█' | '▓' | '▒' | '░' | '▆' | '▇' | '▅' | '▄' | '▃' | '▂' | '▁' | '■' | '□'
+    )
 }
 
 fn is_filled_bar_glyph(ch: char) -> bool {
@@ -833,11 +861,7 @@ fn strip_trailing_suggestions_json(raw: &str) -> String {
         let tail = &raw[idx..];
         if tail.contains("\"suggestions\"") {
             let before = raw[..idx].trim_end();
-            if !before.is_empty() {
-                return format!(
-                    "{before}\n\n> 结构化清理建议已同步至下方「快捷清理操作」与「安全清理」标签页（红线路径已强制拦截）。"
-                );
-            }
+            return before.to_owned();
         }
     }
     raw.to_string()

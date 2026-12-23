@@ -14,6 +14,14 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+
+#[derive(Default)]
+pub struct CleanupProgress {
+    pub done: AtomicUsize,
+    pub total: AtomicUsize,
+    pub cancel: AtomicBool,
+}
 
 const BACKUP_DIR_NAME: &str = "SpaceCleanerBackups";
 const OBSERVE_DAYS: u32 = 7;
@@ -40,6 +48,7 @@ impl OfficialCmd {
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum CleanupActionKind {
     RecycleBin,
+    RecycleContents,
     BackupAndClean,
     Official(OfficialCmd),
 }
@@ -50,6 +59,39 @@ pub struct CleanupJobItem {
     pub title: String,
     pub estimated_bytes: u64,
     pub action: CleanupActionKind,
+    /// Missing only for explicitly requested, standalone maintenance commands.
+    pub scanned: Option<ScannedTarget>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ScannedTarget {
+    pub is_dir: bool,
+    pub modified: i64,
+    pub len: u64,
+}
+
+impl CleanupJobItem {
+    fn recheck(&self) -> Result<()> {
+        let Some(expected) = self.scanned else {
+            if matches!(self.action, CleanupActionKind::Official(_)) && self.path.parent().is_none()
+            {
+                return Ok(());
+            }
+            bail!("没有有效的扫描记录");
+        };
+        let meta = fs::symlink_metadata(&self.path)?;
+        let changed = meta
+            .modified()?
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs() as i64;
+        if expected.is_dir != meta.is_dir()
+            || (!meta.is_dir() && expected.len != meta.len())
+            || (expected.modified > 0 && expected.modified != changed)
+        {
+            bail!("目标自扫描后已发生变化，请重新扫描");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -72,6 +114,8 @@ pub struct BackupManifest {
 
 #[derive(Clone, Debug)]
 pub struct CleanupItemOutcome {
+    pub action: CleanupActionKind,
+    pub estimated_bytes: u64,
     pub path: String,
     pub title: String,
     pub ok: bool,
@@ -145,6 +189,9 @@ pub fn detect_running_blockers() -> Vec<String> {
 }
 
 pub fn validate_cleanup_target(path: &Path) -> Result<PathBuf> {
+    if !path.is_absolute() || path.parent().is_none() || path.file_name().is_none() {
+        bail!("不能清理根目录或相对路径");
+    }
     if let Some(reason) = check_hard_redline(path) {
         bail!("触发安全红线拦截：{reason}");
     }
@@ -152,7 +199,8 @@ pub fn validate_cleanup_target(path: &Path) -> Result<PathBuf> {
         bail!("目标不存在：{}", path.display());
     }
     // Canonicalize to catch junctions/symlinks redirecting into redline directories.
-    if let Ok(canon) = fs::canonicalize(path) {
+    {
+        let canon = fs::canonicalize(path)?;
         let stripped = canon
             .to_string_lossy()
             .trim_start_matches(r"\\?\")
@@ -160,22 +208,64 @@ pub fn validate_cleanup_target(path: &Path) -> Result<PathBuf> {
         if let Some(reason) = check_hard_redline(Path::new(&stripped)) {
             bail!("目标解析后指向安全红线目录：{reason}");
         }
+        #[cfg(windows)]
+        if !stripped.eq_ignore_ascii_case(&path.to_string_lossy().replace('/', "\\")) {
+            bail!("目标路径已改变或经过链接，已跳过");
+        }
     }
     Ok(path.to_path_buf())
+}
+
+// A parent must not be usable to bypass protection of a descendant.
+fn check_subtree(path: &Path) -> Result<()> {
+    let mut stack = vec![path.to_owned()];
+    while let Some(p) = stack.pop() {
+        if let Some(reason) = check_hard_redline(&p) {
+            bail!("包含受保护项目：{reason}");
+        }
+        let meta = fs::symlink_metadata(&p)?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 {
+                bail!("包含重解析点，已跳过");
+            }
+        }
+        if meta.is_symlink() {
+            bail!("包含符号链接，已跳过");
+        }
+        if meta.is_dir() {
+            for e in fs::read_dir(p)? {
+                stack.push(e?.path());
+            }
+        }
+    }
+    Ok(())
 }
 
 pub fn find_backup_root(avoid_drive: Option<char>, min_bytes: u64) -> Option<PathBuf> {
     let drives = list_windows_drives();
     let best = drives
         .iter()
-        .filter(|d| Some(d.letter.to_ascii_uppercase()) != avoid_drive.map(|c| c.to_ascii_uppercase()))
+        .filter(|d| {
+            Some(d.letter.to_ascii_uppercase()) != avoid_drive.map(|c| c.to_ascii_uppercase())
+        })
         .filter(|d| d.avail >= min_bytes)
         .max_by_key(|d| d.avail)
-        .or_else(|| drives.iter().filter(|d| d.avail >= min_bytes).max_by_key(|d| d.avail))?;
+        .or_else(|| {
+            drives
+                .iter()
+                .filter(|d| d.avail >= min_bytes)
+                .max_by_key(|d| d.avail)
+        })?;
     Some(best.root.join(BACKUP_DIR_NAME))
 }
 
-pub fn execute_cleanup_batch(items: &[CleanupJobItem]) -> CleanupBatchReport {
+pub fn execute_cleanup_batch(
+    items: &[CleanupJobItem],
+    progress: &CleanupProgress,
+) -> CleanupBatchReport {
+    progress.total.store(items.len(), Relaxed);
     let running_blockers = detect_running_blockers();
     let mut outcomes = Vec::with_capacity(items.len());
     let mut total_freed_bytes = 0u64;
@@ -183,55 +273,99 @@ pub fn execute_cleanup_batch(items: &[CleanupJobItem]) -> CleanupBatchReport {
 
     for item in items {
         let vol_root = volume_root_of(&item.path);
-        let free_before = vol_root.as_deref().and_then(query_fs_space).map(|s| s.avail);
+        let free_before = vol_root
+            .as_deref()
+            .and_then(query_fs_space)
+            .map(|s| s.avail);
 
-        let res: Result<String> = match item.action {
-            CleanupActionKind::Official(cmd) => run_official_cmd(cmd),
-            CleanupActionKind::RecycleBin => (|| {
-                let valid = validate_cleanup_target(&item.path)?;
-                move_to_recycle_bin(&valid)?;
-                Ok("已安全移入回收站".to_string())
-            })(),
-            CleanupActionKind::BackupAndClean => (|| {
-                let valid = validate_cleanup_target(&item.path)?;
-                let drive_char = valid.to_string_lossy().chars().next();
-                let need = item.estimated_bytes.saturating_add(512 * 1024 * 1024);
-                let manifest = match backup_manifest.as_mut() {
-                    Some(m) => m,
-                    None => {
-                        let root = find_backup_root(drive_char, need).ok_or_else(|| {
-                            anyhow::anyhow!("未找到足够空间的备份盘，已中止清理以保障安全")
-                        })?;
-                        let id = format!("backup_{}", now_unix_secs());
-                        let dir = root.join(&id);
-                        fs::create_dir_all(&dir)?;
-                        backup_manifest = Some(BackupManifest {
-                            id,
-                            created_secs: now_unix_secs(),
-                            observe_days: OBSERVE_DAYS,
-                            backup_dir: dir.to_string_lossy().into_owned(),
-                            total_bytes: 0,
-                            items: Vec::new(),
-                        });
-                        backup_manifest.as_mut().unwrap()
+        let res: Result<String> = if progress.cancel.load(Relaxed) {
+            Err(anyhow::anyhow!("已停止，未执行"))
+        } else if let Err(e) = item.recheck() {
+            Err(e)
+        } else {
+            match item.action {
+                CleanupActionKind::Official(cmd) => run_official_cmd(cmd, &item.path),
+                CleanupActionKind::RecycleBin => (|| {
+                    safe_recycle_path(&item.path)?;
+                    Ok("已安全移入回收站".to_string())
+                })(),
+                CleanupActionKind::RecycleContents => (|| {
+                    let dir = validate_cleanup_target(&item.path)?;
+                    let mut skipped = 0;
+                    for entry in fs::read_dir(dir)? {
+                        if progress.cancel.load(Relaxed) {
+                            bail!("已停止，部分内容可能已移入回收站");
+                        }
+                        if let Ok(entry) = entry
+                            && safe_recycle_path(&entry.path()).is_ok()
+                        {
+                            continue;
+                        }
+                        skipped += 1;
                     }
-                };
-                let b_item = backup_single_path(&valid, Path::new(&manifest.backup_dir))?;
-                manifest.total_bytes = manifest.total_bytes.saturating_add(b_item.size_bytes);
-                manifest.items.push(b_item);
-                write_manifest(manifest)?;
+                    if skipped > 0 {
+                        bail!("部分完成，跳过 {skipped} 个占用、受保护或不可访问的项目");
+                    }
+                    Ok("内容已移入回收站，保留目录".into())
+                })(),
+                CleanupActionKind::BackupAndClean => (|| {
+                    let valid = validate_cleanup_target(&item.path)?;
+                    check_subtree(&valid)?;
+                    let drive_char = valid.to_string_lossy().chars().next();
+                    let need = item.estimated_bytes.saturating_add(512 * 1024 * 1024);
+                    let manifest = match backup_manifest.as_mut() {
+                        Some(m) => m,
+                        None => {
+                            let root = find_backup_root(drive_char, need).ok_or_else(|| {
+                                anyhow::anyhow!("未找到足够空间的备份盘，已中止清理以保障安全")
+                            })?;
+                            let id = format!(
+                                "backup_{}",
+                                std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)?
+                                    .as_nanos()
+                            );
+                            let dir = root.join(&id);
+                            fs::create_dir_all(&dir)?;
+                            backup_manifest = Some(BackupManifest {
+                                id,
+                                created_secs: now_unix_secs(),
+                                observe_days: OBSERVE_DAYS,
+                                backup_dir: dir.to_string_lossy().into_owned(),
+                                total_bytes: 0,
+                                items: Vec::new(),
+                            });
+                            backup_manifest.as_mut().unwrap()
+                        }
+                    };
+                    let b_item = backup_single_path(
+                        &valid,
+                        &Path::new(&manifest.backup_dir).join(manifest.items.len().to_string()),
+                    )?;
+                    manifest.total_bytes = manifest.total_bytes.saturating_add(b_item.size_bytes);
+                    manifest.items.push(b_item);
+                    write_manifest(manifest)?;
 
-                // Clean contents while preserving directory shell (skipping locked files).
-                let skipped = clean_path_contents(&valid)?;
-                if skipped > 0 {
-                    Ok(format!("已备份并清理（跳过 {skipped} 个占用文件）"))
-                } else {
-                    Ok("已备份并安全清理".to_string())
-                }
-            })(),
+                    // Clean contents while preserving directory shell (skipping locked files).
+                    if progress.cancel.load(Relaxed) {
+                        bail!("已备份，按要求停止清理");
+                    }
+                    item.recheck()?;
+                    let skipped = clean_path_contents(&valid)?;
+                    if skipped > 0 {
+                        bail!("已备份，部分完成（跳过 {skipped} 个占用项目）")
+                    } else {
+                        Ok("已备份并安全清理".to_string())
+                    }
+                })(),
+            }
         };
+        progress.done.fetch_add(1, Relaxed);
 
-        let free_after = vol_root.as_deref().and_then(query_fs_space).map(|s| s.avail);
+        let free_after = vol_root
+            .as_deref()
+            .and_then(query_fs_space)
+            .map(|s| s.avail);
         let freed = match (free_before, free_after) {
             (Some(b), Some(a)) => a.saturating_sub(b),
             _ => 0,
@@ -240,6 +374,8 @@ pub fn execute_cleanup_batch(items: &[CleanupJobItem]) -> CleanupBatchReport {
 
         match res {
             Ok(msg) => outcomes.push(CleanupItemOutcome {
+                action: item.action,
+                estimated_bytes: item.estimated_bytes,
                 path: item.path.to_string_lossy().into_owned(),
                 title: item.title.clone(),
                 ok: true,
@@ -247,6 +383,8 @@ pub fn execute_cleanup_batch(items: &[CleanupJobItem]) -> CleanupBatchReport {
                 freed_bytes: freed,
             }),
             Err(e) => outcomes.push(CleanupItemOutcome {
+                action: item.action,
+                estimated_bytes: item.estimated_bytes,
                 path: item.path.to_string_lossy().into_owned(),
                 title: item.title.clone(),
                 ok: false,
@@ -369,7 +507,18 @@ pub fn list_backups() -> Vec<BackupManifest> {
         for ent in rd.flatten() {
             let mf = ent.path().join("manifest.json");
             if let Ok(raw) = fs::read_to_string(mf) {
-                if let Ok(parsed) = serde_json::from_str::<BackupManifest>(&raw) {
+                if let Ok(parsed) = serde_json::from_str::<BackupManifest>(&raw)
+                    && Path::new(&parsed.backup_dir) == ent.path()
+                    && parsed.id.starts_with("backup_")
+                    && ent.file_name() == std::ffi::OsStr::new(&parsed.id)
+                    && parsed.items.iter().all(|i| {
+                        Path::new(&i.backup_path).starts_with(ent.path())
+                            && !Path::new(&i.backup_path)
+                                .components()
+                                .any(|c| c == std::path::Component::ParentDir)
+                            && check_hard_redline(Path::new(&i.original_path)).is_none()
+                    })
+                {
                     out.push(parsed);
                 }
             }
@@ -408,10 +557,27 @@ pub fn delete_backup(manifest: &BackupManifest) -> Result<()> {
     Ok(())
 }
 
-fn run_official_cmd(cmd: OfficialCmd) -> Result<String> {
+fn run_official_cmd(cmd: OfficialCmd, scope: &Path) -> Result<String> {
+    // A scoped suggestion must not silently clean another drive or another user's cache.
+    if scope.parent().is_some() {
+        let expected = validate_cleanup_target(scope)?;
+        check_subtree(&expected)?;
+        let result = match cmd {
+            OfficialCmd::PipCachePurge => Command::new("pip").args(["cache", "dir"]).output()?,
+            OfficialCmd::NpmCacheClean => Command::new("npm.cmd")
+                .args(["config", "get", "cache"])
+                .output()?,
+            _ => bail!("系统维护命令不能用作目录清理"),
+        };
+        let configured = std::str::from_utf8(&result.stdout)?.trim();
+        if !result.status.success() || !configured.eq_ignore_ascii_case(&expected.to_string_lossy())
+        {
+            bail!("工具默认缓存与所选目录不一致，已跳过");
+        }
+    }
     let output = match cmd {
         OfficialCmd::PipCachePurge => Command::new("pip").args(["cache", "purge"]).output()?,
-        OfficialCmd::NpmCacheClean => Command::new("npm")
+        OfficialCmd::NpmCacheClean => Command::new("npm.cmd")
             .args(["cache", "clean", "--force"])
             .output()?,
         OfficialCmd::DismComponentCleanup => Command::new("dism.exe")
@@ -440,6 +606,7 @@ fn run_official_cmd(cmd: OfficialCmd) -> Result<String> {
 /// Validates hard redlines + canonical path escape, then moves a single file/dir to Windows Recycle Bin.
 pub fn safe_recycle_path(path: &Path) -> Result<()> {
     let valid = validate_cleanup_target(path)?;
+    check_subtree(&valid)?;
     move_to_recycle_bin(&valid)
 }
 
@@ -487,6 +654,25 @@ mod tests {
     fn redline_path_is_always_rejected_by_cleaner() {
         assert!(validate_cleanup_target(Path::new(r"C:\Windows\System32")).is_err());
         assert!(validate_cleanup_target(Path::new(r"C:\Temp\..\Windows\WinSxS")).is_err());
+    }
+
+    #[test]
+    fn changed_file_is_rejected_before_touching_it() {
+        let path = std::env::temp_dir().join(format!("space-changed-{}.tmp", std::process::id()));
+        fs::write(&path, b"replacement").unwrap();
+        let job = CleanupJobItem {
+            path: path.clone(),
+            title: "test".into(),
+            action: CleanupActionKind::RecycleBin,
+            estimated_bytes: 1,
+            scanned: Some(ScannedTarget {
+                len: 1,
+                is_dir: false,
+                modified: 0,
+            }),
+        };
+        assert!(job.recheck().is_err());
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

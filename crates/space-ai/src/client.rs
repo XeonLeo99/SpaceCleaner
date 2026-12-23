@@ -57,7 +57,9 @@ const SYSTEM_PROMPT_DIAGNOSE: &str = r#"你是 SpaceCleaner 的 Windows 磁盘�
 请遵守以下铁律：
 1. 绝对不要建议删除任何系统核心目录（WinSxS、System32、SysWOW64、Windows\Installer、DriverStore、Package Cache）、用户个人数据（Documents/Desktop/Pictures/Videos/OneDrive、微信/QQ 聊天记录、剪映草稿）或凭据目录（.ssh/.gnupg）。
 2. 不确定用途的文件一律保守，提示用户核实。
-3. 请先用简洁中文总结指定磁盘/目录的空间大头和近期暴涨原因；如需展示占比或对比，请使用标准 Markdown 表格（`| 项 | 大小 | 建议 |`）或 `mermaid` `pie` 图（勿使用原始 HTML/SVG）。然后在回复末尾输出一个 ```json 代码块，格式如下：
+3. 请先用简洁中文总结指定磁盘/目录的空间大头和近期暴涨原因；如需展示占比或对比，请使用标准 Markdown 表格（`| 项 | 大小 | 建议 |`）或 `mermaid` `pie` 图（勿使用原始 HTML/SVG）。"#;
+
+const SUGGESTIONS_SCHEMA: &str = r#"只建议输入中列出的具体项目。在回复末尾输出一个 JSON 代码块：
 ```json
 {
   "suggestions": [
@@ -76,7 +78,8 @@ const SYSTEM_PROMPT_DIAGNOSE: &str = r#"你是 SpaceCleaner 的 Windows 磁盘�
 const SYSTEM_PROMPT_NODE: &str = r#"你是 SpaceCleaner 的 Windows 磁盘专家。请用简洁中文回答关于指定文件/目录的 3 个问题：
 1. 它是什么软件或系统组件产生的；
 2. 为什么占用这么多空间；
-3. 能否安全清理、删除后有何副作用、最推荐的清理方式是什么（若涉及重要数据或系统红线请明确警告不可删）。"#;
+3. 能否安全清理、删除后有何副作用、最推荐的清理方式是什么（若涉及重要数据或系统红线请明确警告不可删）。
+最后按指定格式给出清理建议。仅允许引用输入中真实出现的完整路径；分析目录时只推荐具体子项，不得推荐整个分析目录。不确定时返回空 suggestions。"#;
 
 pub fn diagnose_disk(
     provider: &ProviderConfig,
@@ -87,7 +90,8 @@ pub fn diagnose_disk(
         "以下是当前 Windows 磁盘扫描摘要（包含规则初筛、Top目录、Top巨型单文件与近期增长目录），请给出安全清理方案：\n{}",
         summary.to_compact_json()
     );
-    let (text, usage) = call_llm(provider, api_key, SYSTEM_PROMPT_DIAGNOSE, &user_msg)?;
+    let prompt = format!("{SYSTEM_PROMPT_DIAGNOSE}\n{SUGGESTIONS_SCHEMA}");
+    let (text, usage) = call_llm(provider, api_key, &prompt, &user_msg)?;
     let (suggestions, blocked_redline_count) = parse_and_sanitize_suggestions(&text);
     Ok(AiAnalysisResult {
         summary_markdown: text,
@@ -106,11 +110,13 @@ pub fn ask_about_node(
         "请分析这个 Windows 路径：\n{}",
         serde_json::to_string(node_ctx).unwrap_or_default()
     );
-    let (text, usage) = call_llm(provider, api_key, SYSTEM_PROMPT_NODE, &user_msg)?;
+    let prompt = format!("{SYSTEM_PROMPT_NODE}\n{SUGGESTIONS_SCHEMA}");
+    let (text, usage) = call_llm(provider, api_key, &prompt, &user_msg)?;
+    let (suggestions, blocked_redline_count) = parse_and_sanitize_suggestions(&text);
     Ok(AiAnalysisResult {
         summary_markdown: text,
-        suggestions: Vec::new(),
-        blocked_redline_count: 0,
+        suggestions,
+        blocked_redline_count,
         usage,
     })
 }
@@ -310,8 +316,7 @@ fn call_llm(
         user_prompt,
         provider.reasoning_effort,
     );
-    let (mut status, mut body_str) =
-        send_protocol_request(&agent, provider, &base, key, &payload)?;
+    let (mut status, mut body_str) = send_protocol_request(&agent, provider, &base, key, &payload)?;
 
     // Graceful fallback: if a model rejects reasoning/thinking parameters with 400/422,
     // retry once automatically with ReasoningEffort::Auto (no reasoning parameter).
@@ -394,7 +399,10 @@ fn extract_text_and_usage(protocol: AiProtocol, v: &Value) -> (String, TokenUsag
             let cache_read = u["input_tokens_details"]["cached_tokens"]
                 .as_u64()
                 .unwrap_or(0);
-            let input = u["input_tokens"].as_u64().unwrap_or(0).saturating_sub(cache_read);
+            let input = u["input_tokens"]
+                .as_u64()
+                .unwrap_or(0)
+                .saturating_sub(cache_read);
             let output = u["output_tokens"].as_u64().unwrap_or(0);
             (
                 text,
@@ -510,8 +518,8 @@ pub fn fetch_remote_models(provider: &ProviderConfig, api_key: &str) -> Result<V
         );
     }
 
-    let v: Value = serde_json::from_str(&body)
-        .map_err(|e| anyhow::anyhow!("解析模型列表 JSON 失败: {e}"))?;
+    let v: Value =
+        serde_json::from_str(&body).map_err(|e| anyhow::anyhow!("解析模型列表 JSON 失败: {e}"))?;
 
     let mut models = Vec::new();
     if let Some(arr) = v["data"].as_array() {
@@ -569,7 +577,10 @@ pub fn query_remote_balance(
         let status = resp.status().as_u16();
         let body = resp.body_mut().read_to_string()?;
         if !(200..300).contains(&status) {
-            bail!("查询 DeepSeek 余额失败 (HTTP {status}): {}", sanitize_error_text(&body, key));
+            bail!(
+                "查询 DeepSeek 余额失败 (HTTP {status}): {}",
+                sanitize_error_text(&body, key)
+            );
         }
         let v: Value = serde_json::from_str(&body)?;
         let rem = v["balance_infos"][0]["total_balance"]
@@ -667,13 +678,16 @@ pub fn parse_and_sanitize_suggestions(markdown: &str) -> (Vec<AiSuggestion>, usi
         clean.push(AiSuggestion {
             path: path.to_string(),
             tier,
-            title: item["title"].as_str().unwrap_or("AI 建议清理项").to_string(),
+            title: item["title"]
+                .as_str()
+                .unwrap_or("AI 建议清理项")
+                .to_string(),
             reason: item["reason"].as_str().unwrap_or("").to_string(),
             side_effect: item["side_effect"]
                 .as_str()
                 .unwrap_or("清理前请确认无需保留")
                 .to_string(),
-            action: item["action"].as_str().unwrap_or("backup_clean").to_string(),
+            action: item["action"].as_str().unwrap_or("manual").to_string(),
         });
     }
     (clean, blocked)
@@ -740,6 +754,9 @@ mod tests {
 
         cfg.protocol = AiProtocol::Gemini;
         let p_gem = build_request_payload(&cfg, "sys", "usr", ReasoningEffort::Off);
-        assert_eq!(p_gem["generationConfig"]["thinkingConfig"]["thinkingBudget"], 0);
+        assert_eq!(
+            p_gem["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            0
+        );
     }
 }

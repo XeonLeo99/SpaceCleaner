@@ -19,6 +19,10 @@ pub struct PersistedConfig {
     pub encrypted_api_key: String,
     pub spent_total: f64,
     pub recent_records: Vec<RequestRecord>,
+    #[serde(default)]
+    pub panel_widths: Option<(f32, f32)>,
+    #[serde(default)]
+    pub recent_paths: Vec<PathBuf>,
 }
 
 impl Default for PersistedConfig {
@@ -31,6 +35,8 @@ impl Default for PersistedConfig {
             encrypted_api_key: String::new(),
             spent_total: 0.0,
             recent_records: Vec::new(),
+            panel_widths: None,
+            recent_paths: Vec::new(),
         }
     }
 }

@@ -1,0 +1,668 @@
+use super::*;
+
+pub(crate) struct Ranking {
+    key: (u64, u32, usize, bool),
+    pub(crate) count: usize,
+    pub(crate) rows: Vec<(u32, u64)>,
+}
+
+impl SpaceCleanerApp {
+    pub(super) fn poll_background_tasks(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut changed = self.cleanup_busy;
+        if self
+            .toast_until
+            .is_some_and(|until| std::time::Instant::now() >= until)
+        {
+            self.toast_until = None;
+            changed = true;
+        }
+
+        if let Some(scan) = &self.active_scan {
+            match scan.rx.try_recv() {
+                Ok(result) => {
+                    let target = scan.target.clone();
+                    let analyze = scan.analyze;
+                    let cancelled = result.cancelled || scan.progress.cancel.load(Relaxed);
+                    self.active_scan = None;
+                    if cancelled {
+                        self.set_notice("已停止扫描，已丢弃未完成的结果");
+                    } else if let Some(err) = result.error {
+                        self.set_notice(err);
+                    } else if let Some(raw) = result.root {
+                        self.last_used_mft = result.used_mft;
+                        let tree = Arc::new(Tree::from_scan(raw, target.clone()));
+                        self.install_tree(tree, false);
+                        let mode_tag = if result.used_mft {
+                            "NTFS MFT"
+                        } else {
+                            "并行遍历"
+                        };
+                        self.set_notice(format!(
+                            "扫描完成（{mode_tag}）：{}（耗时 {:.2}s）",
+                            target.display(),
+                            result.elapsed_ms as f64 / 1000.0
+                        ));
+                        if analyze {
+                            self.analyze(self.tree.as_ref().unwrap().root, false);
+                        }
+                    }
+                    changed = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    changed = true;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.active_scan = None;
+                    self.set_notice("扫描线程意外退出");
+                    changed = true;
+                }
+            }
+        }
+
+        if let Some(dupes) = &self.active_dupes {
+            match dupes.rx.try_recv() {
+                Ok(groups) => {
+                    self.dup_scope = Some(dupes.scope);
+                    self.dup_limit = 25;
+                    self.expanded_dupes.clear();
+                    self.active_dupes = None;
+                    let total_wasted: u64 = groups.iter().map(|g| g.wasted_bytes()).sum();
+                    self.set_notice(format!(
+                        "查重完成：发现 {} 组重复文件，可节省约 {}",
+                        groups.len(),
+                        format_bytes(total_wasted)
+                    ));
+                    self.dup_groups = groups;
+                    changed = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    changed = true;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.active_dupes = None;
+                    changed = true;
+                }
+            }
+        }
+
+        while let Ok(msg) = self.async_rx.try_recv() {
+            self.handle_async_ai_msg(msg, cx);
+            changed = true;
+        }
+        if self.ai_progress.is_some() {
+            changed = true;
+        }
+
+        changed
+    }
+
+    fn install_tree(&mut self, tree: Arc<Tree>, cached: bool) {
+        self.invalidate_analysis();
+        self.cancel_dupes();
+        self.context_menu = None;
+        self.confirmation = None;
+        let target = tree.root_path.clone();
+        let same = self.tree.as_ref().is_some_and(|t| t.root_path == target);
+        let old_view = if same {
+            self.tree.as_ref().map(|t| t.path_of(self.view_root))
+        } else {
+            None
+        };
+        if !same {
+            if self.active_field == ActiveField::Filter {
+                self.active_field = ActiveField::None;
+            }
+            self.cached_tree = self
+                .tree
+                .take()
+                .filter(|t| !self.stale_tree && t.nodes.len() <= 350_000);
+            self.cleanup_items.clear();
+            self.tab = MainTab::Treemap;
+            self.filter_input.clear();
+            self.applied_query.clear();
+            self.filter_idx = None;
+            self.cleanup_page = CleanupPage::Suggestions;
+        }
+        self.stale_tree = false;
+        self.view_root = old_view
+            .and_then(|p| tree.find_node_by_path(&p))
+            .filter(|&id| tree.nodes[id as usize].is_dir())
+            .unwrap_or(tree.root);
+        self.selected_node = Some(self.view_root);
+        self.hovered_node = None;
+        self.last_click = None;
+        self.history_back.clear();
+        self.history_forward.clear();
+        self.changes_limit = 40;
+        self.expanded = Default::default();
+        self.expanded_ver += 1;
+        self.dup_scope = None;
+        self.dup_groups.clear();
+        self.expanded_dupes.clear();
+        self.changes.clear();
+        self.prev_snapshot_time = None;
+        self.full_values = Some(Arc::new(tree.compute_values(
+            SizeMode::OnDisk,
+            &Filter::default(),
+            false,
+            false,
+        )));
+        self.tree = Some(tree);
+        self.recompute_values();
+        self.refresh_candidates();
+        if !cached {
+            self.update_history_snapshots(&target);
+        }
+        self.refresh_ai_preview_estimate();
+        self.persisted.recent_paths.retain(|p| *p != target);
+        self.persisted.recent_paths.insert(0, target);
+        self.persisted.recent_paths.truncate(5);
+        let _ = save_config(&self.persisted);
+    }
+
+    pub(crate) fn choose_folder(&self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("扫描此文件夹".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |app, cx| {
+                    app.open_scope(path, false);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+    pub(crate) fn open_scope(&mut self, target: PathBuf, analyze: bool) {
+        if self.cleanup_busy {
+            self.set_notice("正在处理文件，请稍后切换");
+            return;
+        }
+        if self.active_scan.is_none() && !self.stale_tree {
+            if self
+                .cached_tree
+                .as_ref()
+                .is_some_and(|t| t.root_path == target)
+            {
+                let cached = self.cached_tree.take().unwrap();
+                self.install_tree(cached, true);
+                self.set_notice("已载入上次扫描结果 · F5 刷新");
+            }
+            if let Some(tree) = &self.tree
+                && tree.root_path == target
+            {
+                let root = tree.root;
+                if analyze {
+                    self.analyze(root, false);
+                } else {
+                    self.navigate_to(root);
+                    self.tab = MainTab::Treemap;
+                    self.select_node(root);
+                }
+                return;
+            }
+        }
+        self.start_scan(target);
+        if let Some(scan) = self.active_scan.as_mut() {
+            scan.analyze = analyze;
+        }
+    }
+    pub(crate) fn rescan(&mut self) {
+        if let Some(tree) = &self.tree {
+            self.start_scan(tree.root_path.clone());
+        }
+    }
+    fn update_history_snapshots(&mut self, target: &std::path::Path) {
+        let Some(tree) = &self.tree else { return };
+        let Some(unfiltered) = self.full_values.as_deref() else {
+            return;
+        };
+        let prev_list = list_snapshots(target);
+        if let Some(prev_entry) = prev_list.first() {
+            if let Ok(prev_snap) = load_snapshot(&prev_entry.file) {
+                self.changes = compute_changes(tree, unfiltered, &prev_snap);
+                self.prev_snapshot_time = Some(prev_snap.time);
+            }
+        } else {
+            self.changes.clear();
+            self.prev_snapshot_time = None;
+        }
+        let now_snap = capture_snapshot(tree, unfiltered, now_unix_secs(), self.elevated);
+        let _ = save_snapshot(target, &now_snap);
+    }
+
+    pub(crate) fn start_scan(&mut self, target: PathBuf) {
+        if self.cleanup_busy {
+            self.set_notice("清理完成后将自动刷新");
+            return;
+        }
+        self.invalidate_analysis();
+        self.cancel_dupes();
+        self.context_menu = None;
+        self.confirmation = None;
+        if let Some(prev) = self.active_scan.take() {
+            prev.progress.cancel.store(true, Relaxed);
+        }
+        let progress = Arc::new(ScanProgress::default());
+        let p_clone = progress.clone();
+        let path_clone = target.clone();
+        let prefer_mft = self.prefer_mft;
+        let (tx, rx) = mpsc::channel();
+        let spawn_res = std::thread::Builder::new()
+            .name("spacecleaner-scan".into())
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || {
+                let res = scan_path_with_options(&path_clone, prefer_mft, p_clone);
+                let _ = tx.send(res);
+            });
+        if let Err(e) = spawn_res {
+            self.set_notice(format!("启动扫描线程失败：{e}"));
+            return;
+        }
+        self.active_scan = Some(ActiveScan {
+            analyze: false,
+            started: std::time::Instant::now(),
+            target: target.clone(),
+            progress,
+            rx,
+        });
+        self.set_notice(format!("正在扫描 {} ...", target.display()));
+    }
+
+    pub(crate) fn cancel_scan(&mut self) {
+        if let Some(scan) = &self.active_scan {
+            scan.progress.cancel.store(true, Relaxed);
+            self.set_notice("正在取消扫描...");
+        }
+    }
+
+    pub(crate) fn toggle_mft_mode(&mut self) {
+        self.prefer_mft = !self.prefer_mft;
+        let label = if self.prefer_mft {
+            "已切换为 MFT 极速扫描模式（重新扫描整盘生效）"
+        } else {
+            "已切换为标准并行遍历模式（重新扫描生效）"
+        };
+        self.set_notice(label);
+    }
+
+    pub(crate) fn open_context_menu(&mut self, node_id: u32, pos_x: f32, pos_y: f32) {
+        let Some(tree) = &self.tree else { return };
+        if (node_id as usize) >= tree.nodes.len() || tree.nodes[node_id as usize].is_pseudo() {
+            return;
+        }
+        self.select_node(node_id);
+        self.context_menu = Some(ContextMenuState {
+            node_id,
+            x: pos_x.max(8.0),
+            y: pos_y.max(8.0),
+        });
+    }
+
+    pub(crate) fn close_context_menu(&mut self) {
+        self.context_menu = None;
+    }
+
+    pub(crate) fn ctx_open_folder(&mut self, node_id: u32) {
+        self.context_menu = None;
+        if let Some(tree) = &self.tree {
+            let p = tree.path_of(node_id);
+            let _ = open_in_explorer(&p);
+        }
+    }
+
+    pub(crate) fn ctx_open_file(&mut self, node_id: u32) {
+        self.context_menu = None;
+        if let Some(tree) = &self.tree {
+            let p = tree.path_of(node_id);
+            if let Err(e) = open_file_default(&p) {
+                self.set_notice(format!("打开文件失败：{e}"));
+            }
+        }
+    }
+
+    pub(crate) fn ctx_show_properties(&mut self, node_id: u32) {
+        self.context_menu = None;
+        if let Some(tree) = &self.tree {
+            let p = tree.path_of(node_id);
+            if let Err(e) = show_file_properties(&p) {
+                self.set_notice(format!("打开属性窗口失败：{e}"));
+            }
+        }
+    }
+
+    pub(crate) fn ctx_copy_path(&mut self, node_id: u32, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        if let Some(tree) = &self.tree {
+            let p = tree.path_of(node_id).to_string_lossy().into_owned();
+            cx.write_to_clipboard(ClipboardItem::new_string(p.clone()));
+            self.set_notice(format!("已复制路径：{p}"));
+        }
+    }
+
+    pub(crate) fn start_splitter_drag(&mut self, kind: SplitterKind, ev: &MouseDownEvent) {
+        let start_width = match kind {
+            SplitterKind::Left => self.sidebar_width,
+            SplitterKind::Right => self.inspector_width,
+        };
+        self.context_menu = None;
+        self.hovered_node = None;
+        self.splitter_drag = Some(SplitterDrag {
+            kind,
+            start_x: f32::from(ev.position.x),
+            start_width,
+        });
+    }
+
+    pub(super) fn handle_root_mouse_move(
+        &mut self,
+        ev: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(drag) = self.splitter_drag {
+            let dx = f32::from(ev.position.x) - drag.start_x;
+            match drag.kind {
+                SplitterKind::Left => {
+                    self.sidebar_width = (drag.start_width + dx).clamp(160.0, 420.0);
+                }
+                SplitterKind::Right => {
+                    self.inspector_width = (drag.start_width - dx).clamp(250.0, 560.0);
+                }
+            }
+            cx.notify();
+        }
+    }
+
+    pub(super) fn handle_root_mouse_up(
+        &mut self,
+        _ev: &MouseUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.splitter_drag.take().is_some() {
+            self.persisted.panel_widths = Some((self.sidebar_width, self.inspector_width));
+            let _ = save_config(&self.persisted);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn trigger_uac_relaunch(&mut self) {
+        if self.elev_busy || self.elevated {
+            return;
+        }
+        let cwd = std::env::current_dir().ok();
+        let tx = self.async_tx.clone();
+        self.elev_busy = true;
+        self.set_notice("正在后台请求 UAC 管理员授权（请留意系统弹窗）...");
+        std::thread::spawn(move || {
+            let res = relaunch_as_admin(cwd.as_deref()).map_err(|e| e.to_string());
+            let _ = tx.send(AsyncAiMsg::ElevationDone(res));
+        });
+    }
+
+    pub(crate) fn cancel_dupes(&mut self) {
+        if let Some(prev) = self.active_dupes.take() {
+            prev.progress.cancel.store(true, Relaxed);
+            self.set_notice("已停止查重");
+        }
+    }
+    pub(crate) fn start_dupes_scan(&mut self) {
+        if self.active_scan.is_some() || self.cleanup_busy || self.stale_tree {
+            return;
+        }
+        if !self.dup_groups.is_empty() && self.cleanup_items.iter().any(|i| i.selected) {
+            self.set_notice("请先处理或移除待清理项目，避免重查后丢失副本保护");
+            return;
+        }
+        let Some(tree) = &self.tree else { return };
+        if let Some(prev) = self.active_dupes.take() {
+            prev.progress.cancel.store(true, Relaxed);
+        }
+        let min_bytes = DUP_MIN_PRESETS[self.dup_min_idx].0;
+        let tree = tree.clone();
+        let root = self.view_root;
+        let progress = Arc::new(DupProgress::default());
+        let p2 = progress.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let groups = find_duplicates(collect_candidates(&tree, root, min_bytes), p2);
+            let _ = tx.send(groups);
+        });
+        self.active_dupes = Some(ActiveDupes {
+            progress,
+            rx,
+            scope: root,
+        });
+        self.set_notice("正在比较文件内容…");
+    }
+
+    pub(crate) fn apply_filter(&mut self, preset: Option<usize>) {
+        if preset.is_some() {
+            self.filter_input.clear();
+        }
+        if let Some(e) = Filter::parse(&self.filter_input, now_unix_secs()).error {
+            self.set_notice(e);
+            return;
+        }
+        self.filter_idx = preset;
+        self.applied_query = self.filter_input.clone();
+        self.recompute_values();
+    }
+    pub(crate) fn recompute_values(&mut self) {
+        let active_query = if !self.applied_query.trim().is_empty() {
+            self.applied_query.as_str()
+        } else if let Some(i) = self.filter_idx {
+            PRESET_FILTERS[i].query
+        } else {
+            ""
+        };
+        let filter = if active_query.is_empty() {
+            Filter::default()
+        } else {
+            Filter::parse(active_query, now_unix_secs())
+        };
+        let Some(tree) = &self.tree else { return };
+        let vals = Arc::new(tree.compute_values(
+            SizeMode::OnDisk,
+            &filter,
+            self.include_free,
+            self.include_unknown,
+        ));
+        self.rank_limit = 50;
+        self.vals = Some(vals);
+        self.vals_ver = self.vals_ver.wrapping_add(1);
+    }
+    pub(crate) fn ranked_files(&self) -> std::cell::Ref<'_, Ranking> {
+        let key = (
+            self.vals_ver,
+            self.view_root,
+            self.rank_limit,
+            self.rank_desc,
+        );
+        if self
+            .ranking_cache
+            .borrow()
+            .as_ref()
+            .is_none_or(|r| r.key != key)
+        {
+            let tree = self.tree.as_ref().unwrap();
+            let vals = self.vals.as_ref().unwrap();
+            let mut rows = Vec::new();
+            let mut stack = vec![self.view_root];
+            while let Some(id) = stack.pop() {
+                let node = &tree.nodes[id as usize];
+                let bytes = vals.size[id as usize];
+                if bytes == 0 || node.is_pseudo() {
+                    continue;
+                }
+                if node.is_dir() {
+                    stack.extend_from_slice(&node.children);
+                } else {
+                    rows.push((id, bytes));
+                }
+            }
+            let count = rows.len();
+            let sort_key =
+                |(id, n): &(u32, u64)| (if self.rank_desc { u64::MAX - *n } else { *n }, *id);
+            if count > self.rank_limit {
+                rows.select_nth_unstable_by_key(self.rank_limit, sort_key);
+                rows.truncate(self.rank_limit);
+            }
+            rows.sort_unstable_by_key(sort_key);
+            rows.shrink_to_fit();
+            self.ranking_cache
+                .replace(Some(Ranking { key, count, rows }));
+        }
+        std::cell::Ref::map(self.ranking_cache.borrow(), |r| r.as_ref().unwrap())
+    }
+    pub(crate) fn select_node(&mut self, id: u32) {
+        self.selected_node = Some(id);
+        self.show_result = false;
+        self.context_menu = None;
+    }
+    pub(crate) fn locate_node(&mut self, id: u32) {
+        if let Some(tree) = &self.tree {
+            let n = &tree.nodes[id as usize];
+            let dir = if n.is_dir() { id } else { n.parent };
+            self.tab = MainTab::Treemap;
+            self.navigate_to(dir);
+            self.select_node(id);
+        }
+    }
+
+    pub(crate) fn navigate_to(&mut self, target: u32) {
+        let Some(tree) = &self.tree else { return };
+        if !tree.nodes[target as usize].is_dir() || target == self.view_root {
+            return;
+        }
+        self.history_back.push(self.view_root);
+        self.history_forward.clear();
+        self.show_result = false;
+        self.view_root = target;
+        self.selected_node = Some(target);
+        self.hovered_node = None;
+        self.expanded = Arc::new(HashSet::new());
+        self.expanded_ver += 1;
+        self.refresh_ai_preview_estimate();
+    }
+
+    pub(crate) fn navigate_up(&mut self) {
+        let Some(tree) = &self.tree else { return };
+        let parent = tree.nodes[self.view_root as usize].parent;
+        if parent != space_core::model::NONE {
+            self.navigate_to(parent);
+        }
+    }
+
+    pub(crate) fn navigate_back(&mut self) {
+        if let Some(prev) = self.history_back.pop() {
+            self.history_forward.push(self.view_root);
+            self.show_result = false;
+            self.view_root = prev;
+            self.selected_node = Some(prev);
+            self.hovered_node = None;
+            self.expanded = Arc::new(HashSet::new());
+            self.expanded_ver += 1;
+            self.refresh_ai_preview_estimate();
+        }
+    }
+    pub(crate) fn navigate_forward(&mut self) {
+        if let Some(id) = self.history_forward.pop() {
+            let remaining = std::mem::take(&mut self.history_forward);
+            self.navigate_to(id);
+            self.history_forward = remaining;
+        }
+    }
+
+    pub(crate) fn handle_canvas_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
+        let st = self.treemap_state.borrow();
+        let lx: f32 = f32::from(ev.position.x) - st.origin_x;
+        let ly: f32 = f32::from(ev.position.y) - st.origin_y;
+        let hit = hit_test(&st.items, lx, ly).map(|it| it.node);
+        if hit != self.hovered_node {
+            self.hovered_node = hit;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn handle_canvas_click(&mut self, ev: &MouseDownEvent, cx: &mut Context<Self>) {
+        self.active_field = ActiveField::None;
+        let hit_item = {
+            let st = self.treemap_state.borrow();
+            let lx: f32 = f32::from(ev.position.x) - st.origin_x;
+            let ly: f32 = f32::from(ev.position.y) - st.origin_y;
+            hit_test(&st.items, lx, ly).copied()
+        };
+        let Some(item) = hit_item else { return };
+
+        if ev.button == MouseButton::Right {
+            self.open_context_menu(
+                item.node,
+                f32::from(ev.position.x),
+                f32::from(ev.position.y),
+            );
+            cx.notify();
+            return;
+        }
+
+        if ev.button != MouseButton::Left {
+            return;
+        }
+        self.context_menu = None;
+
+        let now = std::time::Instant::now();
+        let is_double = self
+            .last_click
+            .map(|(n, t)| n == item.node && now.duration_since(t) < Duration::from_millis(360))
+            .unwrap_or(false);
+        self.last_click = Some((item.node, now));
+        self.select_node(item.node);
+
+        if is_double {
+            self.last_click = None;
+            if let Some(tree) = &self.tree {
+                let node = &tree.nodes[item.node as usize];
+                if node.is_dir() {
+                    self.navigate_to(item.node);
+                } else if !node.is_pseudo() {
+                    self.ctx_open_folder(item.node);
+                }
+            }
+        }
+        cx.notify();
+    }
+    pub(crate) fn toggle_expand(&mut self, id: u32) {
+        let mut next = (*self.expanded).clone();
+        if !next.remove(&id) {
+            next.insert(id);
+        }
+        self.expanded = Arc::new(next);
+        self.expanded_ver += 1;
+    }
+
+    pub(crate) fn handle_canvas_scroll(&mut self, ev: &ScrollEvent, cx: &mut Context<Self>) {
+        if !ev.modifiers.control {
+            return;
+        }
+        let delta_y: f32 = match ev.delta {
+            gpui::ScrollDelta::Lines(p) => p.y,
+            gpui::ScrollDelta::Pixels(p) => f32::from(p.y) / 20.0,
+        };
+        if delta_y < -0.2 {
+            self.navigate_up();
+            cx.notify();
+        } else if delta_y > 0.2 {
+            if let Some(hovered) = self.hovered_node {
+                self.navigate_to(hovered);
+                cx.notify();
+            }
+        }
+    }
+}

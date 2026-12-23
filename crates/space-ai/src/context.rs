@@ -42,6 +42,7 @@ pub struct NodeQuestionContext {
     pub redline_reason: Option<String>,
     pub rule_hint: Option<String>,
     pub top_children: Vec<SummaryEntry>,
+    pub quick_rules: QuickScanReport,
 }
 
 /// Builds a compact, token-budgeted disk summary directly from the in-memory Arena tree.
@@ -92,12 +93,25 @@ pub fn build_ai_summary(
         quick_rules,
         top_dirs,
         top_files,
-        recent_growth: recent_growth.into_iter().take(12).collect(),
+        recent_growth: recent_growth
+            .into_iter()
+            .filter(|ch| {
+                focus_root == tree.root
+                    || ch
+                        .node_id
+                        .is_some_and(|id| tree.path_of(id).starts_with(tree.path_of(focus_root)))
+            })
+            .take(12)
+            .collect(),
     }
 }
 
 /// Builds a minimal context (~200-400 tokens) for "Click -> Ask AI what this is / safe to delete?".
-pub fn build_node_question_context(tree: &Tree, vals: &Values, node_id: u32) -> NodeQuestionContext {
+pub fn build_node_question_context(
+    tree: &Tree,
+    vals: &Values,
+    node_id: u32,
+) -> NodeQuestionContext {
     let node = &tree.nodes[node_id as usize];
     let p = tree.path_of(node_id);
     let redline_reason = check_hard_redline(&p).map(|s| s.to_string());
@@ -125,7 +139,16 @@ pub fn build_node_question_context(tree: &Tree, vals: &Values, node_id: u32) -> 
         })
         .collect();
 
+    let mut quick_rules = quick_scan_subtree(tree, vals, node_id, 1024 * 1024);
+    for tier in [
+        &mut quick_rules.tier0,
+        &mut quick_rules.tier1,
+        &mut quick_rules.tier2,
+    ] {
+        tier.truncate(10);
+    }
     NodeQuestionContext {
+        quick_rules,
         path: p.to_string_lossy().into_owned(),
         is_dir: node.is_dir(),
         bytes: vals.size[node_id as usize],

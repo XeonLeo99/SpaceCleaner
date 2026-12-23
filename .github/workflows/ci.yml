@@ -37,7 +37,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Continue'
-          cargo test -p space-core -p space-ai 2>&1 | Tee-Object -FilePath test.log
+          cargo test --locked -p space-core -p space-ai 2>&1 | Tee-Object -FilePath test.log
           $rc = $LASTEXITCODE
           if ($rc -ne 0) {
             "### ❌ core & AI tests failed" >> $env:GITHUB_STEP_SUMMARY
@@ -53,7 +53,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Continue'
-          cargo build --release -p space-app 2>&1 | Tee-Object -FilePath build.log
+          cargo build --locked --release -p space-app 2>&1 | Tee-Object -FilePath build.log
           $rc = $LASTEXITCODE
           if ($rc -ne 0) {
             "### ❌ space-app build failed" >> $env:GITHUB_STEP_SUMMARY
@@ -64,6 +64,9 @@ jobs:
           } else {
             "### ✅ space-app release build succeeded" >> $env:GITHUB_STEP_SUMMARY
           }
+
+      - name: Test application interactions and cleanup policy
+        run: cargo test --locked --release -p space-app
 
       - name: Stage release binary
         shell: pwsh
