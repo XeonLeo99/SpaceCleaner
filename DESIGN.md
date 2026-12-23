@@ -1,0 +1,124 @@
+# SpaceCleaner 设计文档
+
+## 1. 背景与目标
+
+**SpaceCleaner** 是一款面向 **Windows** 的桌面磁盘空间分析与 AI 辅助安全清理工具，采用 **Rust + GPUI** 构建，融合以下三个参考项目的核心优点：
+
+- **类 SpaceSniffer 交互与核心引擎**（参考 `Martin-ii/spacemapper`）：扁平 Arena 文件树、视图数值与元数据解耦、Squarified Treemap（单链目录折叠 + 尾部微项聚合 + 局部展开）、筛选 DSL、历史扫描增量对比、三阶段低 I/O 查重。
+- **双层 AI 分析与安全清理闭环**（参考 `iziqing/-disk-cleaner`）：本地规则库快筛 + AI 逐案研判（含单个巨型文件视野）、不可绕过的安全红线、Tier 0/1/2 风险分层与副作用提示、执行前进程检查、分级备份与一键回滚、真实释放空间计量。
+- **多协议 API 接入与额度可视化**（参考 `agy-powertools`）：支持多协议（OpenAI / OpenAI Responses / Anthropic / Gemini）多供应商配置、凭据脱敏与本机加密存储、**本次使用额度（Token / 缓存命中 / 估算费用）**与**剩余额度（自动查询 + 本地预算扣减双模式）**实时展示。
+
+### 视觉目标（Apple 风格）
+
+- 一体化无边框顶栏（驱动器切换 + 胶囊路径面包屑 + Spotlight 风格筛选框 + 视图分段控件）。
+- 柔和通透的浅色/深色双主题（默认浅色画布 `#FFFFFF`、侧栏 `#F5F5F7`、Apple Blue `#007AFF`；深色 `#1C1C1E` / `#242426` / `#0A84FF`）。
+- 低饱和度分层 Treemap 调色板（柔和蓝、薄荷绿、暖琥珀、淡紫、柔珊瑚、暖灰），微圆角、细腻留白、等宽数字对齐。
+- 右侧可折叠 Inspector / AI 抽屉，顶部常驻紧凑额度胶囊（显示当前模型、本次使用额度与剩余额度）。
+
+---
+
+## 2. 约束与非目标
+
+### 核心约束
+
+- **仅支持 Windows（x86_64 MSVC）**：直接使用 Win32 API（如 `GetLogicalDrives`、`GetDiskFreeSpaceExW`、`GetCompressedFileSizeW`、DPAPI `CryptProtectData`、Explorer 定位、回收站、NTFS MFT）而不引入跨平台抽象冗余。
+- **纯 API Key 接入**：用户自行配置供应商 Base URL、API Key 与模型；不内置代理或账号抓包。
+- **安全优先**：AI 仅产出结构化清理建议（JSON），**绝不直接执行 AI 生成的任意 Shell 脚本**；所有清理路径必须经过 Rust 层的硬红线校验、路径规范化及用户显式逐条勾选确认。
+
+### 非目标
+
+- 不支持 macOS / Linux。
+- 不做静默自动删除或无人值守后台清理。
+- 不依赖外部闭源二进制（如 WizTree CLI）做中转 CSV 导出。
+
+---
+
+## 3. 总体架构与 Crate 划分
+
+```text
+space/
+├── Cargo.toml
+├── DESIGN.md
+└── crates/
+    ├── space-core/       # 纯业务逻辑（无 UI 依赖，可独立单测）
+    │   ├── model.rs      # Arena 树（Tree/Node/Values）、伪节点（<Free>/<Unknown>）、盘符信息
+    │   ├── scan.rs       # Windows 并行目录扫描（阶段 1）；阶段 2 扩展 NTFS MFT 直读与硬链接去重
+    │   ├── layout.rs     # Squarified Treemap 布局（单链折叠、微项 Group 聚合、按需展开）
+    │   ├── filter.rs     # SpaceSniffer 风格筛选 DSL（名/路径/排除/大小/时间/空/隐藏）
+    │   ├── history.rs    # 轻量级目录快照与增量对比（阶段 2）
+    │   └── dupes.rs      # 三阶段 xxh3 查重（阶段 2）
+    ├── space-ai/         # AI 供应商、额度追踪、红线规则与安全清理层
+    │   ├── provider.rs   # 四协议定义（OpenAI/Responses/Anthropic/Gemini）、URL/Key 校验与脱敏
+    │   ├── quota.rs      # 本次使用额度（Token/缓存命中/费用）与剩余额度（远端查询 + 本地预算扣减）
+    │   ├── rules.rs      # Windows 安全红线（强制拦截）与 Tier 0/1/2 本地快筛规则
+    │   ├── secrets.rs    # Windows DPAPI（CryptProtectData/UnprotectData）加密凭据读写
+    │   ├── context.rs    # 从 Arena 树按 Token 预算导出紧凑 JSON 摘要（含巨型单文件）
+    │   ├── client.rs     # 流式 HTTP 调用与远端余额查询（阶段 3）
+    │   └── cleaner.rs    # 进程检查、回收站/跨盘备份（manifest.json）、官方命令与回滚（阶段 4）
+    └── space-app/        # GPUI 桌面客户端
+        ├── theme.rs      # Apple 风格浅色/深色语义色板与 Treemap 柔和配色
+        ├── treemap.rs    # 自定义 GPUI Element 画布（缓存布局与文字排版、60fps+ 命中测试）
+        └── app.rs        # 主窗口（一体化顶栏、侧栏、Treemap、右侧 Inspector 与额度胶囊）
+```
+
+---
+
+## 4. 关键数据流与核心不变量
+
+### 4.1 扫描与视图解耦
+
+1. 扫描器输出树结构并构建为扁平 `Tree { nodes: Vec<Node>, root: u32, ... }`，所有父子引用均为 `u32` 索引，避免指针与引用计数开销。
+2. 整盘扫描时自动附加两个伪节点：
+   - `<Free space>`：文件系统可用字节数；
+   - `<Unknown / not accessible>`：`文件系统已用字节 - 已扫描真实占用`，直觉呈现无权限系统目录与卷影空间。
+3. 文件大小同时记录 `alloc`（实际磁盘占用：识别 OneDrive 云占位符为 `0`，普通文件按压缩/簇分配）与 `apparent`（逻辑长度）；时间同时记录 `mtime`、`ctime`（Windows 创建/落盘时间）、`atime`，其中 `added = mtime.max(ctime)`。
+4. 过滤或切换大小口径时仅重算 `Values { size: Vec<u64>, files: Vec<u64> }`，不改动 `Tree`。
+
+### 4.2 Treemap 渲染性能策略
+
+- **核心不变量**：不将 Treemap 中的数千个矩形构造为 GPUI `div()` 节点树。
+- `TreemapElement` 作为单个自定义 GPUI `Element`，在 `prepaint` 阶段按 `LayoutCacheKey`（`view_root`、画布尺寸、深度、细节度、配色模式、过滤版本、展开集合版本）缓存布局结果；在 `paint` 阶段直接调用 `window.paint_quad` 绘制圆角矩形并按阈值绘制缓存的文本行，鼠标悬浮仅叠画高亮描边与浮层 Tooltip。
+
+### 4.3 额度与用量追踪机制（借鉴 `agy-powertools`）
+
+针对 API Key 接入的实际约束，采用**双轨额度模型**：
+
+| 指标 | 数据来源 | 展示位置 |
+|---|---|---|
+| **本次使用额度**（Session Usage） | 每次请求的 `usage`（`input_tokens`、`cache_read_tokens`、`output_tokens`、`reasoning_tokens`）+ 模型单价实时累加 | 顶部/AI 面板紧凑额度胶囊 + 详情卡 |
+| **本次请求明细** | 单次 Token、缓存命中率、耗时、估算费用 | AI 面板明细抽屉 |
+| **剩余额度**（Remaining Quota） | **模式 A（自动查询）**：支持余额接口的供应商（DeepSeek `/user/balance`、OpenRouter `/api/v1/key`、硅基流动 `/v1/user/info` 等）或响应头 `x-ratelimit-*` 自动刷新；<br>**模式 B（本地预算扣减）**：官方 OpenAI / Anthropic / Gemini 等无公开余额接口时，由用户设定初始额度/预算，按真实消耗实时扣减并支持手动校准 | 额度胶囊右侧主数值 + 颜色阈值进度条（绿 >30% / 琥珀 10–30% / 红 <10%） |
+
+### 4.4 安全红线不变量
+
+- `space-ai/rules.rs` 中的 `HARD_REDLINE_RULES` 是**不可配置、不可由 AI 覆盖**的强制拦截层，涵盖：
+  - 系统核心：`Windows\WinSxS`、`Windows\System32`、`Windows\SysWOW64`、`Windows\Installer`、`System Volume Information`、`DriverStore`、`$Recycle.Bin`；
+  - 软件修复依赖：`Package Cache`、`InstallerCache`；
+  - 个人高频高价值数据：`Documents`、`Desktop`、`Pictures`、`Videos`、`OneDrive`、`Tencent Files`、`WeChat Files`、`xwechat_files`、剪映 `User Data` 草稿；
+  - 密钥凭据：`.ssh`、`.gnupg`、`.aws`、`.kube`。
+- 任何清理目标在执行前必须做路径规范化（拒绝 `..` 与指向红线目录的符号链接/Junction）。
+
+---
+
+## 5. 被考虑但未采用的方案与取舍
+
+1. **直接依赖 `gpui-component` 还是纯 `gpui 0.3.0` 起步**：
+   - `gpui-component 1.1.0` 功能丰富但引入大量传递依赖（如 tree-sitter、图表与编辑器子系统），首次编译重且主题偏 shadcn 风格。
+   - **取舍**：阶段 1 直接基于官方独立版 `gpui = "0.3.0"` + `gpui_platform = "0.3.0"` 构建轻量 Apple 风格控件与自定义 Treemap 画布，编译快、视觉 100% 可控；后续若需要富 Markdown 表格再按需引入最小解析器（如 `pulldown-cmark`）。
+2. **是否调用外部 WizTree64.exe 扫描**：
+   - 外部闭源二进制无法随开源项目分发且依赖巨型 CSV 中转。
+   - **取舍**：阶段 1 实现纯 Rust Win32 多线程扫描，阶段 2 原生接入管理员模式 NTFS MFT 读取，内存树直接供 Treemap 与 AI 复用。
+3. **API Key 存储方式**：
+   - 明文 JSON 存在泄露风险。
+   - **取舍**：在 Windows 上直接使用 `CryptProtectData`（DPAPI 当前用户密钥）加密后落盘，日志与错误信息强制执行 Key 脱敏。
+
+---
+
+## 6. 分阶段演进与验证策略
+
+| 阶段 | 交付范围 | 验收标准 |
+|---|---|---|
+| **阶段 1（当前）** | Workspace 骨架、`space-core`（Win32 并行扫描 + Arena 树 + Squarified Treemap + 筛选 DSL）、`space-ai`（四协议配置模型 + DPAPI 凭据 + 本次/剩余额度追踪 + 红线与快筛规则 + 树摘要生成器）、`space-app`（Apple 风格 GPUI 窗口、自定义 Treemap 画布、Inspector 与额度胶囊） | `cargo test` 全量通过；`space-app` 编译无警告并可实际启动扫描任意 Windows 目录/磁盘 |
+| **阶段 2** | 管理员模式 NTFS MFT 极速扫描 + 硬链接 FRN 去重、UAC 提权重扫、历史扫描快照与增长对比、三阶段 xxh3 查重视图 | C 盘管理员扫描秒级完成；硬链接不重复计数；可展示相对上次扫描的增量排行 |
+| **阶段 3** | 真实 HTTP 流式 AI 对话与余额拉取（DeepSeek / OpenRouter / 硅基流动 / OpenAI / Anthropic / Gemini）、右键方块“问 AI”、全盘双层智能诊断报告与费用/额度持久化 | 实测真实 API 流式返回与 Token/费用/剩余额度自动更新，错误日志不泄露 Key |
+| **阶段 4** | 安全清理闭环（进程占用检测、回收站、Tier 1/2 跨盘备份与 `manifest.json`、官方命令、`GetDiskFreeSpaceExW` 真实释放计量、7 天观察期一键回滚） | 隔离目录实测“勾选清理 → 空间差值校验 → 一键回滚完整恢复” |

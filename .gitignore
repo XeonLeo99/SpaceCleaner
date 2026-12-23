@@ -1,0 +1,5 @@
+/target
+/.opencode-tmp
+/dist
+*.pdb
+*.log

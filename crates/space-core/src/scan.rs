@@ -1,0 +1,278 @@
+use crate::model::{F_CLOUD_PLACEHOLDER, F_DENIED, F_HIDDEN, F_REPARSE, NodeKind};
+use rayon::prelude::*;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+pub struct RawNode {
+    pub name: Box<str>,
+    pub kind: NodeKind,
+    pub alloc: u64,
+    pub apparent: u64,
+    pub mtime: i64,
+    pub ctime: i64,
+    pub atime: i64,
+    pub flags: u8,
+    pub children: Vec<RawNode>,
+}
+
+#[derive(Default)]
+pub struct ScanProgress {
+    pub files: AtomicU64,
+    pub dirs: AtomicU64,
+    pub bytes: AtomicU64,
+    pub errors: AtomicU64,
+    pub cancel: AtomicBool,
+    pub current_path: Mutex<String>,
+}
+
+pub struct ScanResult {
+    pub root: Option<RawNode>,
+    pub error: Option<String>,
+    pub cancelled: bool,
+    pub elapsed_ms: u64,
+}
+
+pub fn scan_path(path: &Path, progress: Arc<ScanProgress>) -> ScanResult {
+    let started = Instant::now();
+    let md = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) => {
+            return ScanResult {
+                root: None,
+                error: Some(format!("无法访问 {}: {e}", path.display())),
+                cancelled: false,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            };
+        }
+    };
+    if !md.is_dir() {
+        return ScanResult {
+            root: None,
+            error: Some(format!("{} 不是目录", path.display())),
+            cancelled: false,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        };
+    }
+
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    let pool = match rayon::ThreadPoolBuilder::new()
+        .num_threads((cpus * 2).clamp(4, 32))
+        .stack_size(16 * 1024 * 1024)
+        .build()
+    {
+        Ok(p) => p,
+        Err(e) => {
+            return ScanResult {
+                root: None,
+                error: Some(format!("创建扫描线程池失败: {e}")),
+                cancelled: false,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            };
+        }
+    };
+
+    let root_name: Box<str> = path.to_string_lossy().into();
+    let root = pool.install(|| scan_dir(&progress, path, root_name, &md));
+    ScanResult {
+        root: Some(root),
+        error: None,
+        cancelled: progress.cancel.load(Relaxed),
+        elapsed_ms: started.elapsed().as_millis() as u64,
+    }
+}
+
+fn scan_dir(progress: &ScanProgress, path: &Path, name: Box<str>, md: &fs::Metadata) -> RawNode {
+    let meta = extract_meta(path, md);
+    let mut node = RawNode {
+        name,
+        kind: NodeKind::Dir,
+        alloc: 0,
+        apparent: 0,
+        mtime: meta.mtime,
+        ctime: meta.ctime,
+        atime: meta.atime,
+        flags: meta.flags,
+        children: Vec::new(),
+    };
+
+    let dir_count = progress.dirs.fetch_add(1, Relaxed);
+    if dir_count % 64 == 0 {
+        if let Ok(mut cur) = progress.current_path.try_lock() {
+            *cur = path.to_string_lossy().into_owned();
+        }
+    }
+    if progress.cancel.load(Relaxed) {
+        return node;
+    }
+
+    let rd = match fs::read_dir(path) {
+        Ok(r) => r,
+        Err(_) => {
+            node.flags |= F_DENIED;
+            progress.errors.fetch_add(1, Relaxed);
+            return node;
+        }
+    };
+
+    let mut subdirs: Vec<(PathBuf, Box<str>, fs::Metadata)> = Vec::new();
+    for entry in rd {
+        let Ok(entry) = entry else {
+            progress.errors.fetch_add(1, Relaxed);
+            continue;
+        };
+        let child_name: Box<str> = entry.file_name().to_string_lossy().into();
+        // DirEntry::metadata uses FindFirstFile/lstat data and does NOT follow symlinks.
+        let Ok(emd) = entry.metadata() else {
+            progress.errors.fetch_add(1, Relaxed);
+            continue;
+        };
+        let child_path = entry.path();
+        let cmeta = extract_meta(&child_path, &emd);
+        let ft = emd.file_type();
+
+        // Never follow junctions or directory symlinks on Windows to prevent loops & double counts.
+        if ft.is_symlink() || (cmeta.flags & F_REPARSE != 0 && ft.is_dir()) {
+            node.children.push(RawNode {
+                name: child_name,
+                kind: NodeKind::Link,
+                alloc: 0,
+                apparent: 0,
+                mtime: cmeta.mtime,
+                ctime: cmeta.ctime,
+                atime: cmeta.atime,
+                flags: cmeta.flags,
+                children: Vec::new(),
+            });
+            continue;
+        }
+
+        if ft.is_dir() {
+            subdirs.push((child_path, child_name, emd));
+            continue;
+        }
+
+        let kind = if ft.is_file() {
+            NodeKind::File
+        } else {
+            NodeKind::Other
+        };
+        progress.files.fetch_add(1, Relaxed);
+        progress.bytes.fetch_add(cmeta.alloc, Relaxed);
+        node.children.push(RawNode {
+            name: child_name,
+            kind,
+            alloc: cmeta.alloc,
+            apparent: cmeta.apparent,
+            mtime: cmeta.mtime,
+            ctime: cmeta.ctime,
+            atime: cmeta.atime,
+            flags: cmeta.flags,
+            children: Vec::new(),
+        });
+    }
+
+    if subdirs.len() >= 2 && !progress.cancel.load(Relaxed) {
+        let scanned: Vec<RawNode> = subdirs
+            .into_par_iter()
+            .map(|(p, n, m)| scan_dir(progress, &p, n, &m))
+            .collect();
+        node.children.extend(scanned);
+    } else {
+        for (p, n, m) in subdirs {
+            if progress.cancel.load(Relaxed) {
+                break;
+            }
+            node.children.push(scan_dir(progress, &p, n, &m));
+        }
+    }
+
+    node
+}
+
+struct EntryMeta {
+    alloc: u64,
+    apparent: u64,
+    mtime: i64,
+    ctime: i64,
+    atime: i64,
+    flags: u8,
+}
+
+#[cfg(windows)]
+fn extract_meta(path: &Path, md: &fs::Metadata) -> EntryMeta {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_OFFLINE,
+        FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE, GetCompressedFileSizeW,
+        INVALID_FILE_SIZE,
+    };
+
+    const CLUSTER: u64 = 4096;
+    const FILETIME_EPOCH_DIFF_SECS: i64 = 11_644_473_600;
+
+    fn ft_to_unix(ft: u64) -> i64 {
+        (ft / 10_000_000) as i64 - FILETIME_EPOCH_DIFF_SECS
+    }
+
+    let attrs = md.file_attributes();
+    let mut flags = 0u8;
+    if attrs & FILE_ATTRIBUTE_HIDDEN != 0 {
+        flags |= F_HIDDEN;
+    }
+    if attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        flags |= F_REPARSE;
+    }
+    let cloud_placeholder = attrs
+        & (FILE_ATTRIBUTE_OFFLINE
+            | FILE_ATTRIBUTE_RECALL_ON_OPEN
+            | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)
+        != 0;
+    if cloud_placeholder {
+        flags |= F_CLOUD_PLACEHOLDER;
+    }
+
+    let apparent = if md.is_dir() { 0 } else { md.file_size() };
+    let alloc = if md.is_dir() || cloud_placeholder || apparent == 0 {
+        0
+    } else if attrs & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE) != 0 {
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut high = 0u32;
+        let low = unsafe { GetCompressedFileSizeW(wide.as_ptr(), &mut high) };
+        if low == INVALID_FILE_SIZE && std::io::Error::last_os_error().raw_os_error() != Some(0) {
+            apparent.div_ceil(CLUSTER) * CLUSTER
+        } else {
+            ((high as u64) << 32) | (low as u64)
+        }
+    } else {
+        apparent.div_ceil(CLUSTER) * CLUSTER
+    };
+
+    EntryMeta {
+        alloc,
+        apparent,
+        mtime: ft_to_unix(md.last_write_time()),
+        ctime: ft_to_unix(md.creation_time()),
+        atime: ft_to_unix(md.last_access_time()),
+        flags,
+    }
+}
+
+#[cfg(not(windows))]
+fn extract_meta(_path: &Path, md: &fs::Metadata) -> EntryMeta {
+    let apparent = if md.is_dir() { 0 } else { md.len() };
+    EntryMeta {
+        alloc: apparent,
+        apparent,
+        mtime: 0,
+        ctime: 0,
+        atime: 0,
+        flags: 0,
+    }
+}
