@@ -1,6 +1,7 @@
 pub mod cleaner;
 pub mod client;
 pub mod context;
+pub mod discovery;
 pub mod provider;
 pub mod quota;
 pub mod rules;

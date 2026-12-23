@@ -727,6 +727,94 @@ impl SpaceCleanerApp {
             .flex_col()
             .gap(px(10.0))
             .child(
+                // Auto-discovered local AI configs bar (Powertools / Claude Code / Codex / OpenCode / Env)
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(theme.accent)
+                                    .child(format!(
+                                        "本机已发现 ({})：",
+                                        self.discovered_providers.len()
+                                    )),
+                            )
+                            .when(self.discovered_providers.is_empty(), |el| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.text_tertiary)
+                                        .child("未检测到 Powertools / Claude Code / Codex / 环境变量配置"),
+                                )
+                            })
+                            .children(self.discovered_providers.iter().take(6).enumerate().map(
+                                |(idx, item)| {
+                                    let active = self.active_discovered_label.as_deref()
+                                        == Some(item.source_label.as_str());
+                                    div()
+                                        .id(SharedString::from(format!("disc-{idx}")))
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(999.0))
+                                        .bg(if active {
+                                            theme.success_soft
+                                        } else {
+                                            theme.card_bg
+                                        })
+                                        .border_1()
+                                        .border_color(if active {
+                                            theme.success
+                                        } else {
+                                            theme.border
+                                        })
+                                        .text_xs()
+                                        .text_color(if active {
+                                            theme.success
+                                        } else {
+                                            theme.text
+                                        })
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.apply_discovered_provider(idx);
+                                            cx.notify();
+                                        }))
+                                        .child(format!(
+                                            "{} ({})",
+                                            item.source_label, item.config.model
+                                        ))
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("rescan-local-ai")
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(7.0))
+                            .bg(theme.card_bg)
+                            .border_1()
+                            .border_color(theme.border)
+                            .text_xs()
+                            .text_color(theme.text_secondary)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_discovered_providers();
+                                cx.notify();
+                            }))
+                            .child("重扫本机配置"),
+                    ),
+            )
+            .child(
                 div()
                     .flex()
                     .items_center()

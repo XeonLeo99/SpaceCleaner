@@ -12,6 +12,7 @@ use space_ai::client::{
     AiAnalysisResult, RemoteBalanceResult, ask_about_node, diagnose_disk, query_remote_balance,
 };
 use space_ai::context::{build_ai_summary, build_node_question_context};
+use space_ai::discovery::{DiscoveredProvider, discover_local_providers};
 use space_ai::provider::{Currency, PROVIDER_PRESETS, ProviderConfig};
 use space_ai::quota::{QuotaSource, QuotaTracker};
 use space_ai::rules::{QuickScanReport, RiskTier, quick_scan_tree};
@@ -158,6 +159,8 @@ pub struct SpaceCleanerApp {
     pub(crate) dup_groups: Vec<DuplicateGroup>,
 
     // Phase 3: Persisted AI provider, DPAPI key, Quota & Responses
+    pub(crate) discovered_providers: Vec<DiscoveredProvider>,
+    pub(crate) active_discovered_label: Option<String>,
     pub(crate) persisted: PersistedConfig,
     pub(crate) api_key_draft: String,
     pub(crate) base_url_draft: String,
@@ -191,8 +194,26 @@ impl SpaceCleanerApp {
         let focus_handle = cx.focus_handle();
         let drives = list_windows_drives();
         let elevated = is_elevated();
-        let persisted = load_config();
-        let api_key_draft = persisted.decrypt_api_key();
+        let mut persisted = load_config();
+        let mut api_key_draft = persisted.decrypt_api_key();
+        let discovered_providers = discover_local_providers();
+        let mut active_discovered_label = None;
+        let mut auto_loaded_notice = None;
+        let mut auto_fetch_balance = false;
+
+        if api_key_draft.is_empty() {
+            if let Some(first) = discovered_providers.first() {
+                persisted.provider = first.config.clone();
+                api_key_draft = first.api_key.clone();
+                active_discovered_label = Some(first.source_label.clone());
+                auto_fetch_balance = first.config.supports_remote_balance;
+                auto_loaded_notice = Some(format!(
+                    "已自动读取本机 AI 配置：{}（{}）",
+                    first.source_label, first.config.model
+                ));
+            }
+        }
+
         let base_url_draft = persisted.provider.base_url.clone();
         let model_draft = persisted.provider.model.clone();
         let budget_val = persisted.provider.budget_limit.unwrap_or(50.0);
@@ -234,13 +255,16 @@ impl SpaceCleanerApp {
             show_inspector: true,
             show_settings: false,
             active_scan: None,
-            status_notice: Some("选择左侧磁盘或快捷目录开始扫描".into()),
+            status_notice: auto_loaded_notice
+                .or_else(|| Some("选择左侧磁盘或快捷目录开始扫描".into())),
             treemap_state: Rc::new(RefCell::new(TreemapState::default())),
             changes: Vec::new(),
             prev_snapshot_time: None,
             dup_min_idx: 1,
             active_dupes: None,
             dup_groups: Vec::new(),
+            discovered_providers,
+            active_discovered_label,
             persisted,
             api_key_draft,
             base_url_draft,
@@ -260,6 +284,10 @@ impl SpaceCleanerApp {
             last_cleanup_report: None,
             backups,
         };
+
+        if auto_fetch_balance {
+            app.trigger_balance_refresh();
+        }
 
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
@@ -669,10 +697,47 @@ impl SpaceCleanerApp {
         }
     }
 
+    pub(crate) fn apply_discovered_provider(&mut self, idx: usize) {
+        let Some(item) = self.discovered_providers.get(idx).cloned() else {
+            return;
+        };
+        self.persisted.provider = item.config.clone();
+        self.api_key_draft = item.api_key;
+        self.base_url_draft = item.config.base_url;
+        self.model_draft = item.config.model.clone();
+        let budget = item.config.budget_limit.unwrap_or(50.0);
+        self.budget_draft = format!("{budget:.2}");
+        self.active_discovered_label = Some(item.source_label.clone());
+        self.quota = QuotaTracker::new(
+            item.config.currency,
+            QuotaSource::LocalBudget {
+                total_budget: budget,
+                spent_total: self.persisted.spent_total,
+            },
+        );
+        self.save_provider_settings();
+        self.status_notice = Some(format!(
+            "已切换并导入本机配置：{}（{}）",
+            item.source_label, item.config.model
+        ));
+        if item.config.supports_remote_balance {
+            self.trigger_balance_refresh();
+        }
+    }
+
+    pub(crate) fn refresh_discovered_providers(&mut self) {
+        self.discovered_providers = discover_local_providers();
+        self.status_notice = Some(format!(
+            "重新扫描完成：共发现 {} 个本机已有 AI 配置",
+            self.discovered_providers.len()
+        ));
+    }
+
     pub(crate) fn select_provider_preset(&mut self, idx: usize) {
         if idx >= PROVIDER_PRESETS.len() {
             return;
         }
+        self.active_discovered_label = None;
         let preset = &PROVIDER_PRESETS[idx];
         self.persisted.active_preset_idx = idx;
         self.persisted.provider = ProviderConfig::from_preset(preset);
