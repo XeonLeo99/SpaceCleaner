@@ -46,8 +46,14 @@ impl PreparedScan {
             .chain(report.tier2)
             .filter_map(|c| cleanup::candidate(&tree, &full, c.node, false))
             .collect();
+        let build = dev_cache::find(&tree, &full, tree.root);
+        candidates.retain(|item| {
+            !build.iter().any(|id| {
+                tree.subtree(item.node).contains(id) || tree.subtree(*id).contains(&item.node)
+            })
+        });
         candidates.extend(
-            dev_cache::find(&tree, &full, tree.root)
+            build
                 .into_iter()
                 .filter_map(|id| cleanup::candidate(&tree, &full, id, false)),
         );

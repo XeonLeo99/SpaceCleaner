@@ -42,10 +42,14 @@ fn local_action(path: &Path, tier: RiskTier, is_dir: bool) -> CleanupActionKind 
 }
 
 impl SelectableCleanupItem {
+    pub(crate) fn rebuildable(&self) -> bool {
+        self.action == CleanupActionKind::PurgeBuildCache
+            && !Path::new(&self.path)
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("files-2.1"))
+    }
     pub(super) fn focused_review(&self) -> bool {
-        self.contents_only()
-            || (self.source == "开发缓存结构核验"
-                && self.action == CleanupActionKind::BackupAndClean)
+        self.contents_only() || self.action == CleanupActionKind::PurgeBuildCache
     }
     // Only regenerable catalog caches can use the contents-only route.
     pub(super) fn contents_only(&self) -> bool {
@@ -73,21 +77,15 @@ pub(super) fn candidate(
         .map(|e| e.software.clone())
         .unwrap_or_default();
     let (tier, mut title, effect, action, source) = if node.is_dir()
-        && classify_path(&path).is_none()
-        && let Some((owner, title, effect)) = dev_cache::identify(tree, id)
+        && let Some((owner, title, effect)) = dev_cache::verified(tree, id)
     {
-        if !space_ai::rules::reviewable_directory(tree, id)
-            || opportunities::ordinary_location(&path).is_none()
-        {
-            return None;
-        }
         software = owner.to_owned();
         (
             RiskTier::Tier2Confirm,
             title.to_owned(),
             effect,
-            CleanupActionKind::BackupAndClean,
-            "开发缓存结构核验",
+            CleanupActionKind::PurgeBuildCache,
+            "开发缓存",
         )
     } else if !space_ai::rules::eligible_node(tree, id) {
         return None;
@@ -103,14 +101,14 @@ pub(super) fn candidate(
         (
             RiskTier::Tier2Confirm,
             node.name().to_string(),
-            "手动选择的文件，请确认无需保留",
+            "你选中了这个文件。移入回收站后，可以从那里还原。",
             CleanupActionKind::RecycleBin,
             "手动选择",
         )
     } else {
         return None;
     };
-    if source == "开发缓存结构核验" && software == "Cargo" {
+    if action == CleanupActionKind::PurgeBuildCache && software == "Cargo" {
         let component = if node.lname() == "out" {
             path.ancestors()
                 .nth(2)
@@ -543,6 +541,32 @@ impl SpaceCleanerApp {
         ));
     }
 
+    pub(crate) fn select_rebuildable(&mut self) {
+        if self.cleanup_busy || self.active_scan.is_some() || self.stale_tree {
+            return;
+        }
+        let mut added = 0;
+        let mut skipped = 0;
+        for idx in self.assistant.local_review.clone() {
+            let Some(item) = self.cleanup_items.get(idx) else {
+                continue;
+            };
+            if !item.rebuildable() || item.selected {
+                continue;
+            }
+            self.toggle_pending(idx);
+            if self.cleanup_items[idx].selected {
+                added += 1;
+            } else {
+                skipped += 1;
+            }
+        }
+        self.undo_pending = None;
+        self.set_notice(format!(
+            "已加入 {added} 项可重建缓存，跳过 {skipped} 项。还没有删除文件。"
+        ));
+    }
+
     pub(crate) fn toggle_pending(&mut self, idx: usize) {
         if self.cleanup_busy || self.active_scan.is_some() || self.stale_tree {
             return;
@@ -831,12 +855,13 @@ impl SpaceCleanerApp {
         self.cleanup_progress = Default::default();
         let progress = self.cleanup_progress.clone();
         let groups = self.duplicate_guards.clone();
+        let scan = self.tree.clone();
         std::thread::spawn(move || {
             if let Err(err) = verify_retained_copies(&jobs, &groups) {
                 let _ = tx.send(AsyncAiMsg::CleanupRejected(err));
                 return;
             }
-            let report = execute_cleanup_batch(&jobs, &progress);
+            let report = execute_scanned_batch(&jobs, &progress, scan.as_deref());
             let _ = tx.send(AsyncAiMsg::CleanupDone(
                 report,
                 list_windows_drives(),

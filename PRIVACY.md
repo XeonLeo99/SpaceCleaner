@@ -26,7 +26,7 @@
 | `impact.dat` | DPAPI 加密的累计与分盘实测变化、上次清理后容量、卷和去重指纹。没有额外的文件明细。 |
 | `analysis.dat`、`cleanup.dat`、`operation.pending` | 最近 30 条分析、20 条清理记录及未完成操作清单，使用当前用户的 DPAPI 加密。 |
 
-导出的 JSON 摘要可能包含完整路径。「备份后清理」会自动选择有足够空间的磁盘，在盘根目录的 `SpaceCleanerBackups` 下保存文件副本及含原路径的 `manifest.json`，备份也可能与原文件同盘。导出文件和备份不受应用的 DPAPI 加密保护。
+导出的 JSON 摘要可能包含完整路径。「转存到其他盘」会在其他盘的 `SpaceCleanerBackups` 下保存文件副本及含原路径的 `manifest.json`。导出文件和备份不受应用的 DPAPI 加密保护。「永久清除缓存」不会创建备份。
 
 ## 如何移除数据？
 

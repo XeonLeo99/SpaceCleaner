@@ -333,7 +333,7 @@ impl SpaceCleanerApp {
             let r = &plan.result;
             let goal = plan.policy.goal;
             let q = format!(
-                "{}方案，目标 {}，本地估计直接释放 {}，可移入回收站 {}，需备份 {}。共 {} 项，最多列 20 项。解释取舍与影响，不能承诺释放或添加其他项目。",
+                "{}方案，目标 {}，预计直接腾出 {}，移入回收站 {}，转存到其他盘 {}。共 {} 项，最多列 20 项。解释取舍与影响，不能承诺释放或添加其他项目。",
                 ["保守", "均衡", "深度"][plan.policy.strategy],
                 format_bytes(goal),
                 format_bytes(r.immediate),

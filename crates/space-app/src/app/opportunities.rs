@@ -22,24 +22,24 @@ enum Kind {
 impl Kind {
     fn details(self) -> (&'static str, &'static str) {
         match self {
-            Self::Partial => ("旧下载分片", "放弃续传后可回收；再次下载需从头开始"),
-            Self::Temp => (
-                "旧临时文件",
-                "关闭相关程序，确认无需恢复编辑或安装进度后可回收",
+            Self::Partial => (
+                "未完成的下载",
+                "不打算续传就可以清掉。以后再下载要从头开始。",
             ),
-            Self::Dump => ("旧故障转储", "若已结束排障，可回收这份调试快照"),
-            Self::Log => ("旧日志", "若无需追溯这段记录，可回收该日志"),
+            Self::Temp => ("临时文件", "安装或编辑还没结束就先留着，否则可能丢失进度。"),
+            Self::Dump => ("崩溃记录", "不再排查这次崩溃，就可以清掉这份记录。"),
+            Self::Log => ("旧日志", "不需要查以前的运行记录就可以清掉。"),
             Self::WebCache => (
                 "网页缓存条目",
                 "匹配 Chromium 索引和数据文件结构。退出应用后复核，可能需要重新下载",
             ),
             Self::Installer => (
-                "下载的安装包",
-                "已安装且能重新下载时可回收；将失去这份离线安装包",
+                "安装包",
+                "软件装好后可以清掉安装包，不会卸载软件。想离线重装就留着。",
             ),
             Self::Archive => (
-                "旧压缩包或镜像",
-                "已解压且不再需要原包时可回收，先确认不是唯一备份",
+                "压缩包或镜像",
+                "已经解压、也不靠它做备份的话，可以清掉原包。",
             ),
             Self::Media => ("大影音文件", "可能是唯一原件。仅在已有副本或不再需要时回收"),
         }
@@ -104,30 +104,7 @@ fn kind(n: &Node, days: i64) -> Option<Kind> {
     }
 }
 
-/// None for managed data; otherwise whether the file is in a download folder.
-pub(super) fn ordinary_location(path: &Path) -> Option<bool> {
-    // Never substitute this heuristic for an owner's management policy, even
-    // when the catalog match itself has no cleanup permission (e.g. pip).
-    if space_ai::knowledge::identify(path).is_some() {
-        return None;
-    }
-    let mut download = false;
-    for part in path.parent().into_iter().flat_map(Path::iter) {
-        let name = part.to_string_lossy().to_lowercase();
-        match name.as_str() {
-            "windows" | "windows.old" | "programdata" | "windowsapps" | "systemapps"
-            | "recovery" | "msocache" | "config.msi" | "node_modules" | ".venv" | ".git"
-            | "steamapps" | "backup" | "backups" | "备份" | "dropbox" | "icloud drive"
-            | "google drive" | "appdata" | "packages" | "service worker" | "cachestorage"
-            | "indexeddb" => return None,
-            "downloads" | "download" | "下载" | "下载目录" | "迅雷下载" => {
-                download = true
-            }
-            _ => {}
-        }
-    }
-    Some(download)
-}
+pub(super) use space_ai::dev_cache::ordinary_location;
 
 fn appropriate(path: &Path, kind: Kind, n: &Node) -> bool {
     let Some(download) = ordinary_location(path) else {

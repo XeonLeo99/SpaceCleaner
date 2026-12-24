@@ -257,7 +257,20 @@ impl Evidence {
         let mut ids = HashSet::new();
         for &node in &roots {
             let n = &tree.nodes[node as usize];
-            if !n.is_dir() || (growth && node != id && space_ai::rules::eligible_node(tree, node)) {
+            if !n.is_dir() {
+                ids.insert(node);
+                continue;
+            }
+            let build = dev_cache::find(tree, vals, node);
+            if build.is_empty()
+                && growth
+                && node != id
+                && space_ai::rules::eligible_node(tree, node)
+            {
+                ids.insert(node);
+                continue;
+            }
+            if build.contains(&node) {
                 ids.insert(node);
                 continue;
             }
@@ -272,7 +285,7 @@ impl Evidence {
                 continue;
             }
             let rules = space_ai::rules::quick_scan_subtree(tree, vals, node, 1 << 20);
-            ids.extend(dev_cache::find(tree, vals, node));
+            ids.extend(build.iter().copied());
             out.stats.merge(rules.stats);
             ids.extend(
                 rules
@@ -280,6 +293,11 @@ impl Evidence {
                     .iter()
                     .chain(&rules.tier1)
                     .chain(&rules.tier2)
+                    .filter(|c| {
+                        !build.iter().any(|id| {
+                            tree.subtree(c.node).contains(id) || tree.subtree(*id).contains(&c.node)
+                        })
+                    })
                     .map(|c| c.node),
             );
         }
@@ -521,11 +539,11 @@ mod tests {
             title: String::new(),
         };
         report.hits.push(hit.clone());
-        assert_eq!(report.review_condition(&item).as_deref(), Some("已解压？"));
+        assert_eq!(report.review_rank(&item), Some(0));
         report.hits[0].tier = RiskTier::Tier0Safe;
-        assert!(report.review_condition(&item).is_none());
+        assert!(report.review_rank(&item).is_none());
         report.hits.push(hit);
-        assert!(report.review_condition(&item).is_none());
+        assert!(report.review_rank(&item).is_none());
         report.only_safe = true;
         assert!(
             Evidence::collect(&tree, &vals, 1, &report, &[], &[], &[], None)
@@ -535,7 +553,7 @@ mod tests {
     }
 
     #[test]
-    fn nonstandard_gradle_requires_backup_and_honors_retention_and_protected_children() {
+    fn nonstandard_gradle_requires_confirmation_and_honors_retention_and_protected_children() {
         let tree = Tree::from_scan(
             node(
                 "caches",
@@ -560,9 +578,20 @@ mod tests {
             (c.tier, c.action, c.selected),
             (
                 RiskTier::Tier2Confirm,
-                CleanupActionKind::BackupAndClean,
+                CleanupActionKind::PurgeBuildCache,
                 false
             )
+        );
+        let preview = space_ai::planner::preview(&[c.as_candidate(0, None)]);
+        assert_eq!(
+            (preview.immediate, preview.recyclable, preview.backup),
+            (350 << 20, 0, 0)
+        );
+        assert!(c.rebuildable());
+        report.evidence = Some(Arc::new(proof));
+        let prompt = prepare(&tree, &vals, 0, &report, vec![], &Default::default(), &[]);
+        assert!(
+            prompt.content.contains("可直接重建") && prompt.content.contains("clear_build_cache")
         );
         assert!(
             Evidence::collect(&tree, &vals, 0, &report, &[], &[], &[tree.path_of(3)], None)
@@ -579,6 +608,64 @@ mod tests {
                 .candidates
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn downloaded_dependencies_are_separate_from_local_build_outputs() {
+        for base in [r"D:\cash\.actua-tools\gradle", r"C:\Users\Demo\.gradle"] {
+            let mut artifact = node("demo.jar", 772, vec![]);
+            for part in [
+                "27ea854a134c2f8ce5de60b521e1836bf125ac03",
+                "1.0",
+                "demo",
+                "org.example",
+                "files-2.1",
+            ] {
+                artifact = node(part, 0, vec![artifact]);
+            }
+            let caches = node(
+                "caches",
+                0,
+                vec![
+                    node(
+                        "modules-2",
+                        0,
+                        vec![node("modules-2.lock", 0, vec![]), artifact],
+                    ),
+                    node(
+                        "8.11",
+                        0,
+                        vec![node(
+                            "generated-gradle-jars",
+                            0,
+                            vec![
+                                node("generated-gradle-jars.lock", 0, vec![]),
+                                node("gradle-api-8.11.jar", 177, vec![]),
+                            ],
+                        )],
+                    ),
+                ],
+            );
+            let tree = Tree::from_scan(node("gradle", 0, vec![caches]), base.into());
+            let vals = tree.compute_values(SizeMode::OnDisk, &Filter::default(), false, false);
+            let proof = Evidence::collect(&tree, &vals, 0, &Report::default(), &[], &[], &[], None);
+            assert_eq!(proof.candidates.len(), 2);
+            assert_eq!(
+                proof
+                    .candidates
+                    .iter()
+                    .filter(|c| c.rebuildable())
+                    .map(|c| c.bytes)
+                    .sum::<u64>(),
+                177 << 20
+            );
+            assert!(
+                proof
+                    .candidates
+                    .iter()
+                    .all(|c| c.action == CleanupActionKind::PurgeBuildCache && !c.selected)
+            );
+        }
     }
 
     #[test]

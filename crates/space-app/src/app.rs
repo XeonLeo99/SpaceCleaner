@@ -1,7 +1,7 @@
 mod analysis;
 pub(crate) mod assistant;
 mod cleanup;
-mod dev_cache;
+use space_ai::dev_cache;
 pub(crate) mod dialogue;
 pub(crate) mod explorer;
 pub(crate) mod impact;
@@ -20,7 +20,7 @@ use gpui::{
 };
 use space_ai::cleaner::{
     BackupManifest, CleanupActionKind, CleanupBatchReport, CleanupJobItem, CleanupProgress,
-    OfficialCmd, delete_backup, execute_cleanup_batch, list_backups, restore_backup,
+    OfficialCmd, delete_backup, execute_scanned_batch, list_backups, restore_backup,
 };
 use space_ai::client::{
     AiAnalysisResult, RemoteBalanceResult, fetch_remote_models, query_remote_balance,

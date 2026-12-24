@@ -1,13 +1,10 @@
-//! Scan-only evidence for explicit review and backup. A cache layout is not
-//! permission to clean it; the caller checks eligibility and live identity.
+//! Scan evidence shared by recommendations and the confirmed cache executor.
 use space_core::model::{F_HIDDEN, Node, NodeKind, Tree, Values};
 use std::{cmp::Reverse, collections::BinaryHeap};
 
 const LIMIT: usize = 24;
-const CARGO_EFFECT: &str =
-    "请先停止 Cargo、rustc 和 IDE 构建，复核后备份清理。下次构建需重新编译，耗时会增加。";
-const GRADLE_EFFECT: &str =
-    "请先停止 Gradle 守护进程和 IDE 构建，复核后备份清理。下次构建需重新生成缓存，可能更慢。";
+const CARGO_EFFECT: &str = "下次编译会慢一些。等项目编译完再清理。";
+const GRADLE_EFFECT: &str = "下次打包时 Gradle 会自动重建，第一次会慢一些。";
 
 fn children<'a>(tree: &'a Tree, node: &'a Node) -> impl Iterator<Item = &'a Node> {
     node.children
@@ -184,7 +181,7 @@ fn transform(tree: &Tree, id: u32) -> bool {
     artifact
 }
 
-pub(super) fn identify(tree: &Tree, id: u32) -> Option<(&'static str, &'static str, &'static str)> {
+pub fn identify(tree: &Tree, id: u32) -> Option<(&'static str, &'static str, &'static str)> {
     let node = tree.nodes.get(id as usize)?;
     if id == tree.root || !node.is_dir() || node.flags & !F_HIDDEN != 0 || node.children.is_empty()
     {
@@ -234,8 +231,8 @@ pub(super) fn identify(tree: &Tree, id: u32) -> Option<(&'static str, &'static s
         {
             (
                 "Gradle",
-                "Gradle 依赖下载缓存",
-                "请先停止 Gradle 守护进程，确认各项目依赖仍可下载后再备份清理。下次构建需要联网，离线构建可能失败。",
+                "Gradle 下载的依赖包",
+                "下次打包要重新下载这些包。如果要离线工作，或用的是私有仓库，建议保留。",
             )
         }
         "build-cache-1"
@@ -290,8 +287,27 @@ pub(super) fn identify(tree: &Tree, id: u32) -> Option<(&'static str, &'static s
     (!path().any(android_data)).then_some(info)
 }
 
+/// A standard Gradle home may also match a broad catalog backup rule. Only
+/// approved payloads beneath its caches directory qualify for direct removal.
+pub fn verified(tree: &Tree, id: u32) -> Option<(&'static str, &'static str, &'static str)> {
+    let info = identify(tree, id)?;
+    let path = tree.path_of(id);
+    if ordinary_location(&path).is_none() {
+        let rule = crate::rules::classify_path(&path)?;
+        if info.0 != "Gradle"
+            || rule.tier != crate::rules::RiskTier::Tier2Confirm
+            || !crate::knowledge::identify(&path)?
+                .software
+                .eq_ignore_ascii_case("Gradle")
+        {
+            return None;
+        }
+    }
+    crate::rules::reviewable_directory(tree, id).then_some(info)
+}
+
 /// Include the selected directory itself, but never expand to its siblings.
-pub(super) fn find(tree: &Tree, vals: &Values, root: u32) -> Vec<u32> {
+pub fn find(tree: &Tree, vals: &Values, root: u32) -> Vec<u32> {
     let mut best = BinaryHeap::new();
     if tree.nodes.get(root as usize).is_none() {
         return Vec::new();
@@ -306,10 +322,7 @@ pub(super) fn find(tree: &Tree, vals: &Values, root: u32) -> Vec<u32> {
             || best.len() == LIMIT && best.peek().is_some_and(|&(size, _)| Reverse(bytes) >= size)
         {
             range.start = tree.subtree(id).end;
-        } else if identify(tree, id).is_some()
-            && super::opportunities::ordinary_location(&tree.path_of(id)).is_some()
-            && space_ai::rules::reviewable_directory(tree, id)
-        {
+        } else if verified(tree, id).is_some() {
             best.push((Reverse(bytes), id));
             if best.len() > LIMIT {
                 best.pop();
@@ -321,6 +334,29 @@ pub(super) fn find(tree: &Tree, vals: &Values, root: u32) -> Vec<u32> {
         .into_iter()
         .map(|(_, id)| id)
         .collect()
+}
+
+/// None for managed data; otherwise whether the file is in a download folder.
+pub fn ordinary_location(path: &std::path::Path) -> Option<bool> {
+    if crate::knowledge::identify(path).is_some() {
+        return None;
+    }
+    let mut download = false;
+    for part in path.parent().into_iter().flat_map(std::path::Path::iter) {
+        let name = part.to_string_lossy().to_lowercase();
+        match name.as_str() {
+            "windows" | "windows.old" | "programdata" | "windowsapps" | "systemapps"
+            | "recovery" | "msocache" | "config.msi" | "node_modules" | ".venv" | ".git"
+            | "steamapps" | "backup" | "backups" | "备份" | "dropbox" | "icloud drive"
+            | "google drive" | "appdata" | "packages" | "service worker" | "cachestorage"
+            | "indexeddb" => return None,
+            "downloads" | "download" | "下载" | "下载目录" | "迅雷下载" => {
+                download = true
+            }
+            _ => {}
+        }
+    }
+    Some(download)
 }
 
 #[cfg(test)]

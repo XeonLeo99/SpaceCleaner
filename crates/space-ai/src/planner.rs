@@ -189,7 +189,7 @@ fn overlaps(paths: &BTreeSet<PathBuf>, path: &Path) -> bool {
 
 fn priority(item: &Candidate) -> (usize, u8, Reverse<u64>, usize) {
     let effect = match item.action {
-        CleanupActionKind::Official(_) => 0,
+        CleanupActionKind::Official(_) | CleanupActionKind::PurgeBuildCache => 0,
         CleanupActionKind::RecycleContents => 1,
         CleanupActionKind::RecycleBin => 2,
         CleanupActionKind::BackupAndClean => 3,
@@ -237,7 +237,10 @@ pub fn alternative(candidates: &[Candidate], options: &Constraints, previous: &[
     ranked.retain(|(_, path)| !overlaps(&blocked, path));
     let excluded_count = candidates.len() - ranked.len();
     ranked.sort_by_key(|(item, _)| {
-        let deferred = !matches!(item.action, CleanupActionKind::Official(_));
+        let deferred = !matches!(
+            item.action,
+            CleanupActionKind::Official(_) | CleanupActionKind::PurgeBuildCache
+        );
         (options.goal > 0 && deferred, priority(item))
     });
 
@@ -264,10 +267,11 @@ pub fn alternative(candidates: &[Candidate], options: &Constraints, previous: &[
         selected.insert(path);
         result.indices.push(item.index);
         result.total = result.total.saturating_add(item.bytes);
-        // Recycling keeps the bytes on disk. Backup placement is only known
-        // during execution and may be on the source volume itself.
+        // Recycling holds the data; moving it to another volume is not net space.
         let bucket = match item.action {
-            CleanupActionKind::Official(_) => &mut result.immediate,
+            CleanupActionKind::Official(_) | CleanupActionKind::PurgeBuildCache => {
+                &mut result.immediate
+            }
             CleanupActionKind::RecycleBin | CleanupActionKind::RecycleContents => {
                 &mut result.recyclable
             }

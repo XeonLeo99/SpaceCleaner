@@ -2,7 +2,7 @@
 //! - Mandatory hard-redline & symlink/canonicalize escape guard
 //! - Running process blocker detection (Win32 ToolHelp32)
 //! - Tier 0: Windows Recycle Bin only (`ITransferSource::RecycleItem`)
-//! - Tier 1/2: Cross-drive backup with `manifest.json` (aborts deletion if backup fails)
+//! - Cross-drive backup or an explicitly confirmed, scan-bound build cache purge
 //! - Whitelisted official cleanup commands (never executes arbitrary LLM shell strings)
 //! - Real volume free-space delta measurement & 7-day rollback management
 
@@ -15,6 +15,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+mod build_cache;
 
 #[derive(Default)]
 pub struct CleanupProgress {
@@ -50,6 +51,7 @@ pub enum CleanupActionKind {
     RecycleBin,
     RecycleContents,
     BackupAndClean,
+    PurgeBuildCache,
     Official(OfficialCmd),
 }
 
@@ -100,10 +102,9 @@ fn reject_link(meta: &fs::Metadata) -> Result<()> {
 
 #[cfg(windows)]
 fn inspect_target(path: &Path) -> Result<(FileIdentity, fs::Metadata)> {
-    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
-        FILE_READ_ATTRIBUTES, FileIdInfo, GetFileInformationByHandleEx,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
     };
 
     // Read attributes and the full 128-bit ID (including on ReFS) from one handle.
@@ -113,6 +114,15 @@ fn inspect_target(path: &Path) -> Result<(FileIdentity, fs::Metadata)> {
         .open(path)?;
     let meta = file.metadata()?;
     reject_link(&meta)?;
+    Ok((handle_id(&file)?, meta))
+}
+
+#[cfg(windows)]
+fn handle_id(file: &fs::File) -> Result<FileIdentity> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
+    };
     let mut info = std::mem::MaybeUninit::<FILE_ID_INFO>::uninit();
     // SAFETY: the handle stays open, and the buffer matches FileIdInfo exactly.
     let info = unsafe {
@@ -134,7 +144,7 @@ fn inspect_target(path: &Path) -> Result<(FileIdentity, fs::Metadata)> {
     if identity.id == [0; 16] || identity.id == [0xff; 16] {
         bail!("无法获取有效的文件标识");
     }
-    Ok((identity, meta))
+    Ok(identity)
 }
 
 #[cfg(unix)]
@@ -336,26 +346,35 @@ fn check_subtree(path: &Path) -> Result<()> {
 }
 
 pub fn find_backup_root(avoid_drive: Option<char>, min_bytes: u64) -> Option<PathBuf> {
-    let drives = list_windows_drives();
+    backup_destination(&list_windows_drives(), avoid_drive, min_bytes)
+}
+
+fn backup_destination(
+    drives: &[space_core::model::DriveInfo],
+    avoid_drive: Option<char>,
+    min_bytes: u64,
+) -> Option<PathBuf> {
     let best = drives
         .iter()
         .filter(|d| {
             Some(d.letter.to_ascii_uppercase()) != avoid_drive.map(|c| c.to_ascii_uppercase())
         })
         .filter(|d| d.avail >= min_bytes)
-        .max_by_key(|d| d.avail)
-        .or_else(|| {
-            drives
-                .iter()
-                .filter(|d| d.avail >= min_bytes)
-                .max_by_key(|d| d.avail)
-        })?;
+        .max_by_key(|d| d.avail)?;
     Some(best.root.join(BACKUP_DIR_NAME))
 }
 
 pub fn execute_cleanup_batch(
     items: &[CleanupJobItem],
     progress: &CleanupProgress,
+) -> CleanupBatchReport {
+    execute_scanned_batch(items, progress, None)
+}
+
+pub fn execute_scanned_batch(
+    items: &[CleanupJobItem],
+    progress: &CleanupProgress,
+    scan: Option<&space_core::model::Tree>,
 ) -> CleanupBatchReport {
     progress.total.store(items.len(), Relaxed);
     let running_blockers = job_blockers(items);
@@ -376,6 +395,7 @@ pub fn execute_cleanup_batch(
             Err(e)
         } else {
             match item.action {
+                CleanupActionKind::PurgeBuildCache => build_cache::purge(item, scan, progress),
                 CleanupActionKind::Official(cmd) => run_official_cmd(cmd, item),
                 CleanupActionKind::RecycleBin => (|| {
                     let valid = validate_cleanup_target(&item.path)?;
@@ -409,13 +429,15 @@ pub fn execute_cleanup_batch(
                 CleanupActionKind::BackupAndClean => (|| {
                     let valid = validate_cleanup_target(&item.path)?;
                     check_subtree(&valid)?;
-                    let drive_char = valid.to_string_lossy().chars().next();
+                    let source = volume_root_of(&valid)
+                        .ok_or_else(|| anyhow::anyhow!("无法确认当前盘符，已跳过"))?;
+                    let drive_char = source.to_string_lossy().chars().next();
                     let need = item.estimated_bytes.saturating_add(512 * 1024 * 1024);
                     let manifest = match backup_manifest.as_mut() {
                         Some(m) => m,
                         None => {
                             let root = find_backup_root(drive_char, need).ok_or_else(|| {
-                                anyhow::anyhow!("未找到足够空间的备份盘，已中止清理以保障安全")
+                                anyhow::anyhow!("其他盘没有足够的空间存放副本，已保留原文件")
                             })?;
                             let id = format!(
                                 "backup_{}",
@@ -436,6 +458,12 @@ pub fn execute_cleanup_batch(
                             backup_manifest.as_mut().unwrap()
                         }
                     };
+                    if volume_root_of(Path::new(&manifest.backup_dir)) == Some(source)
+                        || file_identity(Path::new(&manifest.backup_dir))?.volume
+                            == item.expected_identity()?.volume
+                    {
+                        bail!("副本和原文件在同一盘，已跳过")
+                    }
                     let b_item = backup_single_path(
                         &valid,
                         &Path::new(&manifest.backup_dir).join(manifest.items.len().to_string()),
@@ -454,7 +482,10 @@ pub fn execute_cleanup_batch(
                     if skipped > 0 {
                         bail!("已备份，部分完成（跳过 {skipped} 个占用项目）")
                     } else {
-                        Ok("已备份并安全清理".to_string())
+                        Ok(format!(
+                            "已转存到 {}，可从「备份与恢复」还原",
+                            manifest.backup_dir
+                        ))
                     }
                 })(),
             }
@@ -940,6 +971,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn transfer_never_falls_back_to_source_volume() {
+        let drive = |letter: char, avail| space_core::model::DriveInfo {
+            letter,
+            root: format!("{letter}:\\").into(),
+            label: String::new(),
+            fs_name: "NTFS".into(),
+            total: 1000,
+            used: 1000 - avail,
+            avail,
+        };
+        let drives = [drive('D', 900), drive('E', 100)];
+        assert!(backup_destination(&drives, Some('d'), 101).is_none());
+        assert_eq!(
+            backup_destination(&drives, Some('d'), 100),
+            Some(drives[1].root.join(BACKUP_DIR_NAME))
+        );
+    }
     #[test]
     fn redline_path_is_always_rejected_by_cleaner() {
         assert!(validate_cleanup_target(Path::new(r"C:\Windows\System32")).is_err());

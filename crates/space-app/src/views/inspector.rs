@@ -687,7 +687,12 @@ impl SpaceCleanerApp {
             )
             .child(label(location.to_owned(), t).text_ellipsis_middle())
             .child(details)
-            .child(note(item.side_effect.clone(), t))
+            .when(
+                !item.rebuildable()
+                    || !self.assistant.local_review.contains(&idx)
+                    || !self.show_result,
+                |el| el.child(note(item.side_effect.clone(), t)),
+            )
             .child(actions)
     }
 

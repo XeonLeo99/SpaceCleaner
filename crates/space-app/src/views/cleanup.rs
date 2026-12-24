@@ -5,7 +5,8 @@ pub(super) fn action_label(action: CleanupActionKind) -> &'static str {
     match action {
         CleanupActionKind::RecycleBin => "移入回收站",
         CleanupActionKind::RecycleContents => "仅内容移入回收站",
-        CleanupActionKind::BackupAndClean => "备份后清理",
+        CleanupActionKind::BackupAndClean => "转存到其他盘 · 总占用不变",
+        CleanupActionKind::PurgeBuildCache => "永久清除缓存 · 不留备份",
         CleanupActionKind::Official(cmd) => cmd.label(),
     }
 }
@@ -159,7 +160,7 @@ impl SpaceCleanerApp {
             }
             CleanupPage::Backups => {
                 if self.backups.is_empty() {
-                    pane = pane.child(note("暂无备份。备份后清理的内容可在这里恢复。", t));
+                    pane = pane.child(note("暂无备份。转存到其他盘的文件可以在这里恢复。", t));
                 }
                 for (idx, b) in self.backups.iter().enumerate() {
                     pane =
@@ -426,15 +427,6 @@ impl SpaceCleanerApp {
                                 note("模型与本地规则有分歧，已关闭快捷清理。", t)
                                     .text_color(t.warning),
                             );
-                        } else if self.assistant.local_review.contains(&idx)
-                            && let Some(reason) = self
-                                .assistant
-                                .current
-                                .as_ref()
-                                .and_then(|r| r.review_condition(item))
-                        {
-                            item_card = item_card
-                                .child(note(format!("AI 复核 · {reason}"), t).text_color(t.accent));
                         }
                         let mut buttons = row().child(btn(
                             format!("clean-open-{idx}"),
@@ -562,9 +554,45 @@ impl SpaceCleanerApp {
         cx: &mut Context<Self>,
     ) -> Div {
         let mut body = scroll("confirm-list").p(px(4.));
+        let mut confirm_label = "确认执行";
         let title = match confirmation {
             Confirmation::Jobs(jobs) => {
-                body = body.child(super::insights::forecast(&self.preview_jobs(jobs), t));
+                let plan = self.preview_jobs(jobs);
+                body = body.child(super::insights::forecast(&plan, t));
+                let caches: Vec<_> = jobs
+                    .iter()
+                    .filter(|j| j.action == CleanupActionKind::PurgeBuildCache)
+                    .collect();
+                if !caches.is_empty() {
+                    confirm_label = if caches.len() == jobs.len() {
+                        "确认永久清除缓存"
+                    } else {
+                        "确认执行并永久清除缓存"
+                    };
+                    body = body.child(
+                        heading(
+                            format!(
+                                "{} 项构建缓存将永久删除，不进回收站，也不创建备份。",
+                                caches.len()
+                            ),
+                            t,
+                        )
+                        .text_color(t.danger),
+                    );
+                    if caches.iter().any(|j| {
+                        j.path
+                            .file_name()
+                            .is_some_and(|name| name.eq_ignore_ascii_case("files-2.1"))
+                    }) {
+                        body=body.child(note("包含已下载的依赖包。下次构建需要联网；如果仓库不再提供这些包，项目可能无法构建。",t).text_color(t.warning));
+                    }
+                }
+                if plan.backup > 0 {
+                    body = body.child(note(
+                        "其他盘空间不足时会保留原文件。转存成功后可在「备份与恢复」还原。",
+                        t,
+                    ));
+                }
                 for job in jobs {
                     let mut item = card(t)
                         .child(heading(
@@ -601,10 +629,6 @@ impl SpaceCleanerApp {
                         .text_color(t.warning),
                     );
                 }
-                body = body.child(note(
-                    "预计处理容量不等于立即释放的空间。移入回收站的项目仍占用磁盘。",
-                    t,
-                ));
                 format!(
                     "确认处理 {} 项 · 约 {}",
                     jobs.len(),
@@ -655,8 +679,11 @@ impl SpaceCleanerApp {
                             a.confirmation = None
                         }))
                         .child(
-                            primary(btn("confirm-job", "确认执行", t, cx, |a, _| a.confirm()), t)
-                                .bg(t.danger),
+                            primary(
+                                btn("confirm-job", confirm_label, t, cx, |a, _| a.confirm()),
+                                t,
+                            )
+                            .bg(t.danger),
                         ),
                 ),
         )

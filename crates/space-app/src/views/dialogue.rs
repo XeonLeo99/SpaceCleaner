@@ -180,7 +180,7 @@ impl SpaceCleanerApp {
                         )),
                 )
                 .child(
-                    heading(format!("预计直接释放 {}", format_bytes(p.immediate)), t)
+                    heading(format!("预计可腾出 {}", format_bytes(p.immediate)), t)
                         .text_color(t.success),
                 )
                 .child(meter(
@@ -190,7 +190,7 @@ impl SpaceCleanerApp {
                 ))
                 .child(note(
                     format!(
-                        "回收站 {} · 备份 {}",
+                        "回收站 {} · 跨盘转存 {}",
                         format_bytes(p.recyclable),
                         format_bytes(p.backup)
                     ),

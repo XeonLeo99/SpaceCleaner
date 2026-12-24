@@ -2,6 +2,27 @@
 use super::*;
 use crate::app::assistant::evidence::Evidence;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReviewGroup {
+    Rebuild,
+    Download,
+    File,
+    Other,
+    Transfer,
+}
+
+impl ReviewGroup {
+    fn of(item: &crate::app::SelectableCleanupItem) -> Self {
+        match item.action {
+            CleanupActionKind::PurgeBuildCache if item.rebuildable() => Self::Rebuild,
+            CleanupActionKind::PurgeBuildCache => Self::Download,
+            CleanupActionKind::BackupAndClean => Self::Transfer,
+            _ if item.manual_file() => Self::File,
+            _ => Self::Other,
+        }
+    }
+}
+
 impl SpaceCleanerApp {
     pub(super) fn diagnosis_actions(
         &self,
@@ -67,53 +88,95 @@ impl SpaceCleanerApp {
         }
         let review = &self.assistant.local_review;
         let mut shown = 0;
-        for (group, title) in [(1, "需先备份"), (0, "单文件复核"), (2, "按本地规则复核")]
-        {
+        use ReviewGroup::*;
+        for (group, title) in [
+            (Rebuild, "可重建缓存"),
+            (Download, "需要重新下载"),
+            (File, "文件整理"),
+            (Other, "其他建议"),
+            (Transfer, "转存到其他盘"),
+        ] {
             let rows: Vec<_> = review
                 .iter()
                 .copied()
-                .filter(|&i| {
-                    let item = &self.cleanup_items[i];
-                    group
-                        == if item.manual_file() {
-                            0
-                        } else if item.action == CleanupActionKind::BackupAndClean {
-                            1
-                        } else {
-                            2
-                        }
-                })
+                .filter(|&i| ReviewGroup::of(&self.cleanup_items[i]) == group)
                 .collect();
             if rows.is_empty() {
                 continue;
             }
             let bytes = rows.iter().map(|&i| self.cleanup_items[i].bytes).sum();
-            body = body.child(
-                heading(
-                    format!("{title} · {} 项 · {}", rows.len(), format_bytes(bytes)),
-                    t,
-                )
-                .text_color(t.warning),
-            );
-            if group == 0 {
+            let caption = if group == Rebuild {
+                format!("{title} · 预计腾出 {}", format_bytes(bytes))
+            } else {
+                format!("{title} · {} 项 · {}", rows.len(), format_bytes(bytes))
+            };
+            body = body.child(heading(caption, t).text_color(if group == Rebuild {
+                t.accent
+            } else {
+                t.text
+            }));
+            if group == Rebuild {
+                let remaining = rows
+                    .iter()
+                    .filter(|&&i| !self.cleanup_items[i].selected)
+                    .count();
+                let owners = rows
+                    .iter()
+                    .map(|&i| self.cleanup_items[i].software.as_str())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect::<Vec<_>>()
+                    .join("、");
                 body = body.child(note(
-                    "按文件类型、时间和大小筛选。逐项选入回收站清单，不计入直接释放。",
+                    format!(
+                        "等编译结束就能清掉这 {} 项。下次编译时 {owners} 会重新生成，速度会慢一些。",
+                        rows.len()
+                    ),
                     t,
                 ));
+                if rows.len() > 1 {
+                    body = body.child(note("确认后永久清除，不留备份。下载的包要另选。", t));
+                    let mut controls = row();
+                    if remaining > 0 {
+                        controls = controls.child(primary(
+                            btn(
+                                "pick-rebuildable",
+                                format!("加入待清理 · {remaining} 项"),
+                                t,
+                                cx,
+                                |a, _| a.select_rebuildable(),
+                            ),
+                            t,
+                        ));
+                    }
+                    body = body.child(controls.child(btn(
+                        "see-rebuildable",
+                        if self.assistant.show_build_items {
+                            "收起明细"
+                        } else {
+                            "逐项查看"
+                        },
+                        t,
+                        cx,
+                        |a, _| a.assistant.show_build_items = !a.assistant.show_build_items,
+                    )));
+                    if !self.assistant.show_build_items {
+                        shown += rows.len();
+                        continue;
+                    }
+                }
+            } else if group == Transfer {
+                body = body.child(note("原盘能腾出空间，但其他盘会增加同等占用。", t));
+            } else if group == File {
+                body = body.child(note("移入回收站后，清空回收站才会腾出空间。", t));
             }
-            for &i in rows.iter().take(3) {
+            let limit = if group == Rebuild { rows.len() } else { 3 };
+            for &i in rows.iter().take(limit) {
                 let item = &self.cleanup_items[i];
                 if self.ai_manual.contains(&item.node) {
                     body = body.child(
                         note("模型与本地规则有分歧，已关闭快捷清理。", t).text_color(t.warning),
                     );
-                } else if let Some(reason) = self
-                    .assistant
-                    .current
-                    .as_ref()
-                    .and_then(|r| r.review_condition(item))
-                {
-                    body = body.child(note(format!("AI 复核 · {reason}"), t).text_color(t.accent));
                 }
                 body = body.child(self.suggestion_row(i, false, t, cx));
                 shown += 1;

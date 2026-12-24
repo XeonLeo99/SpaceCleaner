@@ -117,7 +117,9 @@ pub(super) fn prepare(
             .and_then(|e| e.candidates.iter().find(|c| Path::new(&c.path) == path));
         if let Some(c) = candidate {
             let manual = c.manual_file()
-                || tree.nodes[c.node as usize].is_dir() && matches!(kind, "目标" | "选中");
+                || tree.nodes[c.node as usize].is_dir()
+                    && matches!(kind, "目标" | "选中")
+                    && c.action != CleanupActionKind::PurgeBuildCache;
             row["类型"] = json!(if manual { "逐项复核" } else { "候选" });
             row["风险"] = json!(c.tier);
             row["类别"] = json!(if c.software == "Cargo" {
@@ -132,6 +134,7 @@ pub(super) fn prepare(
                 match c.action {
                     CleanupActionKind::RecycleBin | CleanupActionKind::RecycleContents => "recycle",
                     CleanupActionKind::BackupAndClean => "backup_clean",
+                    CleanupActionKind::PurgeBuildCache => "clear_build_cache",
                     CleanupActionKind::Official(OfficialCmd::PipCachePurge) => "pip_purge",
                     CleanupActionKind::Official(OfficialCmd::NpmCacheClean) => "npm_clean",
                     _ => "manual",
@@ -145,7 +148,11 @@ pub(super) fn prepare(
                     && let Some(rule) = classify_path(&path)
                 {
                     row["风险"] = json!(rule.tier);
-                    row["处理"] = json!(rule.recommended_action);
+                    row["处理"] = json!(if rule.tier == RiskTier::Tier0Safe {
+                        rule.recommended_action
+                    } else {
+                        "转存到其他盘，总占用不变"
+                    });
                 }
             }
         } else if let Some(rule) = classify_path(&path)
@@ -276,11 +283,30 @@ pub(super) fn prepare(
     }
     let mut data = json!({"项目":rows});
     if let Some(e) = &report.evidence {
+        for (rebuildable, label) in [(true, "可直接重建"), (false, "另选，需重新下载")]
+        {
+            let items = e.candidates.iter().filter(|c| {
+                c.action == CleanupActionKind::PurgeBuildCache && c.rebuildable() == rebuildable
+            });
+            let count = items.clone().count();
+            if count > 0 {
+                data["构建缓存汇总（含已列明细，勿重复相加）"][label] =
+                    json!({"项":count,"预计释放B":items.map(|c|c.bytes).sum::<u64>()});
+            }
+        }
         let stats = e.compact(&paths, tree);
         if !stats.is_empty() {
             data["本地实测"] = json!(stats);
         }
-        if e.candidates.is_empty() {
+        if !e.candidates.is_empty()
+            && e.candidates
+                .iter()
+                .all(|c| c.action == CleanupActionKind::PurgeBuildCache)
+        {
+            data["本地结论"] = json!(
+                "构建缓存由本机按目录结构核验。汇总已包含下方明细，请勿重复相加；可重建缓存与下载依赖分开处理。用户不需要逐项回答问题。建议等构建结束后，由用户选择可重建缓存，再一次性清除。"
+            );
+        } else if e.candidates.is_empty() {
             data["本地结论"] = json!(
                 "无匹配项。优先指出同大小文件可查重或具体占用来源的管理方式；无法判断时说明缺少的证据，不把整个目录判为垃圾。"
             );

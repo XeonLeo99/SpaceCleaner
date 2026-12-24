@@ -2,6 +2,7 @@ pub mod cleaner;
 pub mod client;
 pub mod context;
 pub mod conversation;
+pub mod dev_cache;
 pub mod discovery;
 pub mod knowledge;
 pub mod planner;

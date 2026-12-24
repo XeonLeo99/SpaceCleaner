@@ -104,7 +104,7 @@ pub fn system_prompt(single: bool) -> String {
         "按收益和风险排序。区分实际增量与当前占用，不能把回收站或备份当成直接释放。"
     };
     format!(
-        "{CHAT_PROMPT}首句给出最值得处理的具体项目、容量及操作条件。{mode}对候选和逐项复核按收益排序。每个条件性建议须关联清单具体项，用 reason 给出可回答的判断条件，如“已完成安装且能重新下载吗？”，避免“确认无需保留”等空话。逐项复核用 manual，仅供选择，不计入低风险或直接释放。不能整删仍可处理子项。不编造归属或重复关系。清单只允许候选和逐项复核，原样复制 path、风险和动作码。末尾附 ```json 代码块，无项目则数组为空：\n{{\"suggestions\":[{{\"path\":\"原值\",\"tier\":\"Tier0Safe|Tier1Caution|Tier2Confirm\",\"action\":\"manual|recycle|backup_clean|pip_purge|npm_clean\",\"reason\":\"条件\",\"side_effect\":\"影响\"}}]}}"
+        "{CHAT_PROMPT}先说最值得清什么、预计能腾多少空间。{mode}同类项目合并成一句日常用语，不反问，不要求用户核对技术细节，不复述清单。例如：下次打包会重新下载这些包，近期要离线工作就先留着。clear_build_cache 是用户确认后永久清除的构建缓存，不备份，不进回收站。manual 只供选择，recycle 需清空回收站才释放，backup_clean 只是换盘存放，都不计入立即释放。只引用候选和逐项复核的原始 path、风险和动作码，按优先级排序，不猜测路径和运行状态。末尾附 ```json 代码块，无项目则数组为空：\n{{\"suggestions\":[{{\"path\":\"原值\",\"tier\":\"Tier0Safe|Tier1Caution|Tier2Confirm\",\"action\":\"manual|recycle|clear_build_cache|backup_clean|pip_purge|npm_clean\"}}]}}"
     )
 }
 

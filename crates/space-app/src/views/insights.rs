@@ -5,22 +5,28 @@ pub(super) fn forecast(plan: &Plan, t: AppleTheme) -> Div {
     card(t)
         .child(
             row().justify_between().child(heading("清理预演", t)).child(
-                heading(format!("预计直接释放 {}", format_bytes(plan.immediate)), t)
+                heading(format!("预计可腾出 {}", format_bytes(plan.immediate)), t)
                     .text_color(t.success),
             ),
         )
-        .child(
-            row()
-                .child(note(
-                    format!("移入回收站 {}", format_bytes(plan.recyclable)),
-                    t,
-                ))
-                .child(note(format!("需备份 {}", format_bytes(plan.backup)), t)),
-        )
-        .child(note(
-            "回收站和备份仍会占用空间。执行后按磁盘可用容量的实际变化统计。",
-            t,
-        ))
+        .when(plan.recyclable > 0, |el| {
+            el.child(note(
+                format!(
+                    "另有 {} 移入回收站，清空后才释放。",
+                    format_bytes(plan.recyclable)
+                ),
+                t,
+            ))
+        })
+        .when(plan.backup > 0, |el| {
+            el.child(note(
+                format!(
+                    "另有 {} 转存到其他盘：原盘腾出空间，电脑总占用不变。",
+                    format_bytes(plan.backup)
+                ),
+                t,
+            ))
+        })
 }
 
 impl SpaceCleanerApp {
@@ -565,7 +571,7 @@ impl SpaceCleanerApp {
             pane = pane.child(
                 note(
                     format!(
-                        "已识别的保留条件：{}。请核对是否符合要求。",
+                        "保护条件：{}。",
                         if kept.is_empty() {
                             "无".into()
                         } else {

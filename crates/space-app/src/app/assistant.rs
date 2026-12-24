@@ -60,10 +60,6 @@ pub(crate) struct Report {
 }
 
 impl Report {
-    pub(crate) fn review_condition(&self, item: &SelectableCleanupItem) -> Option<String> {
-        let text = self.hits[self.review_rank(item)?].reason.trim();
-        (!text.is_empty()).then(|| text.chars().filter(|c| !c.is_control()).take(100).collect())
-    }
     pub(crate) fn review_rank(&self, item: &SelectableCleanupItem) -> Option<usize> {
         let mut matches = self
             .hits
@@ -75,7 +71,9 @@ impl Report {
             return None;
         }
         (s.action == "manual" && (item.manual_file() || item.focused_review())
-            || (s.action == "backup_clean" && item.action == CleanupActionKind::BackupAndClean))
+            || (s.action == "backup_clean" && item.action == CleanupActionKind::BackupAndClean)
+            || (s.action == "clear_build_cache"
+                && item.action == CleanupActionKind::PurgeBuildCache))
             .then_some(rank)
     }
     fn accepts(
@@ -149,6 +147,7 @@ pub(crate) struct Assistant {
     pub generation: u64,
     pub preview_first: bool,
     pub local_review: Vec<usize>,
+    pub show_build_items: bool,
     pub dismissed: Vec<(usize, bool)>,
     pub filtered: usize,
 }
@@ -168,6 +167,7 @@ impl Assistant {
         self.current = None;
         self.filtered = 0;
         self.local_review.clear();
+        self.show_build_items = false;
         self.dismissed.clear();
     }
 }
@@ -184,9 +184,9 @@ impl SpaceCleanerApp {
     }
     pub(crate) fn analyze(&mut self, id: u32, single: bool) {
         let question = if single {
-            "根据文件组成和本地检查，直接给出处理结论、容量和影响。"
+            "这里哪些可以清理？能腾出多少空间？"
         } else {
-            "找出空间主要用在哪里，按收益给出具体清理清单和应保留的内容。"
+            "哪些文件最占空间？先清理什么最划算？"
         };
         self.request(id, single, question.into(), Intent::Diagnose);
     }
