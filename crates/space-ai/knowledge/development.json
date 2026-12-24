@@ -101,11 +101,64 @@
     },
     {
       "software": "Visual Studio Code",
-      "paths": ["%APPDATA%/Code/GPUCache", "%APPDATA%/Code/Code Cache"],
+      "paths": ["%APPDATA%/Code/Cache/Cache_Data", "%APPDATA%/Code - Insiders/Cache/Cache_Data"],
+      "description": "VS Code 及 Insiders 界面的 HTTP 资源缓存。",
+      "side_effect": "下次查看扩展市场等页面时需联网重新加载图片等资源。",
+      "regenerable": true, "related_processes": ["Code.exe", "Code - Insiders.exe"],
+      "cleanup": {"tier": "Tier0Safe", "title": "VS Code 网页资源缓存", "action": "保存工作并退出编辑器后仅回收缓存内容"}
+    },
+    {
+      "software": "Visual Studio Code",
+      "paths": [
+        "%APPDATA%/Code/GPUCache", "%APPDATA%/Code/Code Cache", "%APPDATA%/Code/CachedData",
+        "%APPDATA%/Code/DawnGraphiteCache", "%APPDATA%/Code/DawnWebGPUCache",
+        "%APPDATA%/Code - Insiders/GPUCache", "%APPDATA%/Code - Insiders/Code Cache", "%APPDATA%/Code - Insiders/CachedData",
+        "%APPDATA%/Code - Insiders/DawnGraphiteCache", "%APPDATA%/Code - Insiders/DawnWebGPUCache"
+      ],
       "description": "VS Code 界面使用的脚本和渲染缓存。",
       "side_effect": "下次启动稍慢，缓存将自动重建。",
-      "regenerable": true, "related_processes": ["Code.exe"],
+      "regenerable": true, "related_processes": ["Code.exe", "Code - Insiders.exe"],
       "cleanup": {"tier": "Tier1Caution", "title": "VS Code 脚本与图形缓存", "action": "保存工作并退出编辑器后备份清理"}
+    },
+    {
+      "software": "Cursor",
+      "paths": ["%APPDATA%/Cursor/Cache/Cache_Data"],
+      "description": "Cursor 编辑器界面的 HTTP 资源缓存。",
+      "side_effect": "下次打开在线页面时需联网重新加载资源。",
+      "regenerable": true, "related_processes": ["Cursor.exe"],
+      "cleanup": {"tier": "Tier0Safe", "title": "Cursor 网页资源缓存", "action": "保存工作并退出编辑器后仅回收缓存内容"}
+    },
+    {
+      "software": "Cursor",
+      "paths": ["%APPDATA%/Cursor/GPUCache", "%APPDATA%/Cursor/Code Cache", "%APPDATA%/Cursor/CachedData", "%APPDATA%/Cursor/DawnGraphiteCache", "%APPDATA%/Cursor/DawnWebGPUCache"],
+      "description": "Cursor 编辑器的脚本编译和图形渲染缓存。",
+      "side_effect": "下次启动会重建缓存，加载界面可能稍慢。",
+      "regenerable": true, "related_processes": ["Cursor.exe"],
+      "cleanup": {"tier": "Tier1Caution", "title": "Cursor 脚本与图形缓存", "action": "保存工作并退出编辑器后备份清理"}
+    },
+    {
+      "software": "Windsurf",
+      "paths": ["%APPDATA%/Windsurf/Cache/Cache_Data"],
+      "description": "Windsurf 编辑器界面的 HTTP 资源缓存。",
+      "side_effect": "下次打开在线页面时需联网重新加载资源。",
+      "regenerable": true, "related_processes": ["Windsurf.exe"],
+      "cleanup": {"tier": "Tier0Safe", "title": "Windsurf 网页资源缓存", "action": "保存工作并退出编辑器后仅回收缓存内容"}
+    },
+    {
+      "software": "Windsurf",
+      "paths": ["%APPDATA%/Windsurf/GPUCache", "%APPDATA%/Windsurf/Code Cache", "%APPDATA%/Windsurf/CachedData", "%APPDATA%/Windsurf/DawnGraphiteCache", "%APPDATA%/Windsurf/DawnWebGPUCache"],
+      "description": "Windsurf 编辑器的脚本编译和图形渲染缓存。",
+      "side_effect": "下次启动会重建缓存，加载界面可能稍慢。",
+      "regenerable": true, "related_processes": ["Windsurf.exe"],
+      "cleanup": {"tier": "Tier1Caution", "title": "Windsurf 脚本与图形缓存", "action": "保存工作并退出编辑器后备份清理"}
+    },
+    {
+      "software": "sccache",
+      "paths": ["%LOCALAPPDATA%/Mozilla/sccache/cache"],
+      "description": "sccache 默认本地磁盘缓存中的编译结果。",
+      "side_effect": "再次构建 Rust 或 C/C++ 项目时可能需要完整重编译。",
+      "regenerable": true, "related_processes": ["sccache.exe"],
+      "cleanup": {"tier": "Tier0Safe", "title": "sccache 编译缓存", "action": "等待编译结束并停止 sccache 服务后仅回收缓存内容"}
     },
     {
       "software": "Visual Studio",

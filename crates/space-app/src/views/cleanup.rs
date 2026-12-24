@@ -294,7 +294,7 @@ impl SpaceCleanerApp {
                         if self.low_only {
                             format!("本次诊断 · {} 项低风险建议", self.ai_matches.len())
                         } else {
-                            format!("本次诊断 · {} 项需备份", self.assistant.local_review.len())
+                            format!("本次诊断 · {} 项待复核", self.assistant.local_review.len())
                         }
                     } else {
                         format!(
@@ -320,6 +320,24 @@ impl SpaceCleanerApp {
                 }
                 if self.tree.is_none() {
                     pane = pane.child(note("请选择磁盘或文件夹开始扫描。", t));
+                } else if !pending
+                    && self.low_only
+                    && !self
+                        .cleanup_items
+                        .iter()
+                        .any(|i| i.tier == RiskTier::Tier0Safe)
+                    && !self.cleanup_items.is_empty()
+                {
+                    pane = pane.child(btn(
+                        "review-others",
+                        format!("还有 {} 项可逐项复核 →", self.cleanup_items.len()),
+                        t,
+                        cx,
+                        |a, _| {
+                            a.low_only = false;
+                            a.ai_only = false;
+                        },
+                    ));
                 } else if self.cleanup_items.is_empty() || pending && count == 0 {
                     pane = pane.child(note(
                         if pending {
@@ -394,6 +412,12 @@ impl SpaceCleanerApp {
                                 )
                                 .text_color(t.accent),
                             );
+                        if self.ai_manual.contains(&item.node) {
+                            item_card = item_card.child(
+                                note("模型与本地规则有分歧，已关闭快捷清理。", t)
+                                    .text_color(t.warning),
+                            );
+                        }
                         let mut buttons = row().child(btn(
                             format!("clean-open-{idx}"),
                             "定位",

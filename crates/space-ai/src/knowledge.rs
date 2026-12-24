@@ -247,10 +247,7 @@ impl<'a> Cursor<'a> {
                     .redirected
                     .is_none_or(|b| b.children.is_empty() && b.entry == standard);
         } else if self.actionable {
-            self.actionable = !self
-                .entry
-                .and_then(|e| e.cleanup.as_ref())
-                .is_some_and(|c| c.root_only);
+            self.actionable = !self.root_only();
         }
         self
     }
@@ -264,6 +261,12 @@ impl<'a> Cursor<'a> {
 
     pub(crate) fn actionable(&self) -> bool {
         self.actionable
+    }
+
+    pub(crate) fn root_only(&self) -> bool {
+        self.entry
+            .and_then(|e| e.cleanup.as_ref())
+            .is_some_and(|c| c.root_only)
     }
 
     pub(crate) fn is_scope_root(&self) -> bool {
@@ -486,9 +489,63 @@ mod tests {
     };
     use std::collections::HashSet;
 
+    const CHROMIUM_BROWSERS: &[&str] = &[
+        "Google/Chrome",
+        "Microsoft/Edge",
+        "BraveSoftware/Brave-Browser",
+        "Chromium",
+        "Vivaldi",
+    ];
+    const PREVIEW_BROWSERS: &[&str] = &[
+        "Google/Chrome Beta",
+        "Google/Chrome Dev",
+        "Google/Chrome SxS",
+        "Microsoft/Edge Beta",
+        "Microsoft/Edge Dev",
+        "Microsoft/Edge SxS",
+    ];
+    const EDITORS: &[&str] = &["Code", "Code - Insiders", "Cursor", "Windsurf"];
+    const RENDER_CACHES: &[&str] = &[
+        "GPUCache",
+        "Code Cache",
+        "DawnGraphiteCache",
+        "DawnWebGPUCache",
+    ];
+
+    // Review the full template, not just a leaf like GPUCache. The browser's
+    // global GPU caches and each profile's rendering caches have different roots.
+    fn reviewed_web_caches() -> HashMap<String, RiskTier> {
+        use RiskTier::{Tier0Safe, Tier1Caution};
+        let mut reviewed = HashMap::new();
+        for browser in CHROMIUM_BROWSERS.iter().chain(PREVIEW_BROWSERS) {
+            let root = format!("%LOCALAPPDATA%/{browser}/User Data");
+            reviewed.insert(format!("{root}/{{profile}}/Cache/Cache_Data"), Tier0Safe);
+        }
+        for browser in CHROMIUM_BROWSERS {
+            let root = format!("%LOCALAPPDATA%/{browser}/User Data");
+            for leaf in ["ShaderCache", "GrShaderCache", "GraphiteDawnCache"] {
+                reviewed.insert(format!("{root}/{leaf}"), Tier1Caution);
+            }
+            for leaf in RENDER_CACHES {
+                reviewed.insert(format!("{root}/{{profile}}/{leaf}"), Tier1Caution);
+            }
+        }
+        for app in EDITORS {
+            reviewed.insert(format!("%APPDATA%/{app}/Cache/Cache_Data"), Tier0Safe);
+            reviewed.insert(format!("%APPDATA%/{app}/CachedData"), Tier1Caution);
+        }
+        for app in EDITORS.iter().copied().chain(["discord", "Slack"]) {
+            for leaf in RENDER_CACHES {
+                reviewed.insert(format!("%APPDATA%/{app}/{leaf}"), Tier1Caution);
+            }
+        }
+        reviewed
+    }
+
     #[test]
     fn catalog_has_unique_paths_and_no_new_cleanup_permissions() {
         let mut paths = HashSet::new();
+        let mut web_caches = reviewed_web_caches();
         for entry in &CATALOG.entries {
             assert!(!entry.paths.is_empty());
             assert!(!entry.software.is_empty() && !entry.category.is_empty());
@@ -511,8 +568,23 @@ mod tests {
                     | "%SystemRoot%/Temp"
                     | "%LOCALAPPDATA%/CrashDumps"
                     | "%LOCALAPPDATA%/D3DSCache"
-                    | "%LOCALAPPDATA%/Google/Chrome/User Data/{profile}/Cache/Cache_Data"
-                    | "%LOCALAPPDATA%/Microsoft/Edge/User Data/{profile}/Cache/Cache_Data"
+                    | "%LOCALAPPDATA%/NVIDIA/DXCache"
+                    | "%LOCALAPPDATA%/NVIDIA/GLCache"
+                    | "%USERPROFILE%/AppData/LocalLow/NVIDIA/DXCache"
+                    | "%USERPROFILE%/AppData/LocalLow/NVIDIA/PerDriverVersion/DXCache"
+                    | "%APPDATA%/NVIDIA/ComputeCache"
+                    | "%LOCALAPPDATA%/AMD/DxCache"
+                    | "%LOCALAPPDATA%/AMD/DxcCache"
+                    | "%LOCALAPPDATA%/AMD/GLCache"
+                    | "%LOCALAPPDATA%/AMD/VkCache"
+                    | "%USERPROFILE%/AppData/LocalLow/AMD/DxCache"
+                    | "%USERPROFILE%/AppData/LocalLow/Intel/ShaderCache"
+                    | "%LOCALAPPDATA%/Mozilla/sccache/cache"
+                    | "%LOCALAPPDATA%/Opera Software/Opera Stable/Cache/Cache_Data"
+                    | "%LOCALAPPDATA%/Opera Software/Opera Stable/Default/Cache/Cache_Data"
+                    | "%LOCALAPPDATA%/Opera Software/Opera GX Stable/Cache/Cache_Data"
+                    | "%LOCALAPPDATA%/Opera Software/Opera GX Stable/Default/Cache/Cache_Data"
+                    | "%LOCALAPPDATA%/Steam/htmlcache/Cache/Cache_Data"
                     | "%LOCALAPPDATA%/Temp"
                     | "%LOCALAPPDATA%/pip/Cache"
                     | "%LOCALAPPDATA%/npm-cache"
@@ -523,13 +595,16 @@ mod tests {
                     | "%USERPROFILE%/.nuget/packages"
                     | "%LOCALAPPDATA%/ms-playwright" => RiskTier::Tier2Confirm,
                     "%SystemDrive%/$WinREAgent"
+                    | "%DRIVE%/SteamLibrary/steamapps/shadercache"
+                    | "%DRIVE%/Steam/steamapps/shadercache"
+                    | "%ProgramFiles(x86)%/Steam/steamapps/shadercache"
+                    | "%ProgramFiles%/Steam/steamapps/shadercache"
+                    | "%LOCALAPPDATA%/Steam/htmlcache/GPUCache"
+                    | "%LOCALAPPDATA%/Steam/htmlcache/Code Cache"
+                    | "%LOCALAPPDATA%/UnrealEngine/Common/DerivedDataCache"
+                    | "%APPDATA%/Microsoft/Teams/GPUCache"
+                    | "%APPDATA%/Microsoft/Teams/Code Cache"
                     | "%LOCALAPPDATA%/Google/Chrome/User Data/OptGuideOnDeviceModel" => {
-                        RiskTier::Tier1Caution
-                    }
-                    p if ["/GPUCache", "/Code Cache", "/ShaderCache", "/shadercache"]
-                        .iter()
-                        .any(|suffix| p.ends_with(suffix)) =>
-                    {
                         RiskTier::Tier1Caution
                     }
                     "%GRADLE_USER_HOME%/caches"
@@ -539,16 +614,19 @@ mod tests {
                     | "%ELECTRON_CACHE%"
                     | "%NUGET_PACKAGES%"
                     | "%PLAYWRIGHT_BROWSERS_PATH%" => continue, // inventory only
-                    _ => panic!("unreviewed cleanup scope: {path}"),
+                    _ => web_caches
+                        .remove(path)
+                        .unwrap_or_else(|| panic!("unreviewed cleanup scope: {path}")),
                 };
                 assert_eq!(cleanup.tier, expected, "{path}");
             }
         }
+        assert!(web_caches.is_empty(), "missing web caches: {web_caches:?}");
     }
 
     #[test]
     fn web_cache_authority_stops_at_exact_profile_data_boundaries() {
-        for browser in ["Google/Chrome", "Microsoft/Edge"] {
+        for browser in CHROMIUM_BROWSERS.iter().chain(PREVIEW_BROWSERS) {
             let root = format!("D:/Users/Ann/AppData/Local/{browser}/User Data");
             assert_eq!(
                 classify_path(Path::new(&format!("{root}/Profile 3/Cache/Cache_Data")))
@@ -560,6 +638,13 @@ mod tests {
                 "Default/Cache",
                 "Default/Cache/Cache_Data_old",
                 "Profile abc/Cache/Cache_Data",
+                "Default/Cache/Downloads",
+                "Default/Downloads/Cache/Cache_Data",
+                "Default/Extensions/id/Code Cache",
+                "Default/IndexedDB",
+                "Default/Local Storage",
+                "Default/GraphiteDawnCache",
+                "DawnGraphiteCache",
                 "Default/Network/Cookies",
                 "Default/Service Worker/CacheStorage",
             ] {
@@ -570,6 +655,89 @@ mod tests {
             assert!(classify_path(Path::new(path)).is_none());
         }
     }
+
+    #[test]
+    fn electron_cache_rules_exclude_user_content_and_chat_resources() {
+        for app in EDITORS
+            .iter()
+            .copied()
+            .chain(["discord", "Slack", "Microsoft/Teams"])
+        {
+            let root = format!("D:/Users/Ann/AppData/Roaming/{app}");
+            let http = format!("{root}/Cache/Cache_Data/data_1");
+            assert_eq!(
+                classify_path(Path::new(&http)).map(|m| m.tier),
+                EDITORS.contains(&app).then_some(RiskTier::Tier0Safe),
+                "{http}"
+            );
+            for tail in [
+                "Cache",
+                "Cache/Cache_Data.old",
+                "CachedExtensions",
+                "CachedExtensionVSIXs",
+                "Backups",
+                "User/History",
+                "User/workspaceStorage",
+                "User/globalStorage/Code Cache",
+                "Local Storage/leveldb",
+                "Service Worker/CacheStorage",
+                "Partitions/team/GPUCache",
+                "IndexedDB",
+                "Network/Cookies",
+                "Downloads",
+            ] {
+                let path = format!("{root}/{tail}");
+                assert!(classify_path(Path::new(&path)).is_none(), "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_and_build_cache_rules_require_specific_user_directories() {
+        use RiskTier::{Tier0Safe, Tier1Caution};
+        for (tail, owner, tier) in [
+            ("Local/NVIDIA/GLCache", "NVIDIA", Tier0Safe),
+            (
+                "LocalLow/NVIDIA/PerDriverVersion/DXCache",
+                "NVIDIA",
+                Tier0Safe,
+            ),
+            ("Roaming/NVIDIA/ComputeCache", "NVIDIA", Tier0Safe),
+            ("Local/AMD/VkCache", "AMD", Tier0Safe),
+            ("LocalLow/Intel/ShaderCache", "Intel Graphics", Tier0Safe),
+            ("Local/Mozilla/sccache/cache", "sccache", Tier0Safe),
+            (
+                "Local/UnrealEngine/Common/DerivedDataCache",
+                "Unreal Engine",
+                Tier1Caution,
+            ),
+        ] {
+            let path = format!("E:/Users/张三/AppData/{tail}/ab/file.bin");
+            let entry = identify(Path::new(&path)).unwrap();
+            assert_eq!(entry.software, owner);
+            assert!(entry.regenerable);
+            assert_eq!(classify_path(Path::new(&path)).unwrap().tier, tier);
+        }
+        for path in [
+            "C:/ProgramData/NVIDIA Corporation/NV_Cache",
+            "D:/Users/Ann/AppData/Local/NVIDIA",
+            "D:/Users/Ann/AppData/Local/NVIDIA/DXCache.old",
+            "D:/Users/Ann/AppData/LocalLow/NVIDIA/PerDriverVersion",
+            "D:/Users/Ann/AppData/Local/AMD/InstallCache",
+            "D:/Users/Ann/AppData/Local/Intel/ShaderCache",
+            "D:/Users/Ann/AppData/Local/Mozilla/sccache/config",
+            "D:/Users/Ann/AppData/Local/Steam/htmlcache/Local Storage",
+            "D:/Users/Ann/AppData/Local/Steam/htmlcache/Service Worker/CacheStorage",
+            "D:/Users/Ann/AppData/Local/UnrealEngine/Common/Zen/Data",
+            "D:/Users/Ann/AppData/Local/go-build/fuzz",
+            "D:/Users/Ann/go/pkg/mod",
+            "D:/Users/Ann/Projects/UnrealEngine/Common/DerivedDataCache",
+            "D:/Backup/Users/Ann/AppData/Local/NVIDIA/DXCache",
+        ] {
+            assert!(classify_path(Path::new(path)).is_none(), "{path}");
+        }
+    }
+
     #[test]
     fn multiple_users_and_profiles_are_component_bounded() {
         for (user, profile) in [
@@ -659,6 +827,8 @@ mod tests {
         });
         for (path, software) in [
             (r"d:\profiles\test\local\crashdumps", "Windows"),
+            (r"d:\profiles\test\local\nvidia\dxcache", "NVIDIA"),
+            (r"d:\profiles\test\local\mozilla\sccache\cache", "sccache"),
             (r"d:\sdk\rust\registry", "Cargo"),
             (r"d:\project\assets", "npm"),
         ] {
@@ -738,6 +908,43 @@ mod tests {
             names,
             ["Local", "Temp", "downloads", "part.SAFETENSORS", ".ollama"]
         );
+    }
+
+    #[test]
+    fn quick_scan_counts_only_eligible_cache_subtrees() {
+        let raw = dir(
+            "AppData",
+            vec![
+                dir(
+                    "Roaming/Code",
+                    vec![
+                        dir("Cache/Cache_Data", vec![node("data_0", 100, vec![])]),
+                        dir("CachedData", vec![node("bytecode", 50, vec![])]),
+                        dir("User/History", vec![node("unsaved", 500, vec![])]),
+                    ],
+                ),
+                dir(
+                    "Local/NVIDIA",
+                    vec![
+                        dir("DXCache", vec![node("shader", 200, vec![])]),
+                        dir("GLCache/Documents", vec![node("protected", 300, vec![])]),
+                    ],
+                ),
+            ],
+        );
+        let tree = Tree::from_scan(raw, r"E:\Users\Ann\AppData".into());
+        let vals = tree.compute_values(SizeMode::OnDisk, &Filter::default(), false, false);
+        let report = quick_scan_tree(&tree, &vals, 1);
+        assert_eq!(report.tier0.len(), 2);
+        assert_eq!(report.tier1.len(), 1);
+        assert_eq!(report.total_reclaimable_bytes(), 350);
+        let summary = summarize(&tree, &vals, tree.root);
+        let low: HashMap<_, _> = summary
+            .iter()
+            .map(|s| (s.software.as_str(), s.low_risk_bytes))
+            .collect();
+        assert_eq!(low["Visual Studio Code"], 100);
+        assert_eq!(low["NVIDIA"], 200);
     }
 
     #[test]

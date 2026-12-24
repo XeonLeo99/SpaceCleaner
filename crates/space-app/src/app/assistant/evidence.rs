@@ -9,6 +9,9 @@ pub(crate) struct Evidence {
     pub candidates: Vec<SelectableCleanupItem>,
     pub growth: bool,
     pub excluded: usize,
+    pub stats: space_ai::rules::QuickScanStats,
+    pub restricted: usize,
+    pub omitted: usize,
     pub elapsed: Option<i64>,
     pub incomplete: bool,
 }
@@ -23,6 +26,7 @@ pub(crate) struct Source {
     pub largest: Option<u32>,
     pub recent: u64,
     pub same_size: u32,
+    pub small_files: bool,
     pub owner: Option<String>,
 }
 
@@ -69,6 +73,10 @@ fn profile(
     }
     let mut types = BTreeMap::<&str, (u64, u32)>::new();
     let mut sizes = std::collections::HashMap::<u64, u32>::new();
+    // Cover dense small-file folders without growing a drive-wide size index.
+    let preset = diagnosis_dup_preset(info.files);
+    info.small_files = preset != 0;
+    let threshold = DUP_MIN_PRESETS[preset].0;
     for node in space_ai::rules::inspectable_files(tree, id) {
         let n = &tree.nodes[node as usize];
         if n.alloc == 0 {
@@ -87,7 +95,7 @@ fn profile(
         {
             info.recent = info.recent.saturating_add(n.alloc);
         }
-        if n.apparent >= 1 << 20 {
+        if n.apparent >= threshold {
             *sizes.entry(n.apparent).or_default() += 1;
         }
     }
@@ -122,6 +130,64 @@ fn primary_sources(tree: &Tree, vals: &Values, id: u32) -> Vec<u32> {
 }
 
 impl Evidence {
+    pub(crate) fn anonymous_summary(
+        &self,
+        quick: usize,
+        review: usize,
+        conflicts: usize,
+        filtered: usize,
+    ) -> String {
+        // Keep the export strictly allowlisted: no paths, free text, software
+        // names, provider data, timestamps or fragments of the user's prompt.
+        let s = self.stats;
+        let mut lines = vec![
+            format!(
+                "SpaceCleaner {} · {} · 部分扫描/对比：{}",
+                env!("CARGO_PKG_VERSION"),
+                if self.growth { "增长" } else { "占用" },
+                self.incomplete
+            ),
+            format!("快捷 {quick} · 逐项复核 {review}（含分歧 {conflicts}）"),
+            format!(
+                "保护或忽略 {} · 保留条件或范围 {} · 合并排除 {filtered} · 诊断截断 {}",
+                self.excluded, self.restricted, self.omitted
+            ),
+        ];
+        for (name, scope) in [
+            ("红线", s.redline),
+            ("读取受限", s.unavailable),
+            ("低于门槛", s.below_threshold),
+            ("未匹配目录规则", s.no_rule),
+            ("仅限专用工具", s.root_only),
+            ("时间或类型", s.age_or_type),
+            ("子项截断", s.truncated),
+        ] {
+            if scope.count > 0 {
+                lines.push(format!(
+                    "{name} {} 处 · {}",
+                    scope.count,
+                    format_bytes(scope.bytes)
+                ));
+            }
+        }
+        for (i, src) in self.sources.iter().enumerate() {
+            let types = src
+                .categories
+                .iter()
+                .map(|(label, size, count)| format!("{label} {count} 个/{}", format_bytes(*size)))
+                .collect::<Vec<_>>();
+            if !types.is_empty() {
+                lines.push(format!(
+                    "来源 {}：{} · 同大小 {} 个",
+                    i + 1,
+                    types.join("，"),
+                    src.same_size
+                ));
+            }
+        }
+        lines.join("\n")
+    }
+
     pub(super) fn collect(
         tree: &Tree,
         vals: &Values,
@@ -130,6 +196,7 @@ impl Evidence {
         selection: &[u32],
         changes: &[FolderChange],
         blocked: &[PathBuf],
+        inventory: Option<&Arc<insights::Inventory>>,
     ) -> Self {
         let growth = Focus::from(report) == Focus::Growth && selection.is_empty();
         let mut out = Self {
@@ -161,7 +228,11 @@ impl Evidence {
             end = tree.subtree(node).end;
             true
         });
-        let mut sources = if !growth && selection.is_empty() && !report.single {
+        let mut sources = if !growth
+            && selection.is_empty()
+            && !report.single
+            && (tree.is_drive_root || id != tree.root)
+        {
             primary_sources(tree, vals, id)
         } else {
             roots.clone()
@@ -184,55 +255,86 @@ impl Evidence {
                 .push(profile(tree, vals, node, delta(node), blocked, cutoff));
         }
         let mut ids = HashSet::new();
-        for node in roots {
+        for &node in &roots {
             let n = &tree.nodes[node as usize];
             if !n.is_dir() || (growth && node != id && space_ai::rules::eligible_node(tree, node)) {
                 ids.insert(node);
                 continue;
             }
-            let rules = space_ai::rules::quick_scan_subtree(tree, vals, node, 1 << 20);
-            out.excluded += rules.protected_redline_count;
-            if rules.tier0.is_empty()
-                && !growth
-                && classify_path(&tree.path_of(node)).is_some_and(|m| m.tier == RiskTier::Tier0Safe)
-                && !matches!(n.lname(), "temp" | "minidump" | "crashdumps")
+            // The user focused a regenerable cache itself. Offer its dedicated
+            // contents-only action for explicit review, never a folder removal.
+            if let Some(item) = cleanup::candidate(tree, vals, node, false)
+                && item.contents_only()
+                && !overlaps(Path::new(&item.path), blocked)
+                && report.accepts(&item, inventory)
             {
-                // A selected cache can contain thousands of sub-MiB files.
-                // Offer individual matching files, never the analyzed folder.
-                ids.extend(
-                    tree.top_largest_files(node, SizeMode::OnDisk, 12)
-                        .into_iter()
-                        .map(|(id, _)| id),
-                );
+                ids.insert(node);
+                continue;
             }
+            let rules = space_ai::rules::quick_scan_subtree(tree, vals, node, 1 << 20);
+            out.stats.merge(rules.stats);
             ids.extend(
                 rules
                     .tier0
                     .iter()
                     .chain(&rules.tier1)
                     .chain(&rules.tier2)
-                    .take(80)
                     .map(|c| c.node),
             );
         }
-        for node in ids {
-            let path = tree.path_of(node);
-            if !report.permits(&path)
-                || overlaps(&path, blocked)
-                || (tree.nodes[node as usize].is_dir() && (node == id || selected.contains(&node)))
-            {
+        let mut accept = |item: &SelectableCleanupItem| {
+            if overlaps(Path::new(&item.path), blocked) {
                 out.excluded += 1;
+                return false;
+            }
+            if !report.accepts(item, inventory) {
+                out.restricted += 1;
+                return false;
+            }
+            true
+        };
+        for node in ids {
+            let Some(item) = cleanup::candidate(tree, vals, node, false) else {
+                continue;
+            };
+            if tree.nodes[node as usize].is_dir()
+                && (node == id || selected.contains(&node))
+                && !item.contents_only()
+            {
                 continue;
             }
-            if let Some(item) = cleanup::candidate(tree, vals, node, false) {
+            if accept(&item) {
                 out.candidates.push(item);
-            } else {
-                out.excluded += 1;
+            } else if item.contents_only() && item.action == CleanupActionKind::RecycleContents {
+                // A protected or recent child blocks the bulk job, not eligible siblings.
+                let split = space_ai::rules::quick_scan_subtree(tree, vals, node, 1 << 20);
+                out.stats.merge(split.stats);
+                for child in split.tier0 {
+                    if let Some(file) = cleanup::candidate(tree, vals, child.node, false)
+                        && accept(&file)
+                    {
+                        out.candidates.push(file);
+                    }
+                }
             }
         }
         out.candidates
             .sort_by_key(|c| (c.tier != RiskTier::Tier0Safe, Reverse(c.bytes), c.node));
+        out.omitted = out.candidates.len().saturating_sub(80);
         out.candidates.truncate(80);
+        if !report.only_safe {
+            out.candidates.extend(opportunities::shortlist(
+                tree,
+                vals,
+                &roots,
+                inventory.map(Arc::as_ref),
+                report
+                    .scan_time
+                    .filter(|&t| t > 0)
+                    .unwrap_or_else(now_unix_secs),
+                accept,
+            ));
+        }
         out
     }
     pub(super) fn compact(&self, paths: &BTreeMap<String, String>, tree: &Tree) -> Vec<Value> {
@@ -330,6 +432,174 @@ mod tests {
         (tree, vals)
     }
     #[test]
+    fn mixed_data_drive_offers_only_eligible_individual_files() {
+        use space_core::model::{F_CLOUD_PLACEHOLDER, F_DENIED, F_REPARSE};
+        let now = 90 * 86400;
+        let mut recent = node("current.tmp", 300, vec![]);
+        recent.ctime = now - 2 * 86400;
+        let mut children = vec![
+            node("work.tmp", 4, vec![]),
+            node("trace.log.2", 12, vec![]),
+            node("unfinished.crdownload", 111, vec![]),
+            node("old.iso", 530, vec![]),
+            node("recording.mp4", 490, vec![]),
+            node("crash.mdmp", 50, vec![]),
+            node(
+                "Downloads",
+                0,
+                vec![
+                    node("AppSetup.exe", 96, vec![]),
+                    node("editor.exe", 110, vec![]),
+                ],
+            ),
+            node("Documents", 0, vec![node("private.iso", 400, vec![])]),
+            node("Backups", 0, vec![node("saved.zip", 300, vec![])]),
+            node("user.db", 1024, vec![]),
+            node("app.exe", 150, vec![]),
+            node("work.bin", 512, vec![]),
+            recent,
+            node("secret.tmp", 799, vec![]),
+            node("cache", 0, vec![node("0123456789abcdef_0", 50, vec![])]),
+        ];
+        for (index, flag) in [
+            F_DENIED,
+            F_REPARSE,
+            F_CLOUD_PLACEHOLDER,
+            space_core::scan::F_INCOMPLETE,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut f = node(&format!("blocked{index}.tmp"), 300, vec![]);
+            f.flags = flag;
+            children.push(f);
+        }
+        let tree = Tree::from_scan(
+            node(
+                "D:",
+                0,
+                vec![node("cash", 0, children), node("outside.dmp", 300, vec![])],
+            ),
+            r"D:\".into(),
+        );
+        let vals = tree.compute_values(SizeMode::OnDisk, &Filter::default(), false, false);
+        let blocked = [PathBuf::from(r"d:\CASH\secret.tmp")];
+        let mut report = Report {
+            single: true,
+            scan_time: Some(now),
+            ..Default::default()
+        };
+        let proof = Evidence::collect(&tree, &vals, 1, &report, &[], &[], &blocked, None);
+        assert_eq!(proof.candidates.len(), 7, "{:?}", proof.candidates);
+        assert!(proof.candidates.iter().all(|c| c.manual_file()
+            && !c.selected
+            && !tree.nodes[c.node as usize].is_dir()
+            && tree.subtree(1).contains(&c.node)));
+        assert!(
+            proof
+                .candidates
+                .iter()
+                .any(|c| c.path.ends_with("AppSetup.exe"))
+        );
+        assert_eq!(proof.excluded, 1);
+        let info = proof.anonymous_summary(0, 7, 0, 0);
+        assert!(!info.contains("cash") && !info.contains(".exe") && !info.contains("secret"));
+        report.evidence = Some(Arc::new(proof));
+        let mut prefs = space_ai::store::Preferences::default();
+        prefs.protected = blocked.into();
+        let prompt = prepare(&tree, &vals, 1, &report, vec![], &prefs, &[]);
+        assert!(prompt.content.contains("逐项复核") && prompt.content.contains("manual"));
+        assert!(!prompt.content.contains("Tier0Safe") && !prompt.content.contains("secret.tmp"));
+        report.only_safe = true;
+        assert!(
+            Evidence::collect(&tree, &vals, 1, &report, &[], &[], &[], None)
+                .candidates
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn focused_cache_offers_contents_and_filters_the_parent_before_ranking_siblings() {
+        let now = 100 * 86400;
+        let mut recent = node("fresh.bin", 8, vec![]);
+        recent.ctime = now - 86400;
+        let tree = Tree::from_scan(
+            node(
+                "Local",
+                0,
+                vec![
+                    node("D3DSCache", 0, vec![recent, node("old.bin", 6, vec![])]),
+                    node("npm-cache", 0, vec![node("package.tmp", 5, vec![])]),
+                ],
+            ),
+            r"D:\Users\Example\AppData\Local".into(),
+        );
+        let vals = tree.compute_values(SizeMode::OnDisk, &Filter::default(), false, false);
+        let mut report = Report {
+            single: true,
+            scan_time: Some(now),
+            ..Default::default()
+        };
+        for (id, action) in [
+            (1, CleanupActionKind::RecycleContents),
+            (4, CleanupActionKind::Official(OfficialCmd::NpmCacheClean)),
+        ] {
+            let proof = Evidence::collect(&tree, &vals, id, &report, &[], &[], &[], None);
+            assert_eq!(proof.candidates.len(), 1);
+            assert_eq!(proof.candidates[0].action, action);
+            assert!(!proof.candidates[0].selected);
+        }
+        let inv = Arc::new(insights::Inventory::build(&tree, &vals));
+        report.policy = Some(space_ai::planner::Constraints {
+            now,
+            keep_days: 14,
+            strategy: 2,
+            ..Default::default()
+        });
+        let proof = Evidence::collect(&tree, &vals, 1, &report, &[], &[], &[], Some(&inv));
+        assert_eq!(proof.candidates.len(), 1);
+        assert_eq!(proof.candidates[0].node, 3);
+        assert!(proof.restricted > 0);
+        let proof = Evidence::collect(
+            &tree,
+            &vals,
+            1,
+            &report,
+            &[],
+            &[],
+            &[tree.path_of(3)],
+            Some(&inv),
+        );
+        assert!(proof.candidates.is_empty());
+    }
+
+    #[test]
+    fn portable_cache_needs_index_markers_and_keeps_only_ranked_data_files() {
+        let mut files = vec![
+            node("index", 1, vec![]),
+            node("index-dir", 0, vec![node("the-real-index", 1, vec![])]),
+        ];
+        for i in 0..100 {
+            let mut file = node(&format!("{i:016x}_0"), 1, vec![]);
+            file.alloc = 128 * 1024 + i;
+            file.apparent = 128 * 1024;
+            files.push(file);
+        }
+        let tree = Tree::from_scan(node("cash", 0, files), r"D:\cash".into());
+        let vals = tree.compute_values(SizeMode::OnDisk, &Filter::default(), false, false);
+        let proof = Evidence::collect(&tree, &vals, 0, &Report::default(), &[], &[], &[], None);
+        assert_eq!(proof.sources[0].same_size, 102);
+        assert_eq!(proof.candidates.len(), 8);
+        assert_eq!(proof.candidates[0].bytes, 128 * 1024 + 99);
+        assert!(
+            proof
+                .candidates
+                .iter()
+                .all(|c| c.manual_file() && c.path.ends_with("_0"))
+        );
+    }
+
+    #[test]
     fn growth_is_bounded_and_has_measured_context_and_actions() {
         let (tree, vals) = fixture();
         let mut report = Report {
@@ -345,7 +615,7 @@ mod tests {
             now_bytes: 3 << 20,
             delta_bytes: 2 << 20,
         }];
-        let proof = Evidence::collect(&tree, &vals, 0, &report, &[], &changes, &[]);
+        let proof = Evidence::collect(&tree, &vals, 0, &report, &[], &changes, &[], None);
         assert_eq!(proof.candidates.len(), 1);
         assert_eq!(proof.candidates[0].node, 7);
         assert_eq!(proof.sources[0].recent, 3 << 20);
@@ -359,7 +629,7 @@ mod tests {
         );
         assert!(!prompt.content.contains("CrashDumps") && !prompt.content.contains("AppData"));
         assert!(
-            Evidence::collect(&tree, &vals, 0, &report, &[], &[], &[])
+            Evidence::collect(&tree, &vals, 0, &report, &[], &[], &[], None)
                 .candidates
                 .is_empty()
         );
@@ -368,7 +638,7 @@ mod tests {
     fn empty_model_list_does_not_erase_independent_local_matches() {
         let (tree, vals) = fixture();
         let report = Report::default();
-        let proof = Evidence::collect(&tree, &vals, 0, &report, &[], &[], &[tree.path_of(9)]);
+        let proof = Evidence::collect(&tree, &vals, 0, &report, &[], &[], &[tree.path_of(9)], None);
         assert_eq!(proof.candidates.len(), 1);
         assert_eq!(proof.candidates[0].node, 7);
         assert_eq!(proof.candidates[0].tier, RiskTier::Tier0Safe);
@@ -384,6 +654,7 @@ mod tests {
             &[],
             &[],
             &[],
+            None,
         );
         assert!(cash.candidates.is_empty());
         let source = &cash.sources[0];
@@ -401,6 +672,7 @@ mod tests {
             &[],
             &[],
             &[],
+            None,
         );
         assert_eq!(direct.candidates[0].node, 10);
     }

@@ -17,7 +17,12 @@
     },
     {
       "software": "Google Chrome",
-      "paths": ["%LOCALAPPDATA%/Google/Chrome/User Data/{profile}/Cache/Cache_Data"],
+      "paths": [
+        "%LOCALAPPDATA%/Google/Chrome/User Data/{profile}/Cache/Cache_Data",
+        "%LOCALAPPDATA%/Google/Chrome Beta/User Data/{profile}/Cache/Cache_Data",
+        "%LOCALAPPDATA%/Google/Chrome Dev/User Data/{profile}/Cache/Cache_Data",
+        "%LOCALAPPDATA%/Google/Chrome SxS/User Data/{profile}/Cache/Cache_Data"
+      ],
       "description": "Chrome 重新下载即可恢复的 HTTP 资源缓存，不包括书签、密码或 Cookie。",
       "side_effect": "请先退出 Chrome；下次打开页面时需要重新加载资源，离线时可能无法访问。",
       "regenerable": true, "related_processes": ["chrome.exe"],
@@ -25,7 +30,12 @@
     },
     {
       "software": "Google Chrome",
-      "paths": ["%LOCALAPPDATA%/Google/Chrome/User Data/{profile}/GPUCache", "%LOCALAPPDATA%/Google/Chrome/User Data/{profile}/Code Cache", "%LOCALAPPDATA%/Google/Chrome/User Data/ShaderCache"],
+      "paths": [
+        "%LOCALAPPDATA%/Google/Chrome/User Data/{profile}/GPUCache", "%LOCALAPPDATA%/Google/Chrome/User Data/{profile}/Code Cache",
+        "%LOCALAPPDATA%/Google/Chrome/User Data/{profile}/DawnGraphiteCache", "%LOCALAPPDATA%/Google/Chrome/User Data/{profile}/DawnWebGPUCache",
+        "%LOCALAPPDATA%/Google/Chrome/User Data/ShaderCache", "%LOCALAPPDATA%/Google/Chrome/User Data/GrShaderCache",
+        "%LOCALAPPDATA%/Google/Chrome/User Data/GraphiteDawnCache"
+      ],
       "description": "Chrome 脚本或图形渲染缓存，不包含浏览器配置。",
       "side_effect": "清理后重新编译脚本或着色器，首次加载可能变慢。",
       "regenerable": true, "related_processes": ["chrome.exe"],
@@ -55,7 +65,12 @@
     },
     {
       "software": "Microsoft Edge",
-      "paths": ["%LOCALAPPDATA%/Microsoft/Edge/User Data/{profile}/Cache/Cache_Data"],
+      "paths": [
+        "%LOCALAPPDATA%/Microsoft/Edge/User Data/{profile}/Cache/Cache_Data",
+        "%LOCALAPPDATA%/Microsoft/Edge Beta/User Data/{profile}/Cache/Cache_Data",
+        "%LOCALAPPDATA%/Microsoft/Edge Dev/User Data/{profile}/Cache/Cache_Data",
+        "%LOCALAPPDATA%/Microsoft/Edge SxS/User Data/{profile}/Cache/Cache_Data"
+      ],
       "description": "Edge 的 HTTP 资源缓存，不包括账户、收藏夹和 Cookie。",
       "side_effect": "请先退出 Edge；下次访问需要重新下载资源，离线页面可能不可用。",
       "regenerable": true, "related_processes": ["msedge.exe"],
@@ -63,7 +78,12 @@
     },
     {
       "software": "Microsoft Edge",
-      "paths": ["%LOCALAPPDATA%/Microsoft/Edge/User Data/{profile}/GPUCache", "%LOCALAPPDATA%/Microsoft/Edge/User Data/{profile}/Code Cache", "%LOCALAPPDATA%/Microsoft/Edge/User Data/ShaderCache"],
+      "paths": [
+        "%LOCALAPPDATA%/Microsoft/Edge/User Data/{profile}/GPUCache", "%LOCALAPPDATA%/Microsoft/Edge/User Data/{profile}/Code Cache",
+        "%LOCALAPPDATA%/Microsoft/Edge/User Data/{profile}/DawnGraphiteCache", "%LOCALAPPDATA%/Microsoft/Edge/User Data/{profile}/DawnWebGPUCache",
+        "%LOCALAPPDATA%/Microsoft/Edge/User Data/ShaderCache", "%LOCALAPPDATA%/Microsoft/Edge/User Data/GrShaderCache",
+        "%LOCALAPPDATA%/Microsoft/Edge/User Data/GraphiteDawnCache"
+      ],
       "description": "Edge 脚本编译及图形渲染缓存。",
       "side_effect": "首次打开页面可能稍慢，缓存将自动重建。",
       "regenerable": true, "related_processes": ["msedge.exe"],
@@ -78,11 +98,66 @@
     },
     {
       "software": "Brave",
-      "paths": ["%LOCALAPPDATA%/BraveSoftware/Brave-Browser/User Data/{profile}/GPUCache", "%LOCALAPPDATA%/BraveSoftware/Brave-Browser/User Data/{profile}/Code Cache", "%LOCALAPPDATA%/BraveSoftware/Brave-Browser/User Data/ShaderCache"],
+      "paths": ["%LOCALAPPDATA%/BraveSoftware/Brave-Browser/User Data/{profile}/Cache/Cache_Data"],
+      "description": "Brave 浏览器的 HTTP 资源缓存。",
+      "side_effect": "再次访问网页时需联网重新加载资源。",
+      "regenerable": true, "related_processes": ["brave.exe"],
+      "cleanup": {"tier": "Tier0Safe", "title": "Brave 网页资源缓存", "action": "退出 Brave 后仅回收缓存内容"}
+    },
+    {
+      "software": "Brave",
+      "paths": [
+        "%LOCALAPPDATA%/BraveSoftware/Brave-Browser/User Data/{profile}/GPUCache", "%LOCALAPPDATA%/BraveSoftware/Brave-Browser/User Data/{profile}/Code Cache",
+        "%LOCALAPPDATA%/BraveSoftware/Brave-Browser/User Data/{profile}/DawnGraphiteCache", "%LOCALAPPDATA%/BraveSoftware/Brave-Browser/User Data/{profile}/DawnWebGPUCache",
+        "%LOCALAPPDATA%/BraveSoftware/Brave-Browser/User Data/ShaderCache", "%LOCALAPPDATA%/BraveSoftware/Brave-Browser/User Data/GrShaderCache",
+        "%LOCALAPPDATA%/BraveSoftware/Brave-Browser/User Data/GraphiteDawnCache"
+      ],
       "description": "Brave 的脚本和图形编译缓存。",
       "side_effect": "重新生成期间页面加载可能变慢。",
       "regenerable": true, "related_processes": ["brave.exe"],
       "cleanup": {"tier": "Tier1Caution", "title": "Brave 脚本与图形缓存", "action": "关闭 Brave 后备份清理"}
+    },
+    {
+      "software": "Chromium",
+      "paths": ["%LOCALAPPDATA%/Chromium/User Data/{profile}/Cache/Cache_Data"],
+      "description": "Chromium 浏览器的 HTTP 资源缓存。",
+      "side_effect": "再次访问网页时需联网重新加载资源。",
+      "regenerable": true, "related_processes": ["chrome.exe"],
+      "cleanup": {"tier": "Tier0Safe", "title": "Chromium 网页资源缓存", "action": "退出 Chromium 后仅回收缓存内容"}
+    },
+    {
+      "software": "Chromium",
+      "paths": [
+        "%LOCALAPPDATA%/Chromium/User Data/{profile}/GPUCache", "%LOCALAPPDATA%/Chromium/User Data/{profile}/Code Cache",
+        "%LOCALAPPDATA%/Chromium/User Data/{profile}/DawnGraphiteCache", "%LOCALAPPDATA%/Chromium/User Data/{profile}/DawnWebGPUCache",
+        "%LOCALAPPDATA%/Chromium/User Data/ShaderCache", "%LOCALAPPDATA%/Chromium/User Data/GrShaderCache",
+        "%LOCALAPPDATA%/Chromium/User Data/GraphiteDawnCache"
+      ],
+      "description": "Chromium 的脚本和图形编译缓存。",
+      "side_effect": "下次打开网页时需重新编译脚本或着色器，可能稍慢。",
+      "regenerable": true, "related_processes": ["chrome.exe"],
+      "cleanup": {"tier": "Tier1Caution", "title": "Chromium 脚本与图形缓存", "action": "退出 Chromium 后备份清理"}
+    },
+    {
+      "software": "Vivaldi",
+      "paths": ["%LOCALAPPDATA%/Vivaldi/User Data/{profile}/Cache/Cache_Data"],
+      "description": "Vivaldi 浏览器的 HTTP 资源缓存。",
+      "side_effect": "再次访问网页时需联网重新加载资源。",
+      "regenerable": true, "related_processes": ["vivaldi.exe"],
+      "cleanup": {"tier": "Tier0Safe", "title": "Vivaldi 网页资源缓存", "action": "退出 Vivaldi 后仅回收缓存内容"}
+    },
+    {
+      "software": "Vivaldi",
+      "paths": [
+        "%LOCALAPPDATA%/Vivaldi/User Data/{profile}/GPUCache", "%LOCALAPPDATA%/Vivaldi/User Data/{profile}/Code Cache",
+        "%LOCALAPPDATA%/Vivaldi/User Data/{profile}/DawnGraphiteCache", "%LOCALAPPDATA%/Vivaldi/User Data/{profile}/DawnWebGPUCache",
+        "%LOCALAPPDATA%/Vivaldi/User Data/ShaderCache", "%LOCALAPPDATA%/Vivaldi/User Data/GrShaderCache",
+        "%LOCALAPPDATA%/Vivaldi/User Data/GraphiteDawnCache"
+      ],
+      "description": "Vivaldi 的脚本和图形编译缓存。",
+      "side_effect": "下次打开网页时需重新编译脚本或着色器，可能稍慢。",
+      "regenerable": true, "related_processes": ["vivaldi.exe"],
+      "cleanup": {"tier": "Tier1Caution", "title": "Vivaldi 脚本与图形缓存", "action": "退出 Vivaldi 后备份清理"}
     },
     {
       "software": "Mozilla Firefox",
@@ -97,6 +172,19 @@
       "description": "Opera 浏览器及其用户资料和本地缓存。",
       "side_effect": "移除配置会丢失未同步的个人数据，请通过浏览器管理。",
       "regenerable": false, "related_processes": ["opera.exe"]
+    },
+    {
+      "software": "Opera",
+      "paths": [
+        "%LOCALAPPDATA%/Opera Software/Opera Stable/Cache/Cache_Data",
+        "%LOCALAPPDATA%/Opera Software/Opera Stable/Default/Cache/Cache_Data",
+        "%LOCALAPPDATA%/Opera Software/Opera GX Stable/Cache/Cache_Data",
+        "%LOCALAPPDATA%/Opera Software/Opera GX Stable/Default/Cache/Cache_Data"
+      ],
+      "description": "Opera 和 Opera GX 的 HTTP 资源缓存。",
+      "side_effect": "再次访问网页时需联网重新加载资源。",
+      "regenerable": true, "related_processes": ["opera.exe"],
+      "cleanup": {"tier": "Tier0Safe", "title": "Opera 网页资源缓存", "action": "退出 Opera 后仅回收缓存内容"}
     }
   ]
 }

@@ -240,11 +240,12 @@ impl SpaceCleanerApp {
             .cleanup_items
             .iter()
             .enumerate()
-            .filter(|(_, i)| {
+            .filter(|(idx, i)| {
                 i.source != "手动选择"
-                    && Path::new(&i.path) != scope
+                    && (Path::new(&i.path) != scope || i.contents_only())
                     && Path::new(&i.path).starts_with(scope)
                     && !self.blocked(Path::new(&i.path))
+                    && self.retention_allows(*idx)
             })
             .map(|(idx, _)| idx)
             .collect();

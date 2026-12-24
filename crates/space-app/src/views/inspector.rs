@@ -488,9 +488,12 @@ impl SpaceCleanerApp {
             .as_ref()
             .and_then(|inv| inv.locations.installed.iter().find(|(node, _)| *node == id))
         {
-            body = body.child(heading(name.clone(), t)).child(note(
-                "Windows 登记的安装位置。请通过应用设置或系统卸载管理。",
+            body = body.child(heading(name.clone(), t)).child(btn(
+                "manage-installed-item",
+                "打开 Windows 已安装的应用",
                 t,
+                cx,
+                |a, _| a.manage_apps(),
             ));
         } else if let Some(rule) = classify_path(&path) {
             body = body
@@ -538,8 +541,17 @@ impl SpaceCleanerApp {
             for &i in rows.iter().take(4) {
                 body = body.child(self.suggestion_row(i, false, t, cx));
             }
-            if rows.is_empty() {
-                body = body.child(note("此范围内没有匹配的本地建议。", t));
+            if rows.is_empty() && check_hard_redline(&path).is_none() {
+                body = body.child(
+                    btn(
+                        "inspect-deeper",
+                        "单独筛选这里的文件与重复线索 →",
+                        t,
+                        cx,
+                        move |a, _| a.inspect_local(id),
+                    )
+                    .text_color(t.accent),
+                );
             }
             body = body.child(
                 btn("all-local", "查看清理中心 →", t, cx, |a, _| {
@@ -623,7 +635,11 @@ impl SpaceCleanerApp {
                     .child(
                         btn(
                             format!("add-{idx}"),
-                            if item.selected { "✓" } else { "＋" },
+                            if item.selected {
+                                "✓ 已选"
+                            } else {
+                                "＋ 加入"
+                            },
                             t,
                             cx,
                             move |a, _| a.toggle_pending(idx),
@@ -654,11 +670,13 @@ impl SpaceCleanerApp {
                 ),
             );
         } else {
-            entry = entry.child(
-                row()
-                    .child(badge(item.tier, t))
-                    .child(label(item.side_effect.clone(), t).flex_1()),
-            );
+            entry = entry
+                .child(
+                    row()
+                        .child(badge(item.tier, t))
+                        .child(label(super::cleanup::action_label(item.action), t)),
+                )
+                .child(note(item.side_effect.clone(), t));
         }
         entry
     }
@@ -808,23 +826,6 @@ impl SpaceCleanerApp {
                 .filter_map(|path| self.cleanup_items.iter().position(|i| &i.path == path))
                 .collect();
             if current {
-                if let Some(text) = r.answer.lines().map(str::trim).find(|line| {
-                    !line.starts_with(['#', '|', '`', '{'])
-                        && line.chars().count() > 10
-                        && !line.ends_with(['：', ':'])
-                }) {
-                    pane = pane.child(
-                        note(
-                            text.replace("**", "")
-                                .replace('`', "")
-                                .chars()
-                                .take(150)
-                                .collect::<String>(),
-                            t,
-                        )
-                        .text_color(t.text),
-                    );
-                }
                 if !quick.is_empty() || !s.local_review.is_empty() {
                     pane = pane.child(self.diagnosis_actions(&quick, t, cx));
                 }
@@ -868,31 +869,6 @@ impl SpaceCleanerApp {
                 }
             }
             if current {
-                if !self.ai_manual.is_empty() {
-                    pane = pane.child(heading("未纳入清单的模型建议", t)).children(
-                        self.ai_manual
-                            .iter()
-                            .enumerate()
-                            .map(|(idx, (path, reason))| {
-                                let jump = path.clone();
-                                column()
-                                    .gap(px(2.))
-                                    .child(
-                                        btn(
-                                            format!("manual-path-{idx}"),
-                                            path.clone(),
-                                            t,
-                                            cx,
-                                            move |a, _| a.jump_path(&jump),
-                                        )
-                                        .text_ellipsis_middle()
-                                        .text_color(t.accent)
-                                        .tooltip(tooltip(path.clone(), t)),
-                                    )
-                                    .child(note(reason.clone(), t))
-                            }),
-                    );
-                }
                 if self.ai_blocked_redlines > 0 {
                     pane = pane.child(note(
                         format!("已拦截 {} 条受保护路径建议", self.ai_blocked_redlines),

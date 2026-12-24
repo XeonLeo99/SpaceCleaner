@@ -688,6 +688,7 @@ impl SpaceCleanerApp {
                 },
             ));
             if expanded {
+                let batch = self.active_dupes.is_none() && self.can_batch_copies(g);
                 for &id in &g.nodes {
                     let path = tree.path_of(id);
                     pane = pane.child(self.file_row(
@@ -697,6 +698,18 @@ impl SpaceCleanerApp {
                         t,
                         cx,
                     ));
+                    if batch {
+                        pane = pane.child(
+                            btn(
+                                format!("keep-{i}-{id}"),
+                                "保留这份，其他副本加入待清理",
+                                t,
+                                cx,
+                                move |a, _| a.keep_duplicate(i, id),
+                            )
+                            .text_color(t.accent),
+                        );
+                    }
                 }
             }
         }

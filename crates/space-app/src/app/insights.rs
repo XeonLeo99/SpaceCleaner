@@ -113,12 +113,20 @@ impl SpaceCleanerApp {
         self.navigate_to(id);
         if duplicates {
             self.tab = MainTab::Dupes;
-            self.dup_min_idx = 0;
+            self.dup_min_idx = self
+                .full_values
+                .as_ref()
+                .map_or(0, |v| diagnosis_dup_preset(v.files[id as usize]));
             self.start_dupes_scan();
         } else {
             self.rank_desc = true;
             self.rank_limit = 50;
             self.tab = MainTab::Ranking;
+        }
+    }
+    pub(crate) fn manage_apps(&mut self) {
+        if let Err(e) = open_file_default(Path::new("ms-settings:appsfeatures")) {
+            self.set_notice(format!("无法打开 Windows 应用管理：{e}"));
         }
     }
     pub(crate) fn has_retention(&self) -> bool {
@@ -279,7 +287,7 @@ impl SpaceCleanerApp {
             .iter()
             .enumerate()
             .filter(|(_, c)| {
-                c.source != "手动选择" && c.node != root && Path::new(&c.path).starts_with(&scope)
+                !c.manual_file() && c.node != root && Path::new(&c.path).starts_with(&scope)
             })
             .map(|(i, c)| c.as_candidate(i, self.insights.inventory.as_ref()))
             .collect::<Vec<_>>();

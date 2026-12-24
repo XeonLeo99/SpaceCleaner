@@ -10,6 +10,22 @@
     },
     {
       "software": "Steam",
+      "paths": ["%LOCALAPPDATA%/Steam/htmlcache/Cache/Cache_Data"],
+      "description": "Steam 内嵌浏览器的 HTTP 资源缓存。",
+      "side_effect": "再次打开商店和社区页面时需联网重新加载图片等资源。",
+      "regenerable": true, "related_processes": ["steam.exe", "steamwebhelper.exe"],
+      "cleanup": {"tier": "Tier0Safe", "title": "Steam 网页资源缓存", "action": "退出 Steam 后仅回收缓存内容"}
+    },
+    {
+      "software": "Steam",
+      "paths": ["%LOCALAPPDATA%/Steam/htmlcache/GPUCache", "%LOCALAPPDATA%/Steam/htmlcache/Code Cache"],
+      "description": "Steam 内嵌浏览器的图形和脚本编译缓存。",
+      "side_effect": "下次打开客户端页面时可能稍慢，缓存会自动重建。",
+      "regenerable": true, "related_processes": ["steam.exe", "steamwebhelper.exe"],
+      "cleanup": {"tier": "Tier1Caution", "title": "Steam 网页脚本与图形缓存", "action": "退出 Steam 后备份清理"}
+    },
+    {
+      "software": "Steam",
       "paths": ["%DRIVE%/SteamLibrary/steamapps/shadercache", "%DRIVE%/Steam/steamapps/shadercache", "%ProgramFiles(x86)%/Steam/steamapps/shadercache", "%ProgramFiles%/Steam/steamapps/shadercache"],
       "description": "Steam 按游戏保存的着色器预编译缓存。",
       "side_effect": "下次游戏启动会重新编译或下载着色器，可能暂时卡顿。",
@@ -78,6 +94,14 @@
       "description": "虚幻引擎编辑器设置、派生资源和编译数据。",
       "side_effect": "重建资源可能耗时较长；请在引擎设置中管理缓存。",
       "regenerable": false, "related_processes": ["UnrealEditor.exe", "UE4Editor.exe"]
+    },
+    {
+      "software": "Unreal Engine",
+      "paths": ["%LOCALAPPDATA%/UnrealEngine/Common/DerivedDataCache"],
+      "description": "虚幻引擎在本机从原始资产生成的纹理、着色器等派生数据（文件系统 DDC）。",
+      "side_effect": "多个项目可能共用此缓存；再次打开项目时重建资产和着色器可能耗时很长。",
+      "regenerable": true, "related_processes": ["UnrealEditor.exe", "UE4Editor.exe", "ShaderCompileWorker.exe"],
+      "cleanup": {"tier": "Tier1Caution", "title": "Unreal Engine 本地派生数据缓存", "action": "确认构建结束并退出编辑器后备份清理"}
     }
   ]
 }

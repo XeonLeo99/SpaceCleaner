@@ -66,10 +66,50 @@
     },
     {
       "software": "NVIDIA",
-      "paths": ["%LOCALAPPDATA%/NVIDIA/DXCache", "%LOCALAPPDATA%/NVIDIA/GLCache", "%ProgramData%/NVIDIA Corporation/NV_Cache"],
+      "paths": ["%ProgramData%/NVIDIA Corporation/NV_Cache"],
       "description": "显卡驱动为图形程序保存的着色器缓存。",
       "side_effect": "重建缓存时，游戏和渲染程序可能出现卡顿。",
       "regenerable": true, "related_processes": ["nvcontainer.exe"]
+    },
+    {
+      "software": "NVIDIA",
+      "paths": [
+        "%LOCALAPPDATA%/NVIDIA/DXCache", "%LOCALAPPDATA%/NVIDIA/GLCache",
+        "%USERPROFILE%/AppData/LocalLow/NVIDIA/DXCache",
+        "%USERPROFILE%/AppData/LocalLow/NVIDIA/PerDriverVersion/DXCache"
+      ],
+      "description": "NVIDIA 驱动为当前用户编译的 DirectX 和 OpenGL 着色器。",
+      "side_effect": "下次运行游戏和渲染程序时会重新编译着色器，可能短暂卡顿。",
+      "regenerable": true, "related_processes": ["nvcontainer.exe"],
+      "cleanup": {"tier": "Tier0Safe", "title": "NVIDIA 着色器缓存", "action": "退出游戏和渲染程序后仅回收缓存内容"}
+    },
+    {
+      "software": "NVIDIA",
+      "paths": ["%APPDATA%/NVIDIA/ComputeCache"],
+      "description": "CUDA 驱动即时编译生成的 GPU 计算代码。",
+      "side_effect": "下次运行 CUDA 程序时需重新编译，首次计算可能变慢。",
+      "regenerable": true, "related_processes": ["nvcontainer.exe"],
+      "cleanup": {"tier": "Tier0Safe", "title": "NVIDIA CUDA 编译缓存", "action": "等待 GPU 计算任务结束后仅回收缓存内容"}
+    },
+    {
+      "software": "AMD",
+      "paths": [
+        "%LOCALAPPDATA%/AMD/DxCache", "%LOCALAPPDATA%/AMD/DxcCache",
+        "%LOCALAPPDATA%/AMD/GLCache", "%LOCALAPPDATA%/AMD/VkCache",
+        "%USERPROFILE%/AppData/LocalLow/AMD/DxCache"
+      ],
+      "description": "AMD 显卡驱动为当前用户编译的图形着色器。",
+      "side_effect": "再次运行游戏或渲染程序时需要重建着色器，可能短暂卡顿。",
+      "regenerable": true, "related_processes": ["RadeonSoftware.exe"],
+      "cleanup": {"tier": "Tier0Safe", "title": "AMD 着色器缓存", "action": "退出游戏和渲染程序后仅回收缓存内容"}
+    },
+    {
+      "software": "Intel Graphics",
+      "paths": ["%USERPROFILE%/AppData/LocalLow/Intel/ShaderCache"],
+      "description": "Intel 显卡驱动为当前用户编译的图形着色器。",
+      "side_effect": "下次使用图形程序时着色器会重新编译，可能短暂卡顿。",
+      "regenerable": true, "related_processes": [],
+      "cleanup": {"tier": "Tier0Safe", "title": "Intel 着色器缓存", "action": "退出游戏和渲染程序后仅回收缓存内容"}
     },
     {
       "software": "OneDrive",

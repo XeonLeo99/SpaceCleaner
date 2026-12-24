@@ -116,16 +116,22 @@ pub(super) fn prepare(
             .as_ref()
             .and_then(|e| e.candidates.iter().find(|c| Path::new(&c.path) == path));
         if let Some(c) = candidate {
-            row["类型"] = json!("候选");
+            let manual = c.manual_file()
+                || tree.nodes[c.node as usize].is_dir() && matches!(kind, "目标" | "选中");
+            row["类型"] = json!(if manual { "逐项复核" } else { "候选" });
             row["风险"] = json!(c.tier);
             row["类别"] = json!(c.title);
             row["影响"] = json!(c.side_effect);
-            row["动作码"] = json!(match c.action {
-                CleanupActionKind::RecycleBin | CleanupActionKind::RecycleContents => "recycle",
-                CleanupActionKind::BackupAndClean => "backup_clean",
-                CleanupActionKind::Official(OfficialCmd::PipCachePurge) => "pip_purge",
-                CleanupActionKind::Official(OfficialCmd::NpmCacheClean) => "npm_clean",
-                _ => "manual",
+            row["动作码"] = json!(if manual {
+                "manual"
+            } else {
+                match c.action {
+                    CleanupActionKind::RecycleBin | CleanupActionKind::RecycleContents => "recycle",
+                    CleanupActionKind::BackupAndClean => "backup_clean",
+                    CleanupActionKind::Official(OfficialCmd::PipCachePurge) => "pip_purge",
+                    CleanupActionKind::Official(OfficialCmd::NpmCacheClean) => "npm_clean",
+                    _ => "manual",
+                }
             });
         } else if let Some(entry) = space_ai::knowledge::identify(&path) {
             row["类别"] = json!(format!("{}·{}", entry.software, entry.category));
@@ -194,7 +200,10 @@ pub(super) fn prepare(
                 src.delta,
             );
         }
-        for c in e.candidates.iter().take(8) {
+        let rules = e.candidates.iter().filter(|c| !c.manual_file());
+        let files = e.candidates.iter().filter(|c| c.manual_file());
+        let quota = 8 - files.clone().take(4).count();
+        for c in rules.take(quota).chain(files).take(8) {
             add(PathBuf::from(&c.path), c.bytes, "候选", None);
         }
         for src in &e.sources {
@@ -217,7 +226,7 @@ pub(super) fn prepare(
                 add(tree.path_of(file), size, "文件", None);
             }
         }
-    } else if report.chat && focus == Focus::Cleanup {
+    } else if report.chat && focus == Focus::Cleanup && report.policy.is_none() {
         for &node in targets.iter().take(5) {
             let rules = space_ai::rules::quick_scan_subtree(tree, vals, node, 1 << 20);
             for item in rules
@@ -267,8 +276,9 @@ pub(super) fn prepare(
             data["本地实测"] = json!(stats);
         }
         if e.candidates.is_empty() {
-            data["本地结论"] =
-                json!("没有适合整项处理的规则候选。结合文件组成说明应保留什么，不要推断文件可删。");
+            data["本地结论"] = json!(
+                "无匹配项。优先指出同大小文件可查重或具体占用来源的管理方式；无法判断时说明缺少的证据，不把整个目录判为垃圾。"
+            );
         }
     }
     if !selection.is_empty()
@@ -304,7 +314,7 @@ pub(super) fn prepare(
             data["对比"] = json!("无可核实的增长记录");
         }
     }
-    if report.allowed.is_some() && focus != Focus::Plan {
+    if (report.allowed.is_some() || report.policy.is_some()) && focus != Focus::Plan {
         data["限制"] = json!("仅推荐列出的候选，其他项目只解释");
     }
     if selection.is_empty() {
@@ -422,6 +432,7 @@ mod tests {
             &[],
             &[],
             &[],
+            None,
         )));
         let diagnostic = prepare(&tree, &vals, tree.root, &report, vec![], &prefs, &[]);
         assert!(diagnostic.system.contains("suggestions"));

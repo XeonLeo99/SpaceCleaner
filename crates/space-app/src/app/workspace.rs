@@ -38,15 +38,24 @@ impl PreparedScan {
         };
         let report = quick_scan_tree(&tree, &full, 1 << 20);
         let protected_count = report.protected_redline_count;
-        let candidates = report
+        let inventory = Arc::new(insights::Inventory::build(&tree, &full));
+        let mut candidates: Vec<_> = report
             .tier0
             .into_iter()
             .chain(report.tier1)
             .chain(report.tier2)
             .filter_map(|c| cleanup::candidate(&tree, &full, c.node, false))
             .collect();
+        candidates.extend(opportunities::shortlist(
+            &tree,
+            &full,
+            &[tree.root],
+            Some(&inventory),
+            now_unix_secs(),
+            |_| true,
+        ));
         Self {
-            inventory: Arc::new(insights::Inventory::build(&tree, &full)),
+            inventory,
             timeline: Default::default(),
             history_error: None,
             tree,

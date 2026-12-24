@@ -44,6 +44,14 @@
       "regenerable": false, "related_processes": ["Teams.exe", "ms-teams.exe"]
     },
     {
+      "software": "Microsoft Teams",
+      "paths": ["%APPDATA%/Microsoft/Teams/GPUCache", "%APPDATA%/Microsoft/Teams/Code Cache"],
+      "description": "经典版 Teams 界面的图形和脚本编译缓存。",
+      "side_effect": "下次启动时需要重新编译界面脚本，可能稍慢。",
+      "regenerable": true, "related_processes": ["Teams.exe"],
+      "cleanup": {"tier": "Tier1Caution", "title": "经典版 Teams 脚本与图形缓存", "action": "退出 Teams 后备份清理"}
+    },
+    {
       "software": "Telegram Desktop",
       "paths": ["%APPDATA%/Telegram Desktop", "%USERPROFILE%/Downloads/Telegram Desktop"],
       "description": "Telegram 本地会话、下载文件和媒体数据。",
@@ -59,7 +67,7 @@
     },
     {
       "software": "Discord",
-      "paths": ["%APPDATA%/discord/GPUCache", "%APPDATA%/discord/Code Cache"],
+      "paths": ["%APPDATA%/discord/GPUCache", "%APPDATA%/discord/Code Cache", "%APPDATA%/discord/DawnGraphiteCache", "%APPDATA%/discord/DawnWebGPUCache"],
       "description": "Discord 的图形和脚本编译缓存。",
       "side_effect": "下次启动可能稍慢，缓存会重新生成。",
       "regenerable": true, "related_processes": ["Discord.exe"],
@@ -71,6 +79,14 @@
       "description": "Slack 工作区、账号及客户端数据。",
       "side_effect": "直接删除会重置本机登录和配置，请在应用内管理。",
       "regenerable": false, "related_processes": ["slack.exe"]
+    },
+    {
+      "software": "Slack",
+      "paths": ["%APPDATA%/Slack/GPUCache", "%APPDATA%/Slack/Code Cache", "%APPDATA%/Slack/DawnGraphiteCache", "%APPDATA%/Slack/DawnWebGPUCache"],
+      "description": "Slack 桌面客户端的图形和脚本编译缓存。",
+      "side_effect": "首次重新打开工作区时界面加载可能稍慢。",
+      "regenerable": true, "related_processes": ["slack.exe"],
+      "cleanup": {"tier": "Tier1Caution", "title": "Slack 脚本与图形缓存", "action": "退出 Slack 后备份清理"}
     },
     {
       "software": "Microsoft Outlook",

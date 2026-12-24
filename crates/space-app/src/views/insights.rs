@@ -337,9 +337,13 @@ impl SpaceCleanerApp {
                     format!("Windows 登记的安装位置 · {} 处", locations.installed.len()),
                     t,
                 ))
-                .child(note(
-                    "按安装目录估算，可能包含用户数据。请通过应用设置或系统卸载管理。",
+                .child(note("按安装目录估算，可能包含用户数据。", t))
+                .child(btn(
+                    "manage-installed",
+                    "打开 Windows 已安装的应用",
                     t,
+                    cx,
+                    |a, _| a.manage_apps(),
                 ));
             for (id, name) in locations
                 .installed
@@ -590,7 +594,19 @@ impl SpaceCleanerApp {
                 t,
             ));
         if result.indices.is_empty() {
-            return pane.child(note("此范围内没有符合条件的本地建议。", t));
+            let root = plan.root;
+            return pane
+                .child(note(
+                    "当前策略下没有整项建议。可另查单文件、缓存子项及重复线索。",
+                    t,
+                ))
+                .child(btn(
+                    "plan-find-files",
+                    "在方案范围内继续诊断 →",
+                    t,
+                    cx,
+                    move |a, _| a.inspect_local(root),
+                ));
         }
         pane = pane.child(
             row()

@@ -27,7 +27,10 @@ fn local_action(path: &Path, tier: RiskTier, is_dir: bool) -> CleanupActionKind 
     if !is_dir {
         return CleanupActionKind::RecycleBin;
     }
-    let lower = path.to_string_lossy().to_ascii_lowercase();
+    let lower = path
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
     let software = space_ai::knowledge::identify(path).map(|e| e.software.as_str());
     if software == Some("Python pip") && lower.ends_with(r"\pip\cache") {
         CleanupActionKind::Official(OfficialCmd::PipCachePurge)
@@ -35,6 +38,19 @@ fn local_action(path: &Path, tier: RiskTier, is_dir: bool) -> CleanupActionKind 
         CleanupActionKind::Official(OfficialCmd::NpmCacheClean)
     } else {
         CleanupActionKind::RecycleContents
+    }
+}
+
+impl SelectableCleanupItem {
+    // Even a verified cache selected as the analysis target must not be
+    // offered for a whole-folder move or quick execution.
+    pub(super) fn contents_only(&self) -> bool {
+        self.tier == RiskTier::Tier0Safe
+            && matches!(
+                self.action,
+                CleanupActionKind::RecycleContents | CleanupActionKind::Official(_)
+            )
+            && space_ai::knowledge::identify(Path::new(&self.path)).is_some_and(|e| e.regenerable)
     }
 }
 
@@ -131,6 +147,36 @@ fn quick_match(
         )
     );
     (local.tier == RiskTier::Tier0Safe && compatible).then_some(local)
+}
+
+#[derive(PartialEq, Debug)]
+enum Endorsement {
+    Local,
+    Agreed,
+    Conflict,
+}
+
+fn endorsement(
+    tree: &Tree,
+    vals: &Values,
+    scope: u32,
+    local: &SelectableCleanupItem,
+    suggestions: &[space_ai::client::AiSuggestion],
+) -> Endorsement {
+    // Snapshot relative paths may use `/`, even on Windows. Compare exactly
+    // the same components as prompt aliasing, not the raw serialized spelling.
+    let mut hits = suggestions
+        .iter()
+        .filter(|s| Path::new(&s.path) == Path::new(&local.path));
+    match hits.next() {
+        None => Endorsement::Local,
+        Some(s)
+            if hits.next().is_none() && quick_match(tree, vals, scope, local.node, s).is_some() =>
+        {
+            Endorsement::Agreed
+        }
+        Some(_) => Endorsement::Conflict,
+    }
 }
 
 fn validate_jobs(
@@ -253,17 +299,19 @@ impl SpaceCleanerApp {
             return;
         };
         let mut counted = Vec::<PathBuf>::new();
-        self.assistant.manual_bytes = 0;
+        self.assistant.filtered = 0;
         for local in &e.candidates {
             let path = Path::new(&local.path);
+            let focused_dir = tree.nodes[local.node as usize].is_dir()
+                && (scope == local.node || report.selected.iter().any(|p| p == path));
             if !tree.subtree(scope).contains(&local.node)
                 || tree.path_of(local.node) != path
-                || (tree.nodes[local.node as usize].is_dir()
-                    && (scope == local.node || report.selected.iter().any(|p| p == path)))
+                || (focused_dir && !local.contents_only())
                 || self.blocked(path)
                 || !report.permits(path)
                 || counted.iter().any(|p| overlap(p, path))
             {
+                self.assistant.filtered += 1;
                 continue;
             }
             let idx = if let Some(i) = self.cleanup_items.iter().position(|i| i.node == local.node)
@@ -274,31 +322,126 @@ impl SpaceCleanerApp {
                 self.cleanup_items.len() - 1
             };
             if !self.retention_allows(idx) {
+                self.assistant.filtered += 1;
                 continue;
             }
             counted.push(path.to_owned());
-            if local.tier == RiskTier::Tier0Safe {
-                let mut hits = report.hits.iter().filter(|s| s.path == local.path);
-                if let Some(s) = hits.next() {
-                    if hits.next().is_some()
-                        || quick_match(tree, vals, scope, local.node, s).is_none()
-                    {
-                        self.ai_manual.push((
-                            local.path.clone(),
-                            "模型与本地风险或处理方式不一致，已跳过快捷清理。".into(),
-                        ));
+            if local.tier == RiskTier::Tier0Safe && !focused_dir {
+                match endorsement(tree, vals, scope, local, &report.hits) {
+                    Endorsement::Local => {}
+                    Endorsement::Agreed => self.cleanup_items[idx].source = "AI + 本地规则",
+                    Endorsement::Conflict => {
+                        self.ai_manual.insert(local.node);
+                        self.assistant.local_review.push(idx);
                         continue;
                     }
-                    self.cleanup_items[idx].source = "AI + 本地规则";
                 }
                 self.ai_matches.push(local.path.clone());
             } else if local.tier != RiskTier::Redline {
                 self.assistant.local_review.push(idx);
-                self.assistant.manual_bytes =
-                    self.assistant.manual_bytes.saturating_add(local.bytes);
             }
             self.explorer.ai.insert(local.node);
         }
+    }
+
+    pub(crate) fn can_batch_copies(&self, g: &DuplicateGroup) -> bool {
+        let Some(tree) = &self.tree else {
+            return false;
+        };
+        g.nodes.len() <= 50
+            && g.nodes.iter().all(|&id| {
+                let n = &tree.nodes[id as usize];
+                let Some((_, ext)) = n.lname().rsplit_once('.') else {
+                    return false;
+                };
+                if !matches!(
+                    ext,
+                    "jpg"
+                        | "jpeg"
+                        | "png"
+                        | "webp"
+                        | "heic"
+                        | "gif"
+                        | "mov"
+                        | "mp4"
+                        | "avi"
+                        | "mkv"
+                        | "mp3"
+                        | "flac"
+                        | "wav"
+                        | "zip"
+                        | "7z"
+                        | "iso"
+                        | "rar"
+                        | "pdf"
+                        | "tmp"
+                        | "crdownload"
+                ) {
+                    return false;
+                }
+                let path = tree.path_of(id);
+                !self.blocked(&path)
+                    && opportunities::ordinary_location(&path).is_some()
+                    && space_ai::rules::eligible_node(tree, id)
+                    && !self.insights.inventory.as_ref().is_some_and(|inv| {
+                        inv.locations
+                            .installed
+                            .iter()
+                            .any(|&(dir, _)| tree.subtree(dir).contains(&id))
+                    })
+            })
+    }
+    pub(crate) fn keep_duplicate(&mut self, group: usize, keep: u32) {
+        let Some(g) = self.dup_groups.get(group) else {
+            return;
+        };
+        let Some(tree) = &self.tree else {
+            return;
+        };
+        if !self.can_batch_copies(g)
+            || !g.nodes.contains(&keep)
+            || self.active_dupes.is_some()
+            || self.active_scan.is_some()
+            || self.stale_tree
+            || self.cleanup_busy
+        {
+            return;
+        }
+        let path = tree.path_of(keep);
+        if self
+            .cleanup_items
+            .iter()
+            .any(|i| i.selected && path.starts_with(&i.path))
+        {
+            self.set_notice("这份文件已在待清理范围中，请先移出");
+            return;
+        }
+        // Explicit keeper, never infer one from path or timestamps. Restrict
+        // batching to single-file recycling, not catalog commands or backups.
+        let ids: Vec<_> = g.nodes.iter().copied().filter(|&id| id != keep).collect();
+        let total = g.nodes.len() - 1;
+        let mut added = 0;
+        for id in ids {
+            if self
+                .cleanup_items
+                .iter()
+                .any(|i| i.node == id && i.selected)
+            {
+                continue;
+            }
+            self.queue_node(id);
+            if self
+                .cleanup_items
+                .iter()
+                .any(|i| i.node == id && i.selected)
+            {
+                added += 1;
+            }
+        }
+        self.set_notice(format!(
+            "保留所选副本 · 加入 {added} 份 · 已选或跳过 {} 份",
+            total - added
+        ));
     }
 
     pub(crate) fn toggle_pending(&mut self, idx: usize) {
@@ -688,6 +831,14 @@ mod tests {
             local_action(cache, RiskTier::Tier0Safe, true),
             CleanupActionKind::Official(OfficialCmd::NpmCacheClean)
         );
+        assert_eq!(
+            local_action(
+                Path::new("C:/Users/Alice/AppData/Local/pip/Cache"),
+                RiskTier::Tier0Safe,
+                true
+            ),
+            CleanupActionKind::Official(OfficialCmd::PipCachePurge)
+        );
     }
     #[test]
     fn ai_cannot_elevate_risk_change_action_or_escape_scope() {
@@ -726,6 +877,25 @@ mod tests {
         s.action = "recycle".into();
         s.tier = RiskTier::Tier1Caution;
         assert_eq!(eligible(scope, dumps, &s), None);
+        let local = candidate(&tree, &vals, dumps, false).unwrap();
+        s.path = s.path.replace('\\', "/");
+        assert_eq!(
+            endorsement(&tree, &vals, scope, &local, &[]),
+            Endorsement::Local
+        );
+        assert_eq!(
+            endorsement(&tree, &vals, scope, &local, &[s.clone()]),
+            Endorsement::Conflict
+        );
+        s.tier = RiskTier::Tier0Safe;
+        assert_eq!(
+            endorsement(&tree, &vals, scope, &local, &[s.clone()]),
+            Endorsement::Agreed
+        );
+        assert_eq!(
+            endorsement(&tree, &vals, scope, &local, &[s.clone(), s]),
+            Endorsement::Conflict
+        );
     }
     #[test]
     fn overlapping_paths_and_last_copy_are_rejected() {

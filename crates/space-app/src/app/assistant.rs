@@ -43,6 +43,8 @@ pub(crate) struct Report {
     #[serde(skip)]
     allowed: Option<HashSet<PathBuf>>,
     #[serde(skip)]
+    policy: Option<space_ai::planner::Constraints>,
+    #[serde(skip)]
     partial: bool,
     #[serde(skip)]
     growth_span: Option<i64>,
@@ -58,6 +60,26 @@ pub(crate) struct Report {
 }
 
 impl Report {
+    fn accepts(
+        &self,
+        item: &SelectableCleanupItem,
+        inv: Option<&Arc<insights::Inventory>>,
+    ) -> bool {
+        if !self.permits(Path::new(&item.path))
+            || self.only_safe && item.tier != RiskTier::Tier0Safe
+        {
+            return false;
+        }
+        self.policy.as_ref().is_none_or(|policy| {
+            !(policy.keep_models
+                && inv
+                    .and_then(|v| v.models.get(item.node as usize))
+                    .copied()
+                    .unwrap_or(true))
+                && space_ai::planner::allows(&item.as_candidate(0, inv), policy)
+        })
+    }
+
     pub(crate) fn permits(&self, path: &Path) -> bool {
         (self.selected.is_empty() || self.selected.iter().any(|scope| path.starts_with(scope)))
             && self
@@ -108,8 +130,8 @@ pub(crate) struct Assistant {
     pub error: Option<String>,
     pub generation: u64,
     pub preview_first: bool,
-    pub manual_bytes: u64,
     pub local_review: Vec<usize>,
+    pub filtered: usize,
 }
 impl Assistant {
     pub fn load() -> Self {
@@ -125,7 +147,7 @@ impl Assistant {
         self.partial.clear();
         self.error = None;
         self.current = None;
-        self.manual_bytes = 0;
+        self.filtered = 0;
         self.local_review.clear();
     }
 }
@@ -288,7 +310,7 @@ impl SpaceCleanerApp {
             || prev.is_some_and(|r| r.provider != profile);
         // Built-in wording such as “列出应保留的内容” is not a user exclusion.
         // Follow-ups/retries inherit the previously frozen allowlist below.
-        let policy = self.constraints(
+        let mut policy = self.constraints(
             if matches!(intent, Intent::Ask { .. }) {
                 &question
             } else {
@@ -310,6 +332,7 @@ impl SpaceCleanerApp {
                     && r.generation == self.assistant.generation
                     && r.evidence.is_some()
                     && r.allowed.is_none()
+                    && r.policy.is_none()
                     && !r.chat
                     && r.selected.is_empty()
                     && r.provider == profile
@@ -369,20 +392,23 @@ impl SpaceCleanerApp {
             self.set_notice("正在核对文件修改时间，请稍后再试");
             return;
         }
-        if constrained {
-            let paths = self
-                .cleanup_items
-                .iter()
-                .enumerate()
-                .filter_map(|(i, c)| {
-                    let item = c.as_candidate(i, self.insights.inventory.as_ref());
-                    (allowed.as_ref().is_none_or(|set| set.contains(&item.path))
-                        && space_ai::planner::allows(&item, &policy))
-                    .then_some(item.path)
-                })
-                .collect();
-            allowed = Some(paths);
+        // A focused scan can find files that never made the whole-disk top N.
+        // Freeze the actual constraints, not the paths of that initial shortlist.
+        if let Some(prior) = prev.and_then(|r| r.policy.as_ref()) {
+            policy.keep_models |= prior.keep_models;
+            policy.keep_development |= prior.keep_development;
+            policy.keep_days = policy.keep_days.max(prior.keep_days);
+            policy.now = policy.now.min(prior.now);
+            policy
+                .keep_software
+                .extend(prior.keep_software.iter().cloned());
+            policy.keep_software.sort_unstable();
+            policy.keep_software.dedup();
+            policy.excluded.extend(prior.excluded.iter().cloned());
+            policy.excluded.sort_unstable();
+            policy.excluded.dedup();
         }
+        let policy = (constrained || prev.is_some_and(|r| r.policy.is_some())).then_some(policy);
         let report = Report {
             local_only: matches!(intent, Intent::Inspect),
             period_days: Some(if matches!(intent, Intent::Ask { .. }) {
@@ -392,6 +418,7 @@ impl SpaceCleanerApp {
             }),
             scan_time: Some(self.trends.time),
             allowed,
+            policy,
             partial: self.period_data().1 > 0 || self.scan_errors.total > 0,
             chat: goal > 0
                 || (matches!(intent, Intent::Ask { .. }) && !focus::needs_diagnosis(&question))
@@ -426,6 +453,7 @@ impl SpaceCleanerApp {
         let tx = self.async_tx.clone();
         let seq = self.analysis_id;
         let prefs = self.persisted.prefs.clone();
+        let inventory = self.insights.inventory.clone();
         let growth = Focus::from(&report) == Focus::Growth && selection.is_empty();
         let days = report.period_days.unwrap_or(self.trends.days);
         let load_period =
@@ -469,14 +497,16 @@ impl SpaceCleanerApp {
                     .chain(&prefs.ignored)
                     .cloned()
                     .collect::<Vec<_>>();
-                let mut evidence = evidence::Evidence::collect(
-                    &tree, &vals, id, &report, &selection, &changes, &blocked,
+                let evidence = evidence::Evidence::collect(
+                    &tree,
+                    &vals,
+                    id,
+                    &report,
+                    &selection,
+                    &changes,
+                    &blocked,
+                    inventory.as_ref(),
                 );
-                if report.only_safe {
-                    evidence
-                        .candidates
-                        .retain(|c| c.tier == RiskTier::Tier0Safe);
-                }
                 let evidence = Arc::new(evidence);
                 if report.local_only {
                     if !cancel.stopped() {
@@ -678,7 +708,7 @@ impl SpaceCleanerApp {
                     self.set_notice(if self.assistant.local_review.is_empty() {
                         "分析完成 · 已列出占用来源与处理结论"
                     } else {
-                        "分析完成 · 已列出需备份的项目"
+                        "分析完成 · 已列出可逐项复核的项目"
                     });
                 } else {
                     self.set_notice(format!(

@@ -2,6 +2,8 @@ use crate::knowledge;
 use serde::{Deserialize, Serialize};
 use space_core::model::{F_CLOUD_PLACEHOLDER, F_DENIED, F_REPARSE, Node, NodeKind, Tree, Values};
 use space_core::scan::F_INCOMPLETE;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -151,15 +153,79 @@ pub struct QuickCandidate {
     pub recommended_action: String,
 }
 
+/// Disjoint skipped scopes (one directory or file per decision), not a count
+/// of all descendants. Bytes are visible scan values, never an estimate.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct ScopeStats {
+    pub count: usize,
+    pub bytes: u64,
+}
+
+impl ScopeStats {
+    fn merge(&mut self, other: Self) {
+        self.count += other.count;
+        self.bytes = self.bytes.saturating_add(other.bytes);
+    }
+    fn add(&mut self, bytes: u64) {
+        self.count += 1;
+        self.bytes = self.bytes.saturating_add(bytes);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct QuickScanStats {
+    pub redline: ScopeStats,
+    /// Includes incomplete reads; if known children are examined separately,
+    /// the missing part counts as one scope with zero known bytes.
+    pub unavailable: ScopeStats,
+    pub below_threshold: ScopeStats,
+    pub no_rule: ScopeStats,
+    pub root_only: ScopeStats,
+    pub age_or_type: ScopeStats,
+    pub truncated: ScopeStats,
+}
+
+impl QuickScanStats {
+    pub fn merge(&mut self, other: Self) {
+        self.redline.merge(other.redline);
+        self.unavailable.merge(other.unavailable);
+        self.below_threshold.merge(other.below_threshold);
+        self.no_rule.merge(other.no_rule);
+        self.root_only.merge(other.root_only);
+        self.age_or_type.merge(other.age_or_type);
+        self.truncated.merge(other.truncated);
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct QuickScanReport {
     pub tier0: Vec<QuickCandidate>,
     pub tier1: Vec<QuickCandidate>,
     pub tier2: Vec<QuickCandidate>,
     pub protected_redline_count: usize,
+    #[serde(default)]
+    pub stats: QuickScanStats,
 }
 
 impl QuickScanReport {
+    fn push(&mut self, node: u32, bytes: u64, path: PathBuf, rule: RuleMatch) {
+        let tier = match rule.tier {
+            RiskTier::Tier0Safe => &mut self.tier0,
+            RiskTier::Tier1Caution => &mut self.tier1,
+            RiskTier::Tier2Confirm => &mut self.tier2,
+            RiskTier::Redline => return,
+        };
+        tier.push(QuickCandidate {
+            node,
+            path: path.to_string_lossy().into_owned(),
+            bytes,
+            tier: rule.tier,
+            title: rule.title.into(),
+            side_effect: rule.side_effect.into(),
+            recommended_action: rule.recommended_action.into(),
+        });
+    }
+
     pub fn total_reclaimable_bytes(&self) -> u64 {
         self.tier0
             .iter()
@@ -245,25 +311,51 @@ fn available_path(tree: &Tree, mut id: u32) -> bool {
     false
 }
 
-// A cache containing a protected descendant cannot be offered as a single job.
-// Check the scan in memory, even below min_bytes. The cleaner still verifies
-// the live filesystem independently before execution.
-fn subtree_blocked(tree: &Tree, root: u32) -> bool {
-    let mut stack = vec![(root, Parent::Other)];
-    while let Some((id, parent)) = stack.pop() {
-        let node = &tree.nodes[id as usize];
-        if !ordinary(node)
-            || node.flags & F_INCOMPLETE != 0
-            || !knowledge::valid_component(node.name())
-        {
-            return true;
+#[derive(Clone, Copy)]
+enum Block {
+    Redline,
+    Unavailable,
+}
+
+impl Block {
+    fn record(self, stats: &mut QuickScanStats, bytes: u64) {
+        match self {
+            Self::Redline => stats.redline.add(bytes),
+            Self::Unavailable => stats.unavailable.add(bytes),
         }
-        let Ok(state) = parent.descend(node.lname()) else {
-            return true;
-        };
-        stack.extend(node.children.iter().map(|&child| (child, state)));
     }
-    false
+}
+
+fn child_state(parent: Parent, node: &Node) -> Result<Parent, Block> {
+    if !ordinary(node) || !knowledge::valid_component(node.name()) {
+        return Err(Block::Unavailable);
+    }
+    parent.descend(node.lname()).map_err(|_| Block::Redline)
+}
+
+// A cache containing a protected descendant cannot be offered as a single job.
+// Check even below min_bytes. The root path is already validated (its scan
+// label need not be a single component). Keep only one frame per depth.
+fn check_subtree(tree: &Tree, root: u32, state: Parent) -> Result<(), Block> {
+    if tree.nodes[root as usize].flags & F_INCOMPLETE != 0 {
+        return Err(Block::Unavailable);
+    }
+    let mut stack = vec![(tree.nodes[root as usize].children.iter(), state)];
+    while let Some((children, parent)) = stack.last_mut() {
+        let Some(&id) = children.next() else {
+            stack.pop();
+            continue;
+        };
+        let node = &tree.nodes[id as usize];
+        let next = child_state(*parent, node)?;
+        if node.flags & F_INCOMPLETE != 0 {
+            return Err(Block::Unavailable);
+        }
+        if !node.children.is_empty() {
+            stack.push((node.children.iter(), next));
+        }
+    }
+    Ok(())
 }
 
 /// Shared scan-time eligibility for manual and AI selections. Unknown regular
@@ -287,9 +379,11 @@ pub(crate) fn checked_target(tree: &Tree, id: u32) -> Option<(PathBuf, Option<Ru
         return None;
     }
     if node.is_dir() {
-        if rule.is_none() || subtree_blocked(tree, id) {
+        if rule.is_none() {
             return None;
         }
+        let state = Parent::at(&path.to_str()?.to_lowercase()).ok()?;
+        check_subtree(tree, id, state).ok()?;
     } else {
         // All catalog anchors describe directories. A file can inherit its
         // parent's rule, but its own name must never introduce a new one.
@@ -310,68 +404,191 @@ pub fn quick_scan_tree(tree: &Tree, vals: &Values, min_bytes: u64) -> QuickScanR
     quick_scan_subtree(tree, vals, tree.root, min_bytes)
 }
 
-// A blocked child disqualifies a bulk action, not an independent old file in
-// a verified cache. Never recurse into a blocked subtree, never substitute
-// direct deletion for a tool-specific purge, and keep this shortlist bounded.
-fn collect_isolated_files(
-    tree: &Tree,
-    vals: &Values,
-    id: u32,
-    min_bytes: u64,
-    report: &mut QuickScanReport,
-) {
-    let path = tree.path_of(id);
-    if !tree.nodes[id as usize].is_dir()
-        || !available_path(tree, id)
-        || !classify_path(&path).is_some_and(|r| r.tier == RiskTier::Tier0Safe)
+// Apply the threshold to all eligible siblings before limiting the list.
+// The second heap bounds the combined output across multiple partial caches.
+const MAX_SUBITEMS: usize = 80;
+type Shortlist = BinaryHeap<(Reverse<u64>, u32)>;
+
+fn retain_largest(top: &mut Shortlist, bytes: u64, id: u32, dropped: &mut ScopeStats) {
+    if top.len() == MAX_SUBITEMS
+        && top
+            .peek()
+            .is_some_and(|&worst| (Reverse(bytes), id) >= worst)
     {
+        dropped.add(bytes);
         return;
     }
-    let extension = match tree.nodes[id as usize].lname() {
-        "temp" => "tmp",
-        "crashdumps" | "minidump" => "dmp",
-        _ => return,
-    };
-    let cutoff = space_core::model::now_unix_secs() - 7 * 86400;
-    let mut top = std::collections::BinaryHeap::new();
-    for &child in &tree.nodes[id as usize].children {
-        let n = &tree.nodes[child as usize];
-        if n.kind != NodeKind::File
-            || !ordinary(n)
-            || n.added() <= 0
-            || n.added() > cutoff
-            || vals.size[child as usize] < min_bytes.max(1 << 20)
-            || n.lname()
-                .rsplit_once('.')
-                .is_none_or(|(_, ext)| ext != extension)
-        {
-            continue;
-        }
-        let Some((_, Some(rule))) = checked_target(tree, child) else {
-            continue;
-        };
-        if rule.tier != RiskTier::Tier0Safe {
-            continue;
-        }
-        top.push((std::cmp::Reverse(vals.size[child as usize]), child));
-        if top.len() > 20 {
-            top.pop();
-        }
+    top.push((Reverse(bytes), id));
+    if top.len() > MAX_SUBITEMS {
+        let (Reverse(bytes), _) = top.pop().unwrap();
+        dropped.add(bytes);
     }
-    for (std::cmp::Reverse(bytes), node) in top.into_sorted_vec() {
-        let file = tree.path_of(node);
-        let Some(rule) = classify_path(&file) else {
-            continue;
+}
+
+#[derive(Clone, Copy)]
+enum Subitems {
+    /// Only regenerable Tier0 caches may split nested, partially read groups.
+    PureCache,
+    /// Temp/dump shortlists permit direct old files only.
+    OldFiles(&'static str),
+    /// Focused cache: aggregate direct children but never split blocked ones.
+    Aggregate,
+    /// Keep the original per-item threshold for non-cache rules.
+    Individual,
+}
+
+struct QuickScan<'a> {
+    tree: &'a Tree,
+    vals: &'a Values,
+    min_bytes: u64,
+    report: QuickScanReport,
+    subitems: Shortlist,
+}
+
+impl QuickScan<'_> {
+    fn scan_scope(&mut self, id: u32, state: Parent, hit: knowledge::Cursor<'_>, focused: bool) {
+        let tree = self.tree;
+        let bytes = self.vals.size[id as usize];
+        if !focused && let Some((path, Some(rule))) = checked_target(tree, id) {
+            self.report.push(id, bytes, path, rule);
+            return;
+        }
+        let stats = &mut self.report.stats;
+        let path = tree.path_of(id);
+        let Some(rule) = classify_path(&path) else {
+            stats.no_rule.add(bytes);
+            return;
         };
-        report.tier0.push(QuickCandidate {
-            node,
-            path: file.display().to_string(),
-            bytes,
-            tier: rule.tier,
-            title: rule.title.into(),
-            side_effect: rule.side_effect.into(),
-            recommended_action: rule.recommended_action.into(),
-        });
+        if hit.root_only() {
+            stats.root_only.add(bytes);
+            return;
+        }
+        let regenerable = knowledge::identify(&path).is_some_and(|e| e.regenerable);
+        let blocked = check_subtree(tree, id, state).err();
+        if blocked.is_some() {
+            self.report.protected_redline_count += 1;
+        } else if !focused {
+            // A failed target check unrelated to subtree safety is final.
+            stats.unavailable.add(bytes);
+            return;
+        }
+        let policy = match rule.tier {
+            RiskTier::Tier0Safe if regenerable => Subitems::PureCache,
+            RiskTier::Tier0Safe => {
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default();
+                let extension = match (hit.is_scope_root(), name.to_ascii_lowercase().as_str()) {
+                    (true, "temp") => Some("tmp"),
+                    (true, "crashdumps" | "minidump") => Some("dmp"),
+                    _ => None,
+                };
+                match (blocked, extension) {
+                    (_, Some(ext)) => Subitems::OldFiles(ext),
+                    (None, None) => Subitems::Individual,
+                    (Some(reason), None) => {
+                        reason.record(stats, bytes);
+                        return;
+                    }
+                }
+            }
+            RiskTier::Tier1Caution if focused && regenerable => Subitems::Aggregate,
+            RiskTier::Tier1Caution | RiskTier::Tier2Confirm if focused => Subitems::Individual,
+            _ => {
+                blocked.unwrap_or(Block::Redline).record(stats, bytes);
+                return;
+            }
+        };
+        self.collect_subitems(id, state, hit, policy);
+    }
+
+    fn collect_subitems(
+        &mut self,
+        id: u32,
+        state: Parent,
+        hit: knowledge::Cursor<'_>,
+        policy: Subitems,
+    ) {
+        let tree = self.tree;
+        let stats = &mut self.report.stats;
+        let cutoff = space_core::model::now_unix_secs() - 7 * 86400;
+        let root = &tree.nodes[id as usize];
+        if root.flags & F_INCOMPLETE != 0 {
+            stats.unavailable.add(0);
+        }
+        let mut total = 0u64;
+        let mut top = Shortlist::new();
+        let mut dropped = ScopeStats::default();
+        let mut stack = vec![(root.children.iter(), state, hit)];
+        while let Some((children, parent, cursor)) = stack.last_mut() {
+            let Some(&child) = children.next() else {
+                stack.pop();
+                continue;
+            };
+            let n = &tree.nodes[child as usize];
+            let size = self.vals.size[child as usize];
+            let next = match child_state(*parent, n) {
+                Ok(next) => next,
+                Err(reason) => {
+                    reason.record(stats, size);
+                    continue;
+                }
+            };
+            let inherited = cursor.child(n.lname());
+            if !inherited.actionable() || inherited.is_scope_root() {
+                stats.no_rule.add(size);
+                continue;
+            }
+            if n.is_dir()
+                && let Err(reason) = check_subtree(tree, child, next)
+            {
+                // Only split regenerable Tier0 caches. Never cross an invalid,
+                // denied, linked, cloud-backed or protected path component.
+                if matches!(policy, Subitems::PureCache) {
+                    if n.flags & F_INCOMPLETE != 0 {
+                        stats.unavailable.add(0);
+                    }
+                    stack.push((n.children.iter(), next, inherited));
+                } else {
+                    reason.record(stats, size);
+                }
+                continue;
+            }
+            if n.flags & F_INCOMPLETE != 0 {
+                stats.unavailable.add(size);
+                continue;
+            }
+            if size == 0 {
+                continue;
+            }
+            if let Subitems::OldFiles(ext) = policy
+                && (n.kind != NodeKind::File
+                    || n.added() <= 0
+                    || n.added() > cutoff
+                    || n.lname().rsplit_once('.').is_none_or(|(_, e)| e != ext))
+            {
+                stats.age_or_type.add(size);
+                continue;
+            }
+            if matches!(policy, Subitems::Individual) && size < self.min_bytes {
+                stats.below_threshold.add(size);
+                continue;
+            }
+            total = total.saturating_add(size);
+            retain_largest(&mut top, size, child, &mut dropped);
+        }
+        if total == 0 {
+            return;
+        }
+        if total < self.min_bytes {
+            stats.below_threshold.add(total);
+            return;
+        }
+        stats.truncated.merge(dropped);
+        for (Reverse(size), child) in top {
+            retain_largest(&mut self.subitems, size, child, &mut stats.truncated);
+        }
     }
 }
 
@@ -381,65 +598,91 @@ pub fn quick_scan_subtree(
     start: u32,
     min_bytes: u64,
 ) -> QuickScanReport {
-    let mut report = QuickScanReport::default();
-    if !available_path(tree, start) || vals.size.len() != tree.nodes.len() {
-        return report;
+    let mut scan = QuickScan {
+        tree,
+        vals,
+        min_bytes,
+        report: QuickScanReport::default(),
+        subitems: Shortlist::new(),
+    };
+    if vals.size.len() != tree.nodes.len() || !available_path(tree, start) {
+        scan.report
+            .stats
+            .unavailable
+            .add(vals.size.get(start as usize).copied().unwrap_or(0));
+        return scan.report;
     }
     let path = tree.path_of(start);
     let Ok(parent) = Parent::at(&path.to_string_lossy().to_lowercase()) else {
-        report.protected_redline_count = 1;
-        return report;
+        scan.report.protected_redline_count = 1;
+        scan.report.stats.redline.add(vals.size[start as usize]);
+        return scan.report;
     };
     let mut stack = vec![(start, parent, knowledge::cursor(&path))];
     while let Some((id, state, hit)) = stack.pop() {
         let node = &tree.nodes[id as usize];
-        if !ordinary(node) {
-            continue;
-        }
         let bytes = vals.size[id as usize];
-        if bytes == 0 || bytes < min_bytes {
+        if !node.is_dir() {
+            scan.report.stats.no_rule.add(bytes);
             continue;
         }
-        if id != start && hit.is_some_and(|h| h.actionable()) {
-            if let Some((p, Some(m))) = checked_target(tree, id) {
-                let cand = QuickCandidate {
-                    node: id,
-                    path: p.to_string_lossy().into_owned(),
-                    bytes,
-                    tier: m.tier,
-                    title: m.title.to_string(),
-                    side_effect: m.side_effect.to_string(),
-                    recommended_action: m.recommended_action.to_string(),
-                };
-                match m.tier {
-                    RiskTier::Tier0Safe => report.tier0.push(cand),
-                    RiskTier::Tier1Caution => report.tier1.push(cand),
-                    RiskTier::Tier2Confirm => report.tier2.push(cand),
-                    RiskTier::Redline => {}
-                }
-            } else {
-                report.protected_redline_count += 1;
-                collect_isolated_files(tree, vals, id, min_bytes, &mut report);
+        if bytes < min_bytes || bytes == 0 {
+            if bytes > 0 {
+                scan.report.stats.below_threshold.add(bytes);
+            } else if node.flags & F_INCOMPLETE != 0 {
+                scan.report.stats.unavailable.add(0);
             }
-            // Stopping here deduplicates parent/child candidates across all tiers.
             continue;
         }
-        if node.is_dir() {
-            for &child in &node.children {
-                let n = &tree.nodes[child as usize];
-                if vals.size[child as usize] < min_bytes || n.is_pseudo() {
-                    continue;
+        if let Some(scope) = hit.filter(|h| h.actionable()) {
+            scan.scan_scope(id, state, scope, id == start);
+            continue;
+        }
+        if node.flags & F_INCOMPLETE != 0 {
+            scan.report.stats.unavailable.add(0);
+        }
+        for &child in &node.children {
+            let n = &tree.nodes[child as usize];
+            if n.is_pseudo() {
+                continue;
+            }
+            let size = vals.size[child as usize];
+            // Outside an actionable scope a file can never introduce a rule.
+            // Keep the small-file fast path on whole-drive scans.
+            if size < min_bytes && ordinary(n) && n.flags & F_INCOMPLETE == 0 {
+                if size > 0 {
+                    if n.is_dir() {
+                        scan.report.stats.below_threshold.add(size);
+                    } else {
+                        scan.report.stats.no_rule.add(size);
+                    }
                 }
-                let Ok(next) = state.descend(n.lname()) else {
-                    report.protected_redline_count += 1;
-                    continue;
-                };
-                // Catalog paths name directories. A file can inherit a cache
-                // scope (when focused inside one), but never start such a scope.
-                if n.is_dir() || hit.is_some_and(|h| h.actionable()) {
+                continue;
+            }
+            match child_state(state, n) {
+                Err(reason) => {
+                    if matches!(reason, Block::Redline) {
+                        scan.report.protected_redline_count += 1;
+                    }
+                    reason.record(&mut scan.report.stats, size);
+                }
+                Ok(next) if n.is_dir() => {
                     stack.push((child, next, hit.map(|h| h.child(n.lname()))));
                 }
+                Ok(_) if n.flags & F_INCOMPLETE != 0 => scan.report.stats.unavailable.add(size),
+                Ok(_) if size > 0 => scan.report.stats.no_rule.add(size),
+                Ok(_) => {}
             }
+        }
+    }
+    let mut report = scan.report;
+    // Only materialize paths for the bounded shortlist. Recheck each job with
+    // exactly the same gate as manual/AI selections before returning it.
+    for (Reverse(bytes), id) in scan.subitems.into_sorted_vec() {
+        if let Some((path, Some(rule))) = checked_target(tree, id) {
+            report.push(id, bytes, path, rule);
+        } else {
+            report.stats.unavailable.add(bytes);
         }
     }
     report.tier0.sort_by(|a, b| b.bytes.cmp(&a.bytes));
@@ -451,6 +694,7 @@ pub fn quick_scan_subtree(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use space_core::{filter::Filter, model::SizeMode, scan::RawNode};
 
     #[test]
     fn similar_names_do_not_authorize_cleanup() {
@@ -539,9 +783,8 @@ mod tests {
         }
     }
 
-    fn fixture() -> Tree {
-        use space_core::scan::RawNode;
-        let mk_file = |name: &str, bytes: u64| RawNode {
+    fn mk_file(name: &str, bytes: u64) -> RawNode {
+        RawNode {
             name: name.into(),
             kind: NodeKind::File,
             alloc: bytes,
@@ -551,19 +794,22 @@ mod tests {
             atime: 0,
             flags: 0,
             children: Vec::new(),
-        };
-        let mk_dir = |name: &str, children: Vec<RawNode>| RawNode {
-            name: name.into(),
-            kind: NodeKind::Dir,
-            alloc: 0,
-            apparent: 0,
-            mtime: 0,
-            ctime: 0,
-            atime: 0,
-            flags: 0,
-            children,
-        };
+        }
+    }
 
+    fn mk_dir(name: &str, children: Vec<RawNode>) -> RawNode {
+        RawNode {
+            kind: NodeKind::Dir,
+            children,
+            ..mk_file(name, 0)
+        }
+    }
+
+    fn values(tree: &Tree) -> Values {
+        tree.compute_values(SizeMode::OnDisk, &Filter::default(), false, false)
+    }
+
+    fn fixture() -> Tree {
         let raw = mk_dir(
             "Users",
             vec![
@@ -626,7 +872,6 @@ mod tests {
 
     #[test]
     fn unavailable_ancestors_and_descendants_block_manual_ai_and_focused_scan() {
-        use space_core::{filter::Filter, model::SizeMode};
         let mut tree = fixture();
         let vals = tree.compute_values(SizeMode::OnDisk, &Filter::default(), false, false);
         let cache = tree
@@ -702,8 +947,193 @@ mod tests {
         );
     }
     #[test]
+    fn focused_cache_threshold_precedes_the_size_ranked_limit() {
+        for (name, ext) in [("D3DSCache", "bin"), ("Temp", "tmp"), ("CrashDumps", "dmp")] {
+            let files = (0..256)
+                .map(|i| RawNode {
+                    mtime: space_core::model::now_unix_secs() - 8 * 86400,
+                    ..mk_file(&format!("{i}.{ext}"), 4096 + i)
+                })
+                .collect();
+            let tree = Tree::from_scan(
+                mk_dir("Local", vec![mk_dir(name, files)]),
+                r"D:\Users\A\AppData\Local".into(),
+            );
+            let vals = values(&tree);
+            let cache = tree.nodes[0].children[0];
+            let whole = quick_scan_tree(&tree, &vals, 1 << 20);
+            assert_eq!(whole.tier0.len(), 1);
+            assert_eq!(whole.tier0[0].node, cache);
+            let report = quick_scan_subtree(&tree, &vals, cache, 1 << 20);
+            assert_eq!(report.tier0.len(), MAX_SUBITEMS, "{name}");
+            for (i, item) in report.tier0.iter().enumerate() {
+                assert_eq!(item.bytes, 4096 + 255 - i as u64);
+                assert_eq!(tree.nodes[item.node as usize].parent, cache);
+            }
+            assert!(report.total_reclaimable_bytes() < 1 << 20);
+            assert_eq!(report.stats.truncated.count, 256 - MAX_SUBITEMS);
+            assert_eq!(
+                report.total_reclaimable_bytes() + report.stats.truncated.bytes,
+                vals.size[cache as usize]
+            );
+        }
+    }
+
+    #[test]
+    fn partial_caches_share_a_limit_but_not_a_threshold() {
+        let cache = |name: &str, bytes| RawNode {
+            flags: F_INCOMPLETE,
+            ..mk_dir(
+                name,
+                (0..MAX_SUBITEMS)
+                    .map(|i| mk_file(&format!("{i}"), bytes))
+                    .collect(),
+            )
+        };
+        let tree = Tree::from_scan(
+            mk_dir(
+                "Local",
+                vec![
+                    cache("D3DSCache", 16 << 10),
+                    mk_dir("electron", vec![cache("Cache", 32 << 10)]),
+                ],
+            ),
+            r"D:\Users\A\AppData\Local".into(),
+        );
+        let vals = values(&tree);
+        let report = quick_scan_tree(&tree, &vals, 1 << 20);
+        assert_eq!(report.tier0.len(), MAX_SUBITEMS);
+        assert!(report.tier0.iter().all(|c| c.bytes == 32 << 10));
+        assert_eq!(report.stats.truncated.count, MAX_SUBITEMS);
+        assert_eq!(report.stats.truncated.bytes, (MAX_SUBITEMS as u64) << 14);
+        assert!(quick_scan_tree(&tree, &vals, 3 << 20).tier0.is_empty());
+    }
+
+    #[test]
+    fn partial_pure_cache_splits_only_unsafe_groups_and_excludes_blocked_bytes() {
+        let mut partial = mk_dir("partial", vec![mk_file("ok", 256 << 10)]);
+        partial.flags = F_INCOMPLETE;
+        let mut children = vec![
+            mk_dir("clean", vec![mk_file("contents", 512 << 10)]),
+            mk_dir(
+                "mixed",
+                vec![mk_file(".ssh", 1), mk_file("good", 256 << 10)],
+            ),
+            partial,
+            mk_file("invalid:stream", 1 << 20),
+        ];
+        for (name, flag) in [
+            ("denied", F_DENIED),
+            ("junction", F_REPARSE),
+            ("cloud", F_CLOUD_PLACEHOLDER),
+        ] {
+            let mut dir = mk_dir(name, vec![mk_file("not-visible", 1 << 20)]);
+            dir.flags = flag;
+            children.push(dir);
+        }
+        let tree = Tree::from_scan(
+            mk_dir("Cache", vec![mk_dir("Cache_Data", children)]),
+            r"D:\Users\A\AppData\Local\Google\Chrome\User Data\Default\Cache".into(),
+        );
+        let vals = values(&tree);
+        for root in [tree.root, tree.nodes[0].children[0]] {
+            let report = quick_scan_subtree(&tree, &vals, root, 1 << 20);
+            let names: Vec<_> = report
+                .tier0
+                .iter()
+                .map(|c| {
+                    assert!(c.node != root && eligible_node(&tree, c.node));
+                    tree.nodes[c.node as usize].name()
+                })
+                .collect();
+            assert_eq!(names, ["clean", "good", "ok"]);
+            assert_eq!(report.total_reclaimable_bytes(), 1 << 20);
+            assert_eq!(report.stats.redline.bytes, 1);
+            assert_eq!(report.stats.unavailable.count, 5);
+            assert_eq!(report.stats.unavailable.bytes, 4 << 20);
+            let below = quick_scan_subtree(&tree, &vals, root, (1 << 20) + 1);
+            assert!(below.tier0.is_empty());
+            assert_eq!(below.stats.below_threshold.bytes, 1 << 20);
+        }
+    }
+
+    #[test]
+    fn blocked_temp_and_dump_scopes_only_count_old_direct_files() {
+        for (base, name, ext) in [
+            (r"D:\Users\A\AppData\Local", "Temp", "TMP"),
+            (r"D:\Users\A\AppData\Local", "CrashDumps", "DMP"),
+            (r"C:\Windows", "Minidump", "DMP"),
+        ] {
+            let now = space_core::model::now_unix_secs();
+            let old = |stem: &str| RawNode {
+                mtime: now - 8 * 86400,
+                ..mk_file(&format!("{stem}.{ext}"), 512 << 10)
+            };
+            let mut scope = mk_dir(
+                name,
+                vec![
+                    old("first"),
+                    old("second"),
+                    RawNode {
+                        ctime: now,
+                        ..old("new")
+                    },
+                    mk_file(&format!("unknown.{ext}"), 512 << 10),
+                    RawNode {
+                        mtime: 1,
+                        ..mk_file("wrong.txt", 512 << 10)
+                    },
+                    mk_dir("nested", vec![old("nested")]),
+                    mk_file(".ssh", 1),
+                ],
+            );
+            if name == "Temp" {
+                scope.flags = F_INCOMPLETE;
+            }
+            let tree = Tree::from_scan(mk_dir("base", vec![scope]), base.into());
+            let vals = values(&tree);
+            for root in [tree.root, tree.nodes[0].children[0]] {
+                let result = quick_scan_subtree(&tree, &vals, root, 1 << 20);
+                assert_eq!(result.tier0.len(), 2, "{name}");
+                assert_eq!(result.total_reclaimable_bytes(), 1 << 20);
+                assert!(result.tier0[0].path.ends_with(&format!("first.{ext}")));
+                assert!(result.tier0[1].path.ends_with(&format!("second.{ext}")));
+                assert_eq!(result.stats.age_or_type.count, 4);
+                assert_eq!(result.stats.redline.count, 1);
+                assert!(
+                    quick_scan_subtree(&tree, &vals, root, (1 << 20) + 1)
+                        .tier0
+                        .is_empty()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn focused_or_partial_official_caches_never_offer_individual_files() {
+        for (base, name) in [
+            (r"D:\Users\A\AppData\Local\pip", "Cache"),
+            (r"D:\Users\A\AppData\Local", "npm-cache"),
+        ] {
+            let mut tree = Tree::from_scan(
+                mk_dir("base", vec![mk_dir(name, vec![mk_file("data", 2 << 20)])]),
+                base.into(),
+            );
+            let vals = values(&tree);
+            let id = tree.nodes[0].children[0];
+            assert_eq!(quick_scan_tree(&tree, &vals, 1).tier0[0].node, id);
+            let focused = quick_scan_subtree(&tree, &vals, id, 1);
+            assert!(focused.tier0.is_empty());
+            assert_eq!(focused.stats.root_only.bytes, 2 << 20);
+            tree.nodes[id as usize].flags = F_INCOMPLETE;
+            let partial = quick_scan_tree(&tree, &vals, 1);
+            assert!(partial.tier0.is_empty());
+            assert_eq!(partial.stats.root_only.count, 1);
+        }
+    }
+
+    #[test]
     fn quick_scan_subtree_scopes_to_focus_dir() {
-        use space_core::{filter::Filter, model::SizeMode};
         let tree = fixture();
         let vals = tree.compute_values(SizeMode::OnDisk, &Filter::default(), false, false);
         let app_a = tree

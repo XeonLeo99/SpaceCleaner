@@ -66,34 +66,64 @@ impl SpaceCleanerApp {
             }
         }
         let review = &self.assistant.local_review;
-        if !review.is_empty() {
+        let mut shown = 0;
+        for (group, title) in [(0, "单文件复核"), (1, "需先备份"), (2, "按本地规则复核")]
+        {
+            let rows: Vec<_> = review
+                .iter()
+                .copied()
+                .filter(|&i| {
+                    let item = &self.cleanup_items[i];
+                    group
+                        == if item.manual_file() {
+                            0
+                        } else if item.action == CleanupActionKind::BackupAndClean {
+                            1
+                        } else {
+                            2
+                        }
+                })
+                .collect();
+            if rows.is_empty() {
+                continue;
+            }
+            let bytes = rows.iter().map(|&i| self.cleanup_items[i].bytes).sum();
             body = body.child(
                 heading(
-                    format!(
-                        "需先备份 · {} 项 · {}",
-                        review.len(),
-                        format_bytes(self.assistant.manual_bytes)
-                    ),
+                    format!("{title} · {} 项 · {}", rows.len(), format_bytes(bytes)),
                     t,
                 )
                 .text_color(t.warning),
             );
-            for &i in review.iter().take(3) {
-                body = body.child(self.suggestion_row(i, false, t, cx));
-            }
-            if review.len() > 3 {
-                body = body.child(btn(
-                    "all-review",
-                    "查看本次所有备份项 →",
+            if group == 0 {
+                body = body.child(note(
+                    "按文件类型、时间和大小筛选。逐项选入回收站清单，不计入直接释放。",
                     t,
-                    cx,
-                    |a, _| {
-                        a.ai_only = true;
-                        a.low_only = false;
-                        a.center(CleanupPage::Suggestions);
-                    },
                 ));
             }
+            for &i in rows.iter().take(3) {
+                let item = &self.cleanup_items[i];
+                if self.ai_manual.contains(&item.node) {
+                    body = body.child(
+                        note("模型与本地规则有分歧，已关闭快捷清理。", t).text_color(t.warning),
+                    );
+                }
+                body = body.child(self.suggestion_row(i, false, t, cx));
+                shown += 1;
+            }
+        }
+        if review.len() > shown {
+            body = body.child(btn(
+                "all-review",
+                "查看本次全部复核项 →",
+                t,
+                cx,
+                |a, _| {
+                    a.ai_only = true;
+                    a.low_only = false;
+                    a.center(CleanupPage::Suggestions);
+                },
+            ));
         }
         if (!quick.is_empty() || !review.is_empty())
             && self.cleanup_items.iter().any(|i| i.selected)
@@ -157,13 +187,62 @@ impl SpaceCleanerApp {
                 }));
         }
         let empty = self.ai_matches.is_empty() && self.assistant.local_review.is_empty();
-        if empty && proof.excluded > 0 {
+        let stats = proof.stats;
+        let mut reasons = Vec::new();
+        for (count, label) in [
+            (stats.redline.count, "系统或个人保护"),
+            (stats.unavailable.count, "读取不完整"),
+            (stats.below_threshold.count, "小于 1 MB"),
+            (stats.root_only.count, "限专用工具"),
+            (stats.age_or_type.count, "时间或类型不符"),
+            (proof.excluded, "保护或忽略"),
+            (proof.restricted, "保留条件或范围"),
+            (self.assistant.filtered, "当前选择限制"),
+            (proof.omitted + stats.truncated.count, "超出上限"),
+        ] {
+            if count > 0 {
+                reasons.push(format!("{label} {count}"));
+            }
+        }
+        if empty && stats.no_rule.bytes > 0 {
             body = body.child(note(
                 format!(
-                    "已排除 {} 个受保护、不完整或不符合条件的范围。",
-                    proof.excluded
+                    "{} 未匹配目录清理规则，已另查单文件。",
+                    format_bytes(stats.no_rule.bytes)
                 ),
                 t,
+            ));
+        }
+        if empty && !reasons.is_empty() {
+            body = body.child(note(format!("已跳过 · {}", reasons.join(" · ")), t));
+        }
+        let summary = proof.anonymous_summary(
+            self.ai_matches.len(),
+            self.assistant.local_review.len(),
+            self.ai_manual.len(),
+            self.assistant.filtered,
+        );
+        let preview = summary.clone();
+        body = body.child(
+            btn(
+                "copy-checks",
+                "复制脱敏筛选统计",
+                t,
+                cx,
+                move |a, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(summary.clone()));
+                    a.set_notice("已复制统计，不含路径、文件名或对话");
+                },
+            )
+            .tooltip(tooltip(preview, t)),
+        );
+        if proof.restricted > 0 || self.assistant.filtered > 0 {
+            body = body.child(btn(
+                "edit-constraints",
+                "查看保留条件",
+                t,
+                cx,
+                |a, _| a.show_local_plan(),
             ));
         }
         for source in &proof.sources {
@@ -204,6 +283,17 @@ impl SpaceCleanerApp {
                 .map(|(_, name)| name);
             if let Some(owner) = source.owner.as_ref().or(registered) {
                 item = item.child(note(format!("归属：{owner}"), t));
+            }
+            if registered.is_some()
+                || matches!(node.lname(), "program files" | "program files (x86)")
+            {
+                item = item.child(btn(
+                    format!("manage-apps-{id}"),
+                    "打开 Windows 已安装的应用",
+                    t,
+                    cx,
+                    |a, _| a.manage_apps(),
+                ));
             }
             if let Some(delta) = source.delta {
                 item = item.child(note(
@@ -271,43 +361,13 @@ impl SpaceCleanerApp {
                         .text_ellipsis_middle()
                         .tooltip(tooltip(file_path.display().to_string(), t)),
                     );
-                    if empty
-                        && self
-                            .assistant
-                            .current
-                            .as_ref()
-                            .is_some_and(|r| r.permits(&file_path))
-                        && matches!(
-                            source.categories.first().map(|row| row.0),
-                            Some("压缩包和镜像" | "影音" | "日志和转储")
-                        )
-                        && classify_path(&file_path).is_none()
-                        && !self.blocked(&file_path)
-                        && space_ai::rules::eligible_node(tree, file)
-                    {
-                        item = item
-                            .child(
-                                row()
-                                    .child(btn(
-                                        format!("view-source-{id}"),
-                                        "打开文件位置",
-                                        t,
-                                        cx,
-                                        move |a, _| a.ctx_open_folder(file),
-                                    ))
-                                    .child(self.queue_button(file, &file_path, t, cx)),
-                            )
-                            .child(
-                                note("仅针对上方单个文件 · 手动确认，未计入低风险容量", t)
-                                    .text_color(t.warning),
-                            );
-                    }
                 }
                 if source.same_size > 0 {
                     item = item.child(note(
                         format!(
-                            "{} 个 ≥1 MB 文件存在同大小项，未计为重复。",
-                            format_count(source.same_size.into())
+                            "{} 个 ≥{} 文件存在同大小项，未计为重复。",
+                            format_count(source.same_size.into()),
+                            if source.small_files { "64 KB" } else { "1 MB" }
                         ),
                         t,
                     ));
@@ -335,7 +395,9 @@ impl SpaceCleanerApp {
                             a.tab = MainTab::Dupes;
                         },
                     ));
-                } else if source.same_size > 0 && self.active_dupes.is_none() {
+                } else if self.active_dupes.is_none()
+                    && (source.same_size > 0 || empty && source.files > 1)
+                {
                     tools = tools.child(
                         btn(
                             format!("dup-scope-{id}"),

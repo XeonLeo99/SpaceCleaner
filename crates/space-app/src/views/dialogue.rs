@@ -215,14 +215,23 @@ impl SpaceCleanerApp {
             );
         }
         if p.indices.is_empty() {
-            pane = pane.child(note(
-                if chat.alternate {
-                    "没有其他符合条件的项目。可以撤销本轮修改或调整目标。"
-                } else {
-                    "没有符合条件的本地建议，可调整范围或保留要求。"
-                },
-                t,
-            ));
+            let root = plan.root;
+            pane = pane
+                .child(note(
+                    if chat.alternate {
+                        "没有其他符合条件的项目。可以撤销本轮修改或调整目标。"
+                    } else {
+                        "未找到符合当前策略的整项建议。可另查单文件、缓存子项及重复线索。"
+                    },
+                    t,
+                ))
+                .child(btn(
+                    "chat-find-files",
+                    "继续本地诊断 →",
+                    t,
+                    cx,
+                    move |a, _| a.inspect_local(root),
+                ));
         }
         let mut controls = row().child(btn("full-plan", "完整方案", t, cx, |a, _| {
             a.plan_details()

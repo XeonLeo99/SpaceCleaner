@@ -6,6 +6,7 @@ pub(crate) mod explorer;
 pub(crate) mod impact;
 mod input;
 pub(crate) mod insights;
+mod opportunities;
 mod settings;
 pub(crate) mod trends;
 pub(crate) mod workspace;
@@ -292,7 +293,7 @@ pub struct SpaceCleanerApp {
     pub(crate) ai_progress: Option<AiProgressState>,
     pub(crate) ai_blocked_redlines: usize,
     pub(crate) ai_matches: Vec<String>,
-    pub(crate) ai_manual: Vec<(String, String)>,
+    pub(crate) ai_manual: HashSet<u32>,
     async_tx: Sender<AsyncAiMsg>,
     async_rx: Receiver<AsyncAiMsg>,
 
@@ -318,7 +319,12 @@ pub(crate) const DUP_MIN_PRESETS: &[(u64, &str)] = &[
     (1 << 20, "≥ 1 MB"),
     (10 << 20, "≥ 10 MB"),
     (100 << 20, "≥ 100 MB"),
+    (64 << 10, "≥ 64 KB"),
 ];
+
+fn diagnosis_dup_preset(file_count: u32) -> usize {
+    if file_count <= 150_000 { 3 } else { 0 }
+}
 
 impl SpaceCleanerApp {
     pub fn new(cx: &mut Context<Self>) -> Self {
@@ -484,7 +490,7 @@ impl SpaceCleanerApp {
             ai_progress: None,
             ai_blocked_redlines: 0,
             ai_matches: Vec::new(),
-            ai_manual: Vec::new(),
+            ai_manual: HashSet::new(),
             async_tx,
             async_rx,
             protected_count: 0,
