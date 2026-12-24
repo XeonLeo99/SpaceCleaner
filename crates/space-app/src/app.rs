@@ -1,6 +1,7 @@
 mod analysis;
 pub(crate) mod assistant;
 mod cleanup;
+mod dev_cache;
 pub(crate) mod dialogue;
 pub(crate) mod explorer;
 pub(crate) mod impact;
@@ -33,7 +34,7 @@ use space_ai::store::{
     PersistedConfig, account, load_config, overlaps, read_private, save_config, tariff,
     write_private,
 };
-use space_core::dupes::{DupProgress, DuplicateGroup, collect_candidates, find_duplicates};
+use space_core::dupes::{DupProgress, DuplicateGroup, collect_filtered, find_duplicates};
 use space_core::elevation::{is_elevated, relaunch_as_admin};
 use space_core::filter::{Filter, PRESET_FILTERS};
 use space_core::history::{FolderChange, capture_snapshot, compute_changes, save_snapshot};
@@ -139,9 +140,10 @@ pub(crate) struct ActiveScan {
 }
 
 pub(crate) struct ActiveDupes {
-    scope: u32,
+    pub(crate) scope: u32,
+    pub(crate) started: std::time::Instant,
     pub(crate) progress: Arc<DupProgress>,
-    pub(crate) rx: Receiver<Vec<DuplicateGroup>>,
+    rx: Receiver<(Vec<DuplicateGroup>, Vec<Vec<PathBuf>>)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

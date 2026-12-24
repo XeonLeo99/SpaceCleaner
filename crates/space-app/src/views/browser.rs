@@ -611,35 +611,66 @@ impl SpaceCleanerApp {
             .child(heading("重复文件 · 逐个选择，至少保留一份", t))
             .child(
                 label(
-                    format!("查找范围：{}", tree.path_of(self.view_root).display()),
+                    format!(
+                        "查找范围：{}",
+                        tree.path_of(
+                            self.active_dupes
+                                .as_ref()
+                                .map_or(self.view_root, |d| d.scope)
+                        )
+                        .display()
+                    ),
                     t,
                 )
                 .text_ellipsis_middle(),
             );
         if let Some(task) = &self.active_dupes {
             let p = &task.progress;
-            pane = pane.child(
-                row()
-                    .child(note(
-                        if p.comparing.load(Relaxed) {
+            let (phase, fraction) = if p.collecting.load(Relaxed) {
+                ("正在按大小筛选文件…".to_owned(), 0.)
+            } else if p.comparing.load(std::sync::atomic::Ordering::Acquire) {
+                let sampled = p.sampled_bytes.load(Relaxed);
+                let done = p.bytes_done.load(Relaxed).saturating_sub(sampled);
+                let total = p.bytes_total.load(Relaxed).saturating_sub(sampled);
+                (
+                    format!(
+                        "完整比对 · {} 个文件 · {} / {}",
+                        format_count(p.full_files.load(Relaxed)),
+                        format_bytes(done),
+                        format_bytes(total)
+                    ),
+                    done as f32 / total.max(1) as f32,
+                )
+            } else {
+                let done = p.files_done.load(Relaxed);
+                let total = p.files_total.load(Relaxed);
+                (
+                    format!(
+                        "内容初筛 · {} / {} 个文件",
+                        format_count(done),
+                        format_count(total)
+                    ),
+                    done as f32 / total.max(1) as f32,
+                )
+            };
+            pane = pane
+                .child(meter(fraction.clamp(0., 1.), t.accent, t))
+                .child(
+                    row()
+                        .child(note(phase, t))
+                        .child(label(
                             format!(
-                                "完整比较 {} / {}",
-                                format_bytes(p.bytes_done.load(Relaxed)),
-                                format_bytes(p.bytes_total.load(Relaxed))
-                            )
-                        } else {
-                            format!(
-                                "正在比较 {}/{}",
-                                p.files_done.load(Relaxed),
-                                p.files_total.load(Relaxed)
-                            )
-                        },
-                        t,
-                    ))
-                    .child(btn("cancel-dupes", "停止查重", t, cx, |a, _| {
-                        a.cancel_dupes()
-                    })),
-            );
+                                "{:.1} 秒 · 已读取 {}",
+                                task.started.elapsed().as_secs_f32(),
+                                format_bytes(p.bytes_done.load(Relaxed))
+                            ),
+                            t,
+                        ))
+                        .child(btn("cancel-dupes", "停止查重", t, cx, |a, _| {
+                            a.cancel_dupes()
+                        })),
+                );
+            return pane.into_any_element();
         } else {
             let mut bar = row();
             for (i, (_, title)) in DUP_MIN_PRESETS.iter().enumerate() {
@@ -650,9 +681,12 @@ impl SpaceCleanerApp {
                     .when(self.dup_min_idx == i, |el| primary(el, t)),
                 );
             }
-            pane = pane.child(bar.child(btn("start-dupes", "开始查重", t, cx, |a, _| {
-                a.start_dupes_scan()
-            })));
+            pane = pane.child(bar.child(primary(
+                btn("start-dupes", "开始查重", t, cx, |a, _| {
+                    a.start_dupes_scan()
+                }),
+                t,
+            )));
         }
         if let Some(scope) = self.dup_scope {
             pane = pane.child(
@@ -731,18 +765,35 @@ impl SpaceCleanerApp {
             .cleanup_items
             .iter()
             .any(|i| i.selected && std::path::Path::new(&i.path) == path);
-        btn(
-            format!("queue-{id}"),
-            if selected {
-                "✓ 移出待清理"
-            } else {
-                "加入待清理"
-            },
-            t,
-            cx,
-            move |a, _| a.queue_node(id),
-        )
-        .text_color(t.accent)
+        Self::pending_button(format!("queue-{id}"), selected, t, cx, move |a| {
+            a.queue_node(id)
+        })
+    }
+
+    pub(super) fn pending_button(
+        id: String,
+        selected: bool,
+        t: AppleTheme,
+        cx: &mut Context<Self>,
+        toggle: impl Fn(&mut Self) + 'static,
+    ) -> Stateful<Div> {
+        let text = if selected {
+            "移出待清理"
+        } else {
+            "加入待清理"
+        };
+        let fill = match (t.mode, selected) {
+            (ThemeMode::Light, false) => 0x005bbd,
+            (ThemeMode::Light, true) => 0x435670,
+            (ThemeMode::Dark, false) => 0x74baff,
+            (ThemeMode::Dark, true) => 0xb5c6db,
+        };
+        btn(id, text, t, cx, move |a, _| toggle(a))
+            .px(px(8.))
+            .bg(gpui::rgb(fill))
+            .text_color(t.window_bg)
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .text_center()
     }
     pub(crate) fn render_context_menu(
         &self,

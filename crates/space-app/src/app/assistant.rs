@@ -60,6 +60,24 @@ pub(crate) struct Report {
 }
 
 impl Report {
+    pub(crate) fn review_condition(&self, item: &SelectableCleanupItem) -> Option<String> {
+        let text = self.hits[self.review_rank(item)?].reason.trim();
+        (!text.is_empty()).then(|| text.chars().filter(|c| !c.is_control()).take(100).collect())
+    }
+    pub(crate) fn review_rank(&self, item: &SelectableCleanupItem) -> Option<usize> {
+        let mut matches = self
+            .hits
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| Path::new(&s.path) == Path::new(&item.path));
+        let (rank, s) = matches.next()?;
+        if matches.next().is_some() || s.tier != item.tier {
+            return None;
+        }
+        (s.action == "manual" && (item.manual_file() || item.focused_review())
+            || (s.action == "backup_clean" && item.action == CleanupActionKind::BackupAndClean))
+            .then_some(rank)
+    }
     fn accepts(
         &self,
         item: &SelectableCleanupItem,
@@ -131,6 +149,7 @@ pub(crate) struct Assistant {
     pub generation: u64,
     pub preview_first: bool,
     pub local_review: Vec<usize>,
+    pub dismissed: Vec<(usize, bool)>,
     pub filtered: usize,
 }
 impl Assistant {
@@ -149,6 +168,7 @@ impl Assistant {
         self.current = None;
         self.filtered = 0;
         self.local_review.clear();
+        self.dismissed.clear();
     }
 }
 

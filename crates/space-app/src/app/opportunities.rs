@@ -34,7 +34,7 @@ impl Kind {
                 "匹配 Chromium 索引和数据文件结构。退出应用后复核，可能需要重新下载",
             ),
             Self::Installer => (
-                "旧安装包",
+                "下载的安装包",
                 "已安装且能重新下载时可回收；将失去这份离线安装包",
             ),
             Self::Archive => (
@@ -90,7 +90,9 @@ fn kind(n: &Node, days: i64) -> Option<Kind> {
         "tmp" if days >= 14 => Some(Kind::Temp),
         "dmp" | "mdmp" => Some(Kind::Dump),
         "log" | "etl" if days >= 30 && n.alloc >= 8 * MB => Some(Kind::Log),
-        "msi" | "msix" | "appx" | "exe" if days >= 30 && n.alloc >= 8 * MB => Some(Kind::Installer),
+        "msi" | "msix" | "appx" | "msixbundle" | "appxbundle" | "exe" if n.alloc >= 8 * MB => {
+            Some(Kind::Installer)
+        }
         "zip" | "rar" | "7z" | "iso" | "tar" | "gz" | "xz" if days >= 30 && n.alloc >= 8 * MB => {
             Some(Kind::Archive)
         }
@@ -135,7 +137,7 @@ fn appropriate(path: &Path, kind: Kind, n: &Node) -> bool {
         Kind::Installer => {
             download
                 && (!n.lname().ends_with(".exe")
-                    || ["setup", "install", "安装"]
+                    || ["setup", "installer", "安装包"]
                         .iter()
                         .any(|s| n.lname().contains(s)))
         }

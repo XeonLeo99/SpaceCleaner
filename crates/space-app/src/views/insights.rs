@@ -643,20 +643,13 @@ impl SpaceCleanerApp {
                         row()
                             .child(badge(item.tier, t))
                             .child(note(super::cleanup::action_label(item.action), t))
-                            .child(
-                                btn(
-                                    format!("plan-add-{i}"),
-                                    if item.selected {
-                                        "✓ 移出待清理"
-                                    } else {
-                                        "加入待清理"
-                                    },
-                                    t,
-                                    cx,
-                                    move |a, _| a.toggle_pending(i),
-                                )
-                                .text_color(t.accent),
-                            ),
+                            .child(Self::pending_button(
+                                format!("plan-add-{i}"),
+                                item.selected,
+                                t,
+                                cx,
+                                move |a| a.toggle_pending(i),
+                            )),
                     ),
             );
         }

@@ -82,9 +82,12 @@ impl SpaceCleanerApp {
                 row()
                     .child(label(format!("已选 {} 项", e.multi.len()), t))
                     .child(btn("batch-ai", "批量分析", t, cx, |a, _| a.batch_ai()))
-                    .child(btn("batch-add", "加入待清理", t, cx, |a, _| {
-                        a.queue_multiple()
-                    }))
+                    .child(primary(
+                        btn("batch-add", "加入待清理", t, cx, |a, _| {
+                            a.queue_multiple()
+                        }),
+                        t,
+                    ))
                     .child(btn("reset-pick", "取消", t, cx, |a, _| {
                         a.explorer.multi.clear()
                     })),

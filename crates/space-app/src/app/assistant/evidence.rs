@@ -33,7 +33,7 @@ pub(crate) struct Source {
 fn category(name: &str) -> &'static str {
     match name.rsplit_once('.').map(|(_, ext)| ext) {
         Some("zip" | "rar" | "7z" | "tar" | "gz" | "iso" | "cab") => "压缩包和镜像",
-        Some("msi" | "msix" | "exe" | "appx") => "程序和安装包",
+        Some("msi" | "msix" | "exe" | "appx" | "msixbundle" | "appxbundle") => "程序和安装包",
         Some("jpeg" | "jpg" | "png" | "webp" | "heic" | "gif" | "bmp" | "raw") => "图片",
         Some("mp4" | "mov" | "avi" | "mkv" | "flv" | "webm" | "mp3" | "wav" | "flac") => "影音",
         Some("log" | "etl" | "dmp" | "mdmp") => "日志和转储",
@@ -272,6 +272,7 @@ impl Evidence {
                 continue;
             }
             let rules = space_ai::rules::quick_scan_subtree(tree, vals, node, 1 << 20);
+            ids.extend(dev_cache::find(tree, vals, node));
             out.stats.merge(rules.stats);
             ids.extend(
                 rules
@@ -299,7 +300,7 @@ impl Evidence {
             };
             if tree.nodes[node as usize].is_dir()
                 && (node == id || selected.contains(&node))
-                && !item.contents_only()
+                && !item.focused_review()
             {
                 continue;
             }
@@ -510,9 +511,71 @@ mod tests {
         let prompt = prepare(&tree, &vals, 1, &report, vec![], &prefs, &[]);
         assert!(prompt.content.contains("逐项复核") && prompt.content.contains("manual"));
         assert!(!prompt.content.contains("Tier0Safe") && !prompt.content.contains("secret.tmp"));
+        let item = report.evidence.as_ref().unwrap().candidates[0].clone();
+        let hit = space_ai::client::AiSuggestion {
+            path: item.path.clone(),
+            tier: item.tier,
+            action: "manual".into(),
+            reason: "已解压？".into(),
+            side_effect: String::new(),
+            title: String::new(),
+        };
+        report.hits.push(hit.clone());
+        assert_eq!(report.review_condition(&item).as_deref(), Some("已解压？"));
+        report.hits[0].tier = RiskTier::Tier0Safe;
+        assert!(report.review_condition(&item).is_none());
+        report.hits.push(hit);
+        assert!(report.review_condition(&item).is_none());
         report.only_safe = true;
         assert!(
             Evidence::collect(&tree, &vals, 1, &report, &[], &[], &[], None)
+                .candidates
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn nonstandard_gradle_requires_backup_and_honors_retention_and_protected_children() {
+        let tree = Tree::from_scan(
+            node(
+                "caches",
+                0,
+                vec![node(
+                    "build-cache-1",
+                    0,
+                    vec![
+                        node("build-cache-1.lock", 0, vec![]),
+                        node("0123456789abcdef0123456789abcdef", 350, vec![]),
+                    ],
+                )],
+            ),
+            r"D:\cash\.actua-tools\gradle\caches".into(),
+        );
+        let vals = tree.compute_values(SizeMode::OnDisk, &Filter::default(), false, false);
+        let mut report = Report::default();
+        let proof = Evidence::collect(&tree, &vals, 0, &report, &[], &[], &[], None);
+        assert_eq!(proof.candidates.len(), 1);
+        let c = &proof.candidates[0];
+        assert_eq!(
+            (c.tier, c.action, c.selected),
+            (
+                RiskTier::Tier2Confirm,
+                CleanupActionKind::BackupAndClean,
+                false
+            )
+        );
+        assert!(
+            Evidence::collect(&tree, &vals, 0, &report, &[], &[], &[tree.path_of(3)], None)
+                .candidates
+                .is_empty()
+        );
+        report.policy = Some(space_ai::planner::Constraints {
+            keep_development: true,
+            strategy: 2,
+            ..Default::default()
+        });
+        assert!(
+            Evidence::collect(&tree, &vals, 0, &report, &[], &[], &[], None)
                 .candidates
                 .is_empty()
         );

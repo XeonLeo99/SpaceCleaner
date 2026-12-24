@@ -104,7 +104,7 @@ pub fn system_prompt(single: bool) -> String {
         "按收益和风险排序。区分实际增量与当前占用，不能把回收站或备份当成直接释放。"
     };
     format!(
-        "{CHAT_PROMPT}首句给出最值得处理的具体项目、容量及操作条件。{mode}分开说明规则候选与逐项复核。逐项复核只解释何时可回收、损失什么，不计入低风险或直接释放。不把不能整删当成没有可处理的子项。不编造归属或重复关系。仅将标记为候选的项目写入清单，原样复制 path、风险和动作码，不删整个分析目录。末尾附 ```json 代码块，无候选则数组为空：\n{{\"suggestions\":[{{\"path\":\"原值\",\"tier\":\"Tier0Safe|Tier1Caution|Tier2Confirm\",\"action\":\"recycle|backup_clean|pip_purge|npm_clean\",\"side_effect\":\"影响\"}}]}}"
+        "{CHAT_PROMPT}首句给出最值得处理的具体项目、容量及操作条件。{mode}对候选和逐项复核按收益排序。每个条件性建议须关联清单具体项，用 reason 给出可回答的判断条件，如“已完成安装且能重新下载吗？”，避免“确认无需保留”等空话。逐项复核用 manual，仅供选择，不计入低风险或直接释放。不能整删仍可处理子项。不编造归属或重复关系。清单只允许候选和逐项复核，原样复制 path、风险和动作码。末尾附 ```json 代码块，无项目则数组为空：\n{{\"suggestions\":[{{\"path\":\"原值\",\"tier\":\"Tier0Safe|Tier1Caution|Tier2Confirm\",\"action\":\"manual|recycle|backup_clean|pip_purge|npm_clean\",\"reason\":\"条件\",\"side_effect\":\"影响\"}}]}}"
     )
 }
 

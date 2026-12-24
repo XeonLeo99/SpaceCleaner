@@ -80,6 +80,18 @@ fn btn(
     cx: &mut Context<SpaceCleanerApp>,
     action: impl Fn(&mut SpaceCleanerApp, &mut Context<SpaceCleanerApp>) + 'static,
 ) -> Stateful<Div> {
+    // Inset shadows tint only the fill, preserving selected tabs, primary and destructive colors.
+    let inset = |spread, color: gpui::Rgba| {
+        gpui::BoxShadow::new(px(0.), px(0.), color.into())
+            .spread_radius(px(spread))
+            .inset()
+    };
+    let tint = |edge, fill| {
+        vec![
+            inset(1., t.text.opacity(edge)),
+            inset(24., t.text.opacity(fill)),
+        ]
+    };
     div()
         .id(id.into())
         .min_w_0()
@@ -88,12 +100,14 @@ fn btn(
         .px(px(3. + t.spacing))
         .py(px(t.spacing - 1.))
         .rounded(px(7.))
-        .bg(t.card_muted)
+        .bg(t.button_bg)
+        .shadow(vec![inset(1., t.border_strong)])
         .text_xs()
         .text_color(t.text)
         .truncate()
         .cursor_pointer()
-        .hover(|s| s.opacity(0.78))
+        .hover(|s| s.shadow(tint(0.28, 0.06)))
+        .active(|s| s.shadow(tint(0.4, 0.1)))
         .on_click(cx.listener(move |app, _, _, cx| {
             cx.stop_propagation();
             app.active_field = ActiveField::None;
@@ -103,7 +117,7 @@ fn btn(
         .child(text.into())
 }
 fn primary(b: Stateful<Div>, t: AppleTheme) -> Stateful<Div> {
-    b.bg(t.accent)
+    b.bg(t.primary_bg)
         .text_color(gpui::rgb(0xffffff))
         .font_weight(gpui::FontWeight::SEMIBOLD)
 }
@@ -175,11 +189,58 @@ fn badge(tier: RiskTier, t: AppleTheme) -> Div {
 
 struct FullText(SharedString, AppleTheme);
 impl gpui::Render for FullText {
-    fn render(&mut self, _: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
-        card(self.1)
-            .max_w(px(480.))
+    fn render(&mut self, window: &mut gpui::Window, _: &mut Context<Self>) -> impl IntoElement {
+        // GPUI measures tooltips as independent MinContent roots. Give both axes a definite size.
+        let font_size = px(12.);
+        let line_height = px(18.);
+        let wrap = (window.viewport_size().width - px(36.)).clamp(px(1.), px(360.));
+        let mut style = window.text_style();
+        style.font_family = "Microsoft YaHei UI".into();
+        let lines = window
+            .text_system()
+            .shape_text(
+                self.0.clone(),
+                font_size,
+                &[style.to_run(self.0.len())],
+                Some(wrap),
+                None,
+            )
+            .unwrap_or_default();
+        let mut width = px(0.);
+        let mut rows = Vec::new();
+        for line in &lines {
+            width = width.max(line.width());
+            let mut start = 0;
+            for boundary in line.wrap_boundaries() {
+                let end = line.runs()[boundary.run_ix].glyphs[boundary.glyph_ix].index;
+                if end > start {
+                    rows.push(&line.text[start..end]);
+                    start = end;
+                }
+            }
+            rows.push(&line.text[start..]);
+        }
+        // Keep the drive and filename visible even for paths longer than six rows.
+        if rows.len() > 6 {
+            rows.splice(3..rows.len() - 2, ["…"]);
+        }
+        div()
+            .w(width.ceil().min(wrap) + px(20.))
+            .h(line_height * rows.len() + px(12.))
+            .px(px(8.))
+            .py(px(5.))
+            .border_1()
+            .border_color(self.1.border_strong)
+            .rounded(px(7.))
+            .bg(self.1.card_bg)
             .shadow_md()
-            .child(note(self.0.clone(), self.1))
+            .overflow_hidden()
+            .font_family(style.font_family)
+            .text_size(font_size)
+            .line_height(line_height)
+            .text_color(self.1.text)
+            .whitespace_nowrap()
+            .child(rows.join("\n"))
     }
 }
 fn tooltip(

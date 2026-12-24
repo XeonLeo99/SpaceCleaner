@@ -67,7 +67,7 @@ impl SpaceCleanerApp {
         }
         let review = &self.assistant.local_review;
         let mut shown = 0;
-        for (group, title) in [(0, "单文件复核"), (1, "需先备份"), (2, "按本地规则复核")]
+        for (group, title) in [(1, "需先备份"), (0, "单文件复核"), (2, "按本地规则复核")]
         {
             let rows: Vec<_> = review
                 .iter()
@@ -107,6 +107,13 @@ impl SpaceCleanerApp {
                     body = body.child(
                         note("模型与本地规则有分歧，已关闭快捷清理。", t).text_color(t.warning),
                     );
+                } else if let Some(reason) = self
+                    .assistant
+                    .current
+                    .as_ref()
+                    .and_then(|r| r.review_condition(item))
+                {
+                    body = body.child(note(format!("AI 复核 · {reason}"), t).text_color(t.accent));
                 }
                 body = body.child(self.suggestion_row(i, false, t, cx));
                 shown += 1;
@@ -186,7 +193,9 @@ impl SpaceCleanerApp {
                     a.rescan()
                 }));
         }
-        let empty = self.ai_matches.is_empty() && self.assistant.local_review.is_empty();
+        let empty = self.ai_matches.is_empty()
+            && self.assistant.local_review.is_empty()
+            && self.assistant.dismissed.is_empty();
         let stats = proof.stats;
         let mut reasons = Vec::new();
         for (count, label) in [
@@ -219,7 +228,11 @@ impl SpaceCleanerApp {
         let summary = proof.anonymous_summary(
             self.ai_matches.len(),
             self.assistant.local_review.len(),
-            self.ai_manual.len(),
+            self.assistant
+                .local_review
+                .iter()
+                .filter(|&&idx| self.ai_manual.contains(&self.cleanup_items[idx].node))
+                .count(),
             self.assistant.filtered,
         );
         let preview = summary.clone();

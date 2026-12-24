@@ -242,7 +242,7 @@ impl SpaceCleanerApp {
             .enumerate()
             .filter(|(idx, i)| {
                 i.source != "手动选择"
-                    && (Path::new(&i.path) != scope || i.contents_only())
+                    && (Path::new(&i.path) != scope || i.focused_review())
                     && Path::new(&i.path).starts_with(scope)
                     && !self.blocked(Path::new(&i.path))
                     && self.retention_allows(*idx)

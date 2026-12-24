@@ -42,8 +42,12 @@ fn local_action(path: &Path, tier: RiskTier, is_dir: bool) -> CleanupActionKind 
 }
 
 impl SelectableCleanupItem {
-    // Even a verified cache selected as the analysis target must not be
-    // offered for a whole-folder move or quick execution.
+    pub(super) fn focused_review(&self) -> bool {
+        self.contents_only()
+            || (self.source == "开发缓存结构核验"
+                && self.action == CleanupActionKind::BackupAndClean)
+    }
+    // Only regenerable catalog caches can use the contents-only route.
     pub(super) fn contents_only(&self) -> bool {
         self.tier == RiskTier::Tier0Safe
             && matches!(
@@ -62,10 +66,32 @@ pub(super) fn candidate(
 ) -> Option<SelectableCleanupItem> {
     let node = tree.nodes.get(id as usize)?;
     let path = tree.path_of(id);
-    if vals.size[id as usize] == 0 || !space_ai::rules::eligible_node(tree, id) {
+    if vals.size[id as usize] == 0 {
         return None;
     }
-    let (tier, title, effect, action, source) = if let Some(rule) = classify_path(&path) {
+    let mut software = space_ai::knowledge::identify(&path)
+        .map(|e| e.software.clone())
+        .unwrap_or_default();
+    let (tier, mut title, effect, action, source) = if node.is_dir()
+        && classify_path(&path).is_none()
+        && let Some((owner, title, effect)) = dev_cache::identify(tree, id)
+    {
+        if !space_ai::rules::reviewable_directory(tree, id)
+            || opportunities::ordinary_location(&path).is_none()
+        {
+            return None;
+        }
+        software = owner.to_owned();
+        (
+            RiskTier::Tier2Confirm,
+            title.to_owned(),
+            effect,
+            CleanupActionKind::BackupAndClean,
+            "开发缓存结构核验",
+        )
+    } else if !space_ai::rules::eligible_node(tree, id) {
+        return None;
+    } else if let Some(rule) = classify_path(&path) {
         (
             rule.tier,
             rule.title.to_owned(),
@@ -84,14 +110,27 @@ pub(super) fn candidate(
     } else {
         return None;
     };
+    if source == "开发缓存结构核验" && software == "Cargo" {
+        let component = if node.lname() == "out" {
+            path.ancestors()
+                .nth(2)
+                .and_then(Path::file_name)
+                .and_then(|n| n.to_str())
+        } else if tree.nodes[node.parent as usize].lname() == "incremental" {
+            node.name().rsplit_once('-').map(|(name, _)| name)
+        } else {
+            None
+        };
+        if let Some(name) = component {
+            title = format!("{name} · {title}");
+        }
+    }
     Some(SelectableCleanupItem {
         node: id,
         identity: None,
         created: node.ctime,
         modified: node.mtime,
-        software: space_ai::knowledge::identify(&path)
-            .map(|e| e.software.clone())
-            .unwrap_or_default(),
+        software,
         path: path.to_str()?.to_string(),
         bytes: vals.size[id as usize],
         title,
@@ -243,6 +282,59 @@ fn verify_retained_copies(
 }
 
 impl SpaceCleanerApp {
+    pub(crate) fn dismiss_finding(&mut self, idx: usize) {
+        let Some(item) = self.cleanup_items.get(idx) else {
+            return;
+        };
+        if self.cleanup_busy
+            || self.active_scan.is_some()
+            || self.stale_tree
+            || self.confirmation.is_some()
+            || !(self.assistant.local_review.contains(&idx) || self.ai_matches.contains(&item.path))
+        {
+            return;
+        }
+        let path = Path::new(&item.path);
+        if self
+            .cleanup_items
+            .iter()
+            .enumerate()
+            .any(|(i, c)| i != idx && c.selected && overlap(Path::new(&c.path), path))
+        {
+            self.set_notice("已有父目录或子项在待清理中，请先移出重叠项目");
+            return;
+        }
+        self.assistant
+            .dismissed
+            .push((idx, self.ai_matches.contains(&item.path)));
+        self.assistant.local_review.retain(|&i| i != idx);
+        self.ai_matches.retain(|p| p != &item.path);
+        self.explorer.ai.remove(&item.node);
+        self.undo_pending = None;
+        self.cleanup_items[idx].selected = false;
+        self.cleanup_items[idx].identity = None;
+        self.set_notice("本次报告已保留此项，可撤销");
+    }
+    pub(crate) fn restore_finding(&mut self) {
+        let Some((idx, quick)) = self.assistant.dismissed.pop() else {
+            return;
+        };
+        let Some(item) = self.cleanup_items.get(idx) else {
+            return;
+        };
+        if self.blocked(Path::new(&item.path)) || !self.retention_allows(idx) {
+            self.set_notice("当前保留条件已排除此项");
+            return;
+        }
+        if quick {
+            self.ai_matches.insert(0, item.path.clone());
+        } else {
+            self.assistant.local_review.insert(0, idx);
+        }
+        self.explorer.ai.insert(item.node);
+        self.set_notice("已恢复建议，请重新选择需要处理的项目");
+    }
+
     pub(crate) fn center(&mut self, page: CleanupPage) {
         self.tab = MainTab::Cleanup;
         self.cleanup_page = page;
@@ -306,7 +398,7 @@ impl SpaceCleanerApp {
                 && (scope == local.node || report.selected.iter().any(|p| p == path));
             if !tree.subtree(scope).contains(&local.node)
                 || tree.path_of(local.node) != path
-                || (focused_dir && !local.contents_only())
+                || (focused_dir && !local.focused_review())
                 || self.blocked(path)
                 || !report.permits(path)
                 || counted.iter().any(|p| overlap(p, path))
@@ -342,6 +434,13 @@ impl SpaceCleanerApp {
             }
             self.explorer.ai.insert(local.node);
         }
+        // A provider can order pre-checked manual reviews. It cannot turn
+        // these into shortcuts or select files on the user's behalf.
+        self.assistant.local_review.sort_by_key(|&i| {
+            report
+                .review_rank(&self.cleanup_items[i])
+                .unwrap_or(usize::MAX)
+        });
     }
 
     pub(crate) fn can_batch_copies(&self, g: &DuplicateGroup) -> bool {
@@ -454,6 +553,16 @@ impl SpaceCleanerApp {
         let adding = !item.selected;
         if adding && self.blocked(Path::new(&item.path)) {
             self.set_notice("该路径被保护或已忽略");
+            return;
+        }
+        if adding
+            && self.assistant.dismissed.iter().any(|&(i, _)| {
+                self.cleanup_items
+                    .get(i)
+                    .is_some_and(|c| overlap(Path::new(&c.path), Path::new(&item.path)))
+            })
+        {
+            self.set_notice("本次报告已保留该范围，请先撤销保留");
             return;
         }
         if adding && !self.retention_allows(idx) {

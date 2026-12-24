@@ -37,6 +37,13 @@ pub(super) fn needs_diagnosis(question: &str) -> bool {
         "清垃圾",
         "垃圾文件",
         "找出大文件",
+        "可以清除",
+        "可清除",
+        "哪些能移除",
+        "哪些可以移除",
+        "可清理",
+        "清理缓存",
+        "可以回收",
     ]
     .iter()
     .any(|term| question.contains(term))

@@ -46,6 +46,11 @@ impl PreparedScan {
             .chain(report.tier2)
             .filter_map(|c| cleanup::candidate(&tree, &full, c.node, false))
             .collect();
+        candidates.extend(
+            dev_cache::find(&tree, &full, tree.root)
+                .into_iter()
+                .filter_map(|id| cleanup::candidate(&tree, &full, id, false)),
+        );
         candidates.extend(opportunities::shortlist(
             &tree,
             &full,
@@ -479,23 +484,17 @@ impl SpaceCleanerApp {
 
         if let Some(dupes) = &self.active_dupes {
             match dupes.rx.try_recv() {
-                Ok(groups) => {
-                    if let Some(tree) = &self.tree {
-                        for g in &groups {
-                            let mut paths: Vec<_> =
-                                g.nodes.iter().map(|&id| tree.path_of(id)).collect();
-                            paths.sort();
-                            self.duplicate_guards.insert(paths);
-                        }
-                    }
+                Ok((groups, guards)) => {
+                    self.duplicate_guards.extend(guards);
                     self.dup_scope = Some(dupes.scope);
+                    let elapsed = dupes.started.elapsed().as_secs_f32();
                     self.dup_limit = 25;
                     let unreadable = dupes.progress.unreadable.load(Relaxed);
                     self.expanded_dupes.clear();
                     self.active_dupes = None;
                     let total_wasted: u64 = groups.iter().map(|g| g.wasted_bytes()).sum();
                     self.set_notice(format!(
-                        "查重完成：{} 组，最多可节省 {} · 跳过 {unreadable} 项",
+                        "查重完成 · {elapsed:.1} 秒 · {} 组，最多可节省 {} · 跳过 {unreadable} 项",
                         groups.len(),
                         format_bytes(total_wasted)
                     ));
@@ -967,6 +966,7 @@ impl SpaceCleanerApp {
         let tree = tree.clone();
         let root = self.view_root;
         let progress = Arc::new(DupProgress::default());
+        progress.collecting.store(true, Relaxed);
         let p2 = progress.clone();
         let blocked = self
             .persisted
@@ -978,14 +978,27 @@ impl SpaceCleanerApp {
             .collect::<Vec<_>>();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let mut files = collect_candidates(&tree, root, min_bytes);
-            files.retain(|file| {
-                !overlaps(&file.path, &blocked) && check_hard_redline(&file.path).is_none()
-            });
-            let groups = find_duplicates(files, p2);
-            let _ = tx.send(groups);
+            let files = collect_filtered(
+                &tree,
+                space_ai::rules::inspectable_files(&tree, root),
+                min_bytes,
+                &p2,
+                |path| !overlaps(path, &blocked),
+            );
+            let groups = find_duplicates(files, p2.clone());
+            let mut guards = Vec::with_capacity(groups.len());
+            for group in &groups {
+                if p2.cancel.load(Relaxed) {
+                    return;
+                }
+                let mut paths: Vec<_> = group.nodes.iter().map(|&id| tree.path_of(id)).collect();
+                paths.sort_unstable();
+                guards.push(paths);
+            }
+            let _ = tx.send((groups, guards));
         });
         self.active_dupes = Some(ActiveDupes {
+            started: std::time::Instant::now(),
             progress,
             rx,
             scope: root,

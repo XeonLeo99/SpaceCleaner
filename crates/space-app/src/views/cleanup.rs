@@ -290,6 +290,15 @@ impl SpaceCleanerApp {
                     }
                 }
                 if !pending {
+                    if self.ai_only && !self.assistant.dismissed.is_empty() {
+                        pane = pane.child(btn(
+                            "undo-keep-center",
+                            "撤销上次保留",
+                            t,
+                            cx,
+                            |a, _| a.restore_finding(),
+                        ));
+                    }
                     let summary = if self.ai_only {
                         if self.low_only {
                             format!("本次诊断 · {} 项低风险建议", self.ai_matches.len())
@@ -417,6 +426,15 @@ impl SpaceCleanerApp {
                                 note("模型与本地规则有分歧，已关闭快捷清理。", t)
                                     .text_color(t.warning),
                             );
+                        } else if self.assistant.local_review.contains(&idx)
+                            && let Some(reason) = self
+                                .assistant
+                                .current
+                                .as_ref()
+                                .and_then(|r| r.review_condition(item))
+                        {
+                            item_card = item_card
+                                .child(note(format!("AI 复核 · {reason}"), t).text_color(t.accent));
                         }
                         let mut buttons = row().child(btn(
                             format!("clean-open-{idx}"),
@@ -436,20 +454,22 @@ impl SpaceCleanerApp {
                                 cx,
                                 move |a, _| a.exclude_path(p.clone(), false),
                             ));
-                            buttons = buttons.child(
-                                btn(
-                                    format!("select-{idx}"),
-                                    if item.selected {
-                                        "✓ 移出待清理"
-                                    } else {
-                                        "加入待清理"
-                                    },
+                            if !pending && self.ai_only {
+                                buttons = buttons.child(btn(
+                                    format!("keep-review-{idx}"),
+                                    "本次保留",
                                     t,
                                     cx,
-                                    move |a, _| a.toggle_pending(idx),
-                                )
-                                .text_color(t.accent),
-                            );
+                                    move |a, _| a.dismiss_finding(idx),
+                                ));
+                            }
+                            buttons = buttons.child(Self::pending_button(
+                                format!("select-{idx}"),
+                                item.selected,
+                                t,
+                                cx,
+                                move |a| a.toggle_pending(idx),
+                            ));
                         }
                         item_card = item_card.child(buttons);
                         pane = pane.child(item_card);

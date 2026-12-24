@@ -120,7 +120,11 @@ pub(super) fn prepare(
                 || tree.nodes[c.node as usize].is_dir() && matches!(kind, "目标" | "选中");
             row["类型"] = json!(if manual { "逐项复核" } else { "候选" });
             row["风险"] = json!(c.tier);
-            row["类别"] = json!(c.title);
+            row["类别"] = json!(if c.software == "Cargo" {
+                c.title.rsplit(" · ").next().unwrap_or(&c.title)
+            } else {
+                &c.title
+            });
             row["影响"] = json!(c.side_effect);
             row["动作码"] = json!(if manual {
                 "manual"
@@ -200,10 +204,11 @@ pub(super) fn prepare(
                 src.delta,
             );
         }
-        let rules = e.candidates.iter().filter(|c| !c.manual_file());
+        let mut rules: Vec<_> = e.candidates.iter().filter(|c| !c.manual_file()).collect();
+        rules.sort_by_key(|c| std::cmp::Reverse(c.bytes));
         let files = e.candidates.iter().filter(|c| c.manual_file());
         let quota = 8 - files.clone().take(4).count();
-        for c in rules.take(quota).chain(files).take(8) {
+        for c in rules.into_iter().take(quota).chain(files).take(8) {
             add(PathBuf::from(&c.path), c.bytes, "候选", None);
         }
         for src in &e.sources {
@@ -315,7 +320,7 @@ pub(super) fn prepare(
         }
     }
     if (report.allowed.is_some() || report.policy.is_some()) && focus != Focus::Plan {
-        data["限制"] = json!("仅推荐列出的候选，其他项目只解释");
+        data["限制"] = json!("仅推荐列出的候选和逐项复核，其他项目只解释");
     }
     if selection.is_empty() {
         data["文件数"] = json!(vals.files[id as usize]);

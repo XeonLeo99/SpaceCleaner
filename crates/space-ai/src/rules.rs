@@ -365,6 +365,22 @@ pub fn eligible_node(tree: &Tree, id: u32) -> bool {
     checked_target(tree, id).is_some()
 }
 
+/// Structural gate only. Callers must also prove a specific cache layout;
+/// passing this check alone never grants a directory cleanup permission.
+pub fn reviewable_directory(tree: &Tree, id: u32) -> bool {
+    if id == tree.root || !available_path(tree, id) || !tree.nodes[id as usize].is_dir() {
+        return false;
+    }
+    let path = tree.path_of(id);
+    let Some(name) = path.to_str() else {
+        return false;
+    };
+    let Ok(parent) = Parent::at(&name.to_lowercase()) else {
+        return false;
+    };
+    check_subtree(tree, id, parent).is_ok()
+}
+
 pub(crate) fn checked_target(tree: &Tree, id: u32) -> Option<(PathBuf, Option<RuleMatch>)> {
     if id == tree.root || !available_path(tree, id) {
         return None;

@@ -25,6 +25,7 @@ impl SpaceCleanerApp {
         self.ai_matches.clear();
         self.assistant.filtered = 0;
         self.assistant.local_review.clear();
+        self.assistant.dismissed.clear();
         self.ai_manual.clear();
         self.ai_blocked_redlines = 0;
         self.ai_only = false;

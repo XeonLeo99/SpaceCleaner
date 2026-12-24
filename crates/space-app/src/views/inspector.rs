@@ -607,78 +607,88 @@ impl SpaceCleanerApp {
     ) -> Div {
         let item = &self.cleanup_items[idx];
         let path = item.path.clone();
-        let tooltip_text = format!("{}\n{}", path, item.side_effect);
-        let mut entry = column()
-            .gap(px(2.))
+        let node = item.node;
+        let file = std::path::Path::new(&item.path);
+        let (title, location) = if item.manual_file() {
+            (
+                file.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&item.title),
+                file.parent().and_then(|p| p.to_str()).unwrap_or(&item.path),
+            )
+        } else {
+            (item.title.as_str(), item.path.as_str())
+        };
+        let mut details = row().gap(px(4.)).child(badge(item.tier, t));
+        if title != item.title.as_str() {
+            details = details.child(label(item.title.clone(), t));
+        }
+        details = details.child(note(super::cleanup::action_label(item.action), t));
+        if quick && !self.scans.restored {
+            details = details.child(
+                btn(format!("review-{idx}"), "预演", t, cx, move |a, _| {
+                    a.review(Some(idx))
+                })
+                .text_color(t.accent),
+            );
+        }
+        let mut actions = row()
+            .gap(px(4.))
+            .child(Self::pending_button(
+                format!("add-{idx}"),
+                item.selected,
+                t,
+                cx,
+                move |a| a.toggle_pending(idx),
+            ))
+            .child(
+                btn(format!("open-{idx}"), "打开位置", t, cx, move |a, _| {
+                    a.ctx_open_folder(node)
+                })
+                .px(px(6.)),
+            );
+        if self.assistant.local_review.contains(&idx) || self.ai_matches.contains(&item.path) {
+            actions = actions.child(
+                btn(
+                    format!("keep-finding-{idx}"),
+                    "本次保留",
+                    t,
+                    cx,
+                    move |a, _| a.dismiss_finding(idx),
+                )
+                .px(px(6.)),
+            );
+        }
+        column()
+            .gap(px(3.))
             .border_b_1()
             .border_color(t.border)
             .pb(px(t.spacing))
             .child(
                 row()
                     .flex_nowrap()
-                    .gap(px(3.))
                     .child(
                         btn(
                             format!("jump-{idx}"),
-                            item.title.clone(),
+                            title.to_owned(),
                             t,
                             cx,
                             move |a, _| a.jump_path(&path),
                         )
-                        .bg(t.sidebar_bg)
-                        .px(px(0.))
+                        .bg(gpui::rgba(0))
+                        .shadow(Vec::new())
+                        .p(px(0.))
                         .flex_1()
-                        .text_color(t.accent)
-                        .tooltip(tooltip(tooltip_text, t)),
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_ellipsis_middle(),
                     )
-                    .child(label(format_bytes(item.bytes), t).flex_shrink_0())
-                    .child(
-                        btn(
-                            format!("add-{idx}"),
-                            if item.selected {
-                                "✓ 已选"
-                            } else {
-                                "＋ 加入"
-                            },
-                            t,
-                            cx,
-                            move |a, _| a.toggle_pending(idx),
-                        )
-                        .tooltip(tooltip(
-                            if item.selected {
-                                "移出待清理"
-                            } else {
-                                "加入待清理"
-                            }
-                            .into(),
-                            t,
-                        )),
-                    ),
+                    .child(heading(format_bytes(item.bytes), t).flex_shrink_0()),
             )
-            .child(label(item.path.clone(), t).text_ellipsis_middle());
-        if quick && !self.scans.restored {
-            entry = entry.child(note(item.side_effect.clone(), t)).child(
-                row().child(badge(item.tier, t)).child(
-                    btn(
-                        format!("review-{idx}"),
-                        super::cleanup::action_label(item.action),
-                        t,
-                        cx,
-                        move |a, _| a.review(Some(idx)),
-                    )
-                    .text_color(t.accent),
-                ),
-            );
-        } else {
-            entry = entry
-                .child(
-                    row()
-                        .child(badge(item.tier, t))
-                        .child(label(super::cleanup::action_label(item.action), t)),
-                )
-                .child(note(item.side_effect.clone(), t));
-        }
-        entry
+            .child(label(location.to_owned(), t).text_ellipsis_middle())
+            .child(details)
+            .child(note(item.side_effect.clone(), t))
+            .child(actions)
     }
 
     fn report_view(&self, t: AppleTheme, cx: &mut Context<Self>) -> Div {
@@ -705,7 +715,11 @@ impl SpaceCleanerApp {
                 })
                 .text_ellipsis_middle()
                 .text_color(t.accent)
-                .tooltip(tooltip(r.path.display().to_string(), t)),
+                .when(
+                    r.path.to_string_lossy().chars().count() as f32 * 10.
+                        > self.inspector_width - 52.,
+                    |el| el.tooltip(tooltip(r.path.display().to_string(), t)),
+                ),
             )
             .child(note(r.question.clone(), t));
         if !r.selected.is_empty() {
@@ -826,6 +840,19 @@ impl SpaceCleanerApp {
                 .filter_map(|path| self.cleanup_items.iter().position(|i| &i.path == path))
                 .collect();
             if current {
+                if !s.dismissed.is_empty() {
+                    pane = pane.child(
+                        row()
+                            .child(note(format!("本次已保留 {} 项", s.dismissed.len()), t))
+                            .child(btn(
+                                "restore-finding",
+                                "撤销上次保留",
+                                t,
+                                cx,
+                                |a, _| a.restore_finding(),
+                            )),
+                    );
+                }
                 if !quick.is_empty() || !s.local_review.is_empty() {
                     pane = pane.child(self.diagnosis_actions(&quick, t, cx));
                 }
@@ -866,6 +893,22 @@ impl SpaceCleanerApp {
                 ));
                 if s.expanded && !r.answer.trim().is_empty() {
                     pane = pane.child(render_markdown(&r.answer, t, self.inspector_width - 28.));
+                    if current && !s.local_review.is_empty() {
+                        pane = pane.child(primary(
+                            btn(
+                                "review-from-ai",
+                                format!("逐项决定 · {} 项待复核", s.local_review.len()),
+                                t,
+                                cx,
+                                |a, _| {
+                                    a.ai_only = true;
+                                    a.low_only = false;
+                                    a.center(CleanupPage::Suggestions);
+                                },
+                            ),
+                            t,
+                        ));
+                    }
                 }
             }
             if current {
