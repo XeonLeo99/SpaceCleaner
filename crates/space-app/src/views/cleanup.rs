@@ -43,7 +43,7 @@ impl SpaceCleanerApp {
         let selected = self.cleanup_items.iter().filter(|i| i.selected);
         let count = selected.clone().count();
         let total = selected.map(|i| i.bytes).sum();
-        let mut tabs = row().p(px(10.));
+        let mut seg = seg_track(t);
         for (page, name) in [
             (CleanupPage::Suggestions, "清理建议"),
             (CleanupPage::Plan, "离线规划"),
@@ -51,13 +51,21 @@ impl SpaceCleanerApp {
             (CleanupPage::History, "清理记录"),
             (CleanupPage::Backups, "备份与恢复"),
         ] {
-            tabs = tabs.child(
-                btn(format!("center-{name}"), name, t, cx, move |a, _| {
-                    a.center(page)
-                })
-                .when(page == self.cleanup_page, |el| primary(el, t)),
-            );
+            seg = seg.child(seg_item(
+                format!("center-{name}"),
+                name,
+                page == self.cleanup_page,
+                t,
+                cx,
+                move |a, _| a.center(page),
+            ));
         }
+        let tabs = row()
+            .px(px(12.))
+            .py(px(8.))
+            .border_b_1()
+            .border_color(t.border)
+            .child(seg);
         let mut pane = scroll(format!("cleanup-{:?}-{}", self.cleanup_page, self.low_only));
         let locked = self.cleanup_busy || self.active_scan.is_some() || self.stale_tree;
         match self.cleanup_page {
@@ -313,20 +321,25 @@ impl SpaceCleanerApp {
                             self.protected_count
                         )
                     };
-                    pane = pane.child(row().justify_between().child(note(summary, t)).child(btn(
-                        "low-only",
-                        if self.low_only {
-                            "查看全部"
-                        } else {
-                            "只看低风险"
-                        },
-                        t,
-                        cx,
-                        |a, _| {
-                            a.low_only = !a.low_only;
-                            a.ai_only = false;
-                        },
-                    )));
+                    pane = pane.child(
+                        row()
+                            .justify_between()
+                            .child(note(summary, t))
+                            .child(ghost(
+                                "low-only",
+                                if self.low_only {
+                                    "查看全部"
+                                } else {
+                                    "只看低风险"
+                                },
+                                t,
+                                cx,
+                                |a, _| {
+                                    a.low_only = !a.low_only;
+                                    a.ai_only = false;
+                                },
+                            )),
+                    );
                 }
                 if self.tree.is_none() {
                     pane = pane.child(note("请选择磁盘或文件夹开始扫描。", t));
@@ -428,7 +441,7 @@ impl SpaceCleanerApp {
                                     .text_color(t.warning),
                             );
                         }
-                        let mut buttons = row().child(btn(
+                        let mut buttons = row().gap(px(4.)).child(ghost(
                             format!("clean-open-{idx}"),
                             "定位",
                             t,
@@ -439,7 +452,7 @@ impl SpaceCleanerApp {
                         ));
                         if !locked {
                             let p = PathBuf::from(&item.path);
-                            buttons = buttons.child(btn(
+                            buttons = buttons.child(ghost(
                                 format!("ignore-{idx}"),
                                 "忽略",
                                 t,
@@ -447,7 +460,7 @@ impl SpaceCleanerApp {
                                 move |a, _| a.exclude_path(p.clone(), false),
                             ));
                             if !pending && self.ai_only {
-                                buttons = buttons.child(btn(
+                                buttons = buttons.child(ghost(
                                     format!("keep-review-{idx}"),
                                     "本次保留",
                                     t,

@@ -51,12 +51,12 @@ impl SpaceCleanerApp {
             .id("treemap-dotdot")
             .w_full()
             .flex_nowrap()
-            .px(px(9.))
+            .px(px(6.))
             .py(px(2.))
-            .rounded(px(7.))
-            .bg(t.card_muted)
+            .rounded(px(6.))
+            .bg(gpui::rgba(0))
             .cursor_pointer()
-            .hover(|s| s.bg(t.accent_soft))
+            .hover(move |s| s.bg(t.text.opacity(0.045)))
             .tooltip(tooltip(format!("{action} · {destination}  (Backspace)"), t))
             .on_click(cx.listener(|app, _, _, cx| {
                 app.active_field = ActiveField::None;
@@ -313,13 +313,16 @@ impl SpaceCleanerApp {
                     .min_h_0()
                     .size_full()
                     .px(px(9.))
+                    .pt(px(6.))
                     .pb(px(7.))
                     .bg(theme.window_bg)
                     .flex()
                     .flex_col()
                     .gap(px(theme.spacing))
-                    .child(self.explorer_tools(theme, cx))
-                    .child(self.treemap_parent(theme, cx))
+                    .when_some(self.explorer_tools(theme, cx), |el, bar| el.child(bar))
+                    .when(self.view_root != tree.root, |el| {
+                        el.child(self.treemap_parent(theme, cx))
+                    })
                     .when(vals.size[self.view_root as usize] == 0, |el| {
                         el.child(note("当前范围没有可显示的占用，请检查筛选条件。", theme))
                     })
@@ -377,11 +380,21 @@ impl SpaceCleanerApp {
         let path = tree.path_of(id);
         let selected = self.selected_node == Some(id);
         let dir = node.is_dir();
-        card(t)
+        let hover_bg = t.text.opacity(0.04);
+        column()
             .id(SharedString::from(format!("file-{id}")))
+            .gap(px(t.spacing - 1.))
+            .px(px(12.))
+            .py(px(t.spacing + 4.))
+            .border_b_1()
+            .border_color(t.border)
+            .bg(if selected {
+                t.accent_soft
+            } else {
+                gpui::rgba(0)
+            })
             .cursor_pointer()
-            .hover(|s| s.bg(t.card_muted))
-            .border_color(if selected { t.accent } else { t.border })
+            .hover(move |s| s.bg(hover_bg))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |a, e: &MouseDownEvent, _, cx| {
@@ -413,16 +426,21 @@ impl SpaceCleanerApp {
             .when(selected, |el| {
                 el.child(
                     row()
-                        .child(btn(
+                        .pt(px(2.))
+                        .child(ghost(
                             format!("map-{id}"),
                             "分布图定位",
                             t,
                             cx,
                             move |a, _| a.locate_node(id),
                         ))
-                        .child(btn(format!("ask-{id}"), "问 AI", t, cx, move |a, _| {
-                            a.analyze(id, true)
-                        }))
+                        .child(link_btn(
+                            format!("ask-{id}"),
+                            "✦ 问 AI",
+                            t,
+                            cx,
+                            move |a, _| a.analyze(id, true),
+                        ))
                         .when(
                             !self.blocked(&path)
                                 && check_hard_redline(&path).is_none()
@@ -449,7 +467,7 @@ impl SpaceCleanerApp {
                     format!("当前目录 · {} 个文件", format_count(count as u64)),
                     t,
                 ))
-                .child(btn(
+                .child(ghost(
                     "sort",
                     if self.rank_desc {
                         "大小 ↓"
@@ -461,21 +479,25 @@ impl SpaceCleanerApp {
                     |a, _| a.rank_desc = !a.rank_desc,
                 )),
         );
-        for &(id, size) in &ranking.rows {
-            pane = pane.child(self.file_row(
-                id,
-                tree.path_of(id).display().to_string(),
-                format!(
-                    "{} · {:.1}%",
-                    format_bytes(size),
-                    100. * size as f64 / vals.size[self.view_root as usize].max(1) as f64
-                ),
-                t,
-                cx,
-            ));
+        if !ranking.rows.is_empty() {
+            let mut list = group_list(t);
+            for &(id, size) in &ranking.rows {
+                list = list.child(self.file_row(
+                    id,
+                    tree.path_of(id).display().to_string(),
+                    format!(
+                        "{} · {:.1}%",
+                        format_bytes(size),
+                        100. * size as f64 / vals.size[self.view_root as usize].max(1) as f64
+                    ),
+                    t,
+                    cx,
+                ));
+            }
+            pane = pane.child(list);
         }
         pane.when(count > self.rank_limit, |el| {
-            el.child(btn("more-files", "显示更多", t, cx, |a, _| {
+            el.child(link_btn("more-files", "显示更多", t, cx, |a, _| {
                 a.rank_limit += 50
             }))
         })
@@ -807,8 +829,10 @@ impl SpaceCleanerApp {
         let path = tree.path_of(id);
         let mut popup = card(t)
             .absolute()
-            .w(px(220.))
-            .left(px(menu.x.min(self.viewport.0 - 228.)))
+            .w(px(216.))
+            .p(px(6.))
+            .gap(px(2.))
+            .left(px(menu.x.min(self.viewport.0 - 224.)))
             .top(px(menu.y.min(self.viewport.1 - 348.)))
             .shadow_lg()
             .occlude()
@@ -816,65 +840,100 @@ impl SpaceCleanerApp {
                 a.close_context_menu();
                 cx.notify();
             }))
-            .child(heading(n.name().to_string(), t).truncate());
+            .child(
+                div()
+                    .px(px(8.))
+                    .py(px(5.))
+                    .border_b_1()
+                    .border_color(t.border)
+                    .child(heading(n.name().to_string(), t).truncate()),
+            );
         if n.is_dir() {
             popup = popup
-                .child(btn("enter-dir", "进入目录", t, cx, move |a, _| {
-                    a.locate_node(id)
-                }))
-                .child(btn(
-                    "expand",
-                    "展开 / 收起子项",
-                    t,
-                    cx,
-                    move |a, _| {
+                .child(
+                    ghost("enter-dir", "进入目录", t, cx, move |a, _| {
+                        a.locate_node(id)
+                    })
+                    .w_full()
+                    .text_color(t.text),
+                )
+                .child(
+                    ghost("expand", "展开 / 收起子项", t, cx, move |a, _| {
                         a.close_context_menu();
                         a.toggle_expand(id);
-                    },
-                ));
+                    })
+                    .w_full()
+                    .text_color(t.text),
+                );
         } else {
-            popup = popup.child(btn("open-file", "打开文件", t, cx, move |a, _| {
-                a.ctx_open_file(id)
-            }));
+            popup = popup.child(
+                ghost("open-file", "打开文件", t, cx, move |a, _| {
+                    a.ctx_open_file(id)
+                })
+                .w_full()
+                .text_color(t.text),
+            );
         }
         popup = popup
-            .child(btn(
-                "open-dir",
-                "资源管理器定位",
-                t,
-                cx,
-                move |a, _| a.ctx_open_folder(id),
-            ))
-            .child(btn("props", "属性", t, cx, move |a, _| {
-                a.ctx_show_properties(id)
-            }))
-            .child(btn("copy-path", "复制路径", t, cx, move |a, cx| {
-                a.ctx_copy_path(id, cx)
-            }))
-            .child(btn(
-                "ctx-ai",
-                "问 AI 能不能清理",
-                t,
-                cx,
-                move |a, _| a.analyze(id, true),
-            ));
+            .child(
+                ghost("open-dir", "资源管理器定位", t, cx, move |a, _| {
+                    a.ctx_open_folder(id)
+                })
+                .w_full()
+                .text_color(t.text),
+            )
+            .child(
+                ghost("props", "属性…", t, cx, move |a, _| {
+                    a.ctx_show_properties(id)
+                })
+                .w_full()
+                .text_color(t.text),
+            )
+            .child(
+                ghost("copy-path", "复制路径", t, cx, move |a, cx| {
+                    a.ctx_copy_path(id, cx)
+                })
+                .w_full()
+                .text_color(t.text),
+            )
+            .child(
+                link_btn("ctx-ai", "✦ 问 AI 能不能清理", t, cx, move |a, _| {
+                    a.analyze(id, true)
+                })
+                .w_full()
+                .font_weight(gpui::FontWeight::SEMIBOLD),
+            );
         if id != tree.root && !self.blocked(&path) {
             let protect = path.clone();
             let ignore = path.clone();
             popup = popup
-                .child(btn("protect", "保护此路径", t, cx, move |a, _| {
-                    a.exclude_path(protect.clone(), true)
-                }))
-                .child(btn("ignore", "忽略清理建议", t, cx, move |a, _| {
-                    a.exclude_path(ignore.clone(), false)
-                }));
+                .child(div().h(px(1.)).w_full().my(px(2.)).bg(t.border))
+                .child(
+                    ghost("protect", "保护此路径", t, cx, move |a, _| {
+                        a.exclude_path(protect.clone(), true)
+                    })
+                    .w_full(),
+                )
+                .child(
+                    ghost("ignore", "忽略清理建议", t, cx, move |a, _| {
+                        a.exclude_path(ignore.clone(), false)
+                    })
+                    .w_full(),
+                );
         }
         if self.blocked(&path) {
-            popup.child(note("已保护或忽略 · 设置中管理", t))
+            popup.child(note("已保护或忽略 · 设置中管理", t).px(px(8.)).py(px(4.)))
         } else if let Some(reason) = check_hard_redline(&path) {
-            popup.child(note(reason, t).text_color(t.danger))
+            popup.child(
+                note(reason, t)
+                    .text_color(t.danger)
+                    .px(px(8.))
+                    .py(px(4.)),
+            )
         } else if id != tree.root && (!n.is_dir() || classify_path(&path).is_some()) {
-            popup.child(self.queue_button(id, &path, t, cx))
+            popup
+                .child(div().h(px(1.)).w_full().my(px(2.)).bg(t.border))
+                .child(self.queue_button(id, &path, t, cx).w_full())
         } else {
             popup
         }

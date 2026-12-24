@@ -76,7 +76,7 @@ impl SpaceCleanerApp {
         let open = self.impact.editing_alert == Some(key);
         let limit = threshold(&self.persisted.prefs.drive_alerts, letter);
         let id = format!("alert-{letter}-{sidebar}");
-        let toggle = btn(
+        let toggle = ghost(
             id.clone(),
             format!(
                 "{} {}",
@@ -87,15 +87,13 @@ impl SpaceCleanerApp {
             cx,
             move |a, _| a.impact.editing_alert = (!open).then_some(key),
         )
-        .px(px(5.))
-        .py(px(2.))
-        .text_color(if limit == 0 {
-            t.text_secondary
-        } else {
-            t.accent
-        })
+        .px(px(4.))
+        .py(px(1.))
+        .text_color(t.text_tertiary)
         .when(avail < limit, |el| {
-            el.bg(t.danger_soft)
+            el.px(px(6.))
+                .py(px(2.))
+                .bg(t.danger_soft)
                 .text_color(t.danger)
                 .font_weight(gpui::FontWeight::SEMIBOLD)
         })

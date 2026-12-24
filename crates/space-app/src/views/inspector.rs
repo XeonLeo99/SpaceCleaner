@@ -65,49 +65,69 @@ impl SpaceCleanerApp {
         } else {
             "✦ AI 助手"
         };
-        let mut tabs = row().flex_nowrap().p(px(t.spacing + 3.)).gap(px(3.)).child(
-            btn("assistant-tab", title, t, cx, |a, _| {
+        let ai_active = !local
+            && !state.history_open
+            && (self.show_result || self.analysis_target.is_none());
+        let mut seg = seg_track(t).flex_1().child(
+            seg_item("assistant-tab", title, ai_active, t, cx, |a, _| {
                 a.insights.dialogue.open = false;
                 a.assistant.history_open = false;
                 a.show_result = a.analysis_target.is_some();
             })
-            .when(
-                !local
-                    && !state.history_open
-                    && (self.show_result || self.analysis_target.is_none()),
-                |el| el.bg(t.card_bg).text_color(t.accent),
-            ),
+            .flex_1()
+            .px(px(5.))
+            .text_center(),
         );
         if self.ai_progress.is_none() {
-            tabs = tabs.child(
-                btn("local-tab", "规划", t, cx, |a, _| a.show_local_plan())
-                    .px(px(4.))
-                    .when(local && !state.history_open, |b| {
-                        b.bg(t.card_bg).text_color(t.accent)
-                    }),
+            seg = seg.child(
+                seg_item(
+                    "local-tab",
+                    "规划",
+                    local && !state.history_open,
+                    t,
+                    cx,
+                    |a, _| a.show_local_plan(),
+                )
+                .flex_1()
+                .px(px(5.))
+                .text_center(),
             );
         }
         if self.analysis_target.is_some() {
-            tabs = tabs.child(
-                btn("details", "选中项", t, cx, |a, _| {
-                    a.insights.dialogue.open = false;
-                    a.assistant.history_open = false;
-                    a.show_result = false;
-                })
-                .px(px(4.))
-                .when(!local && !self.show_result && !state.history_open, |el| {
-                    el.bg(t.card_bg).text_color(t.accent)
-                }),
+            seg = seg.child(
+                seg_item(
+                    "details",
+                    "选中项",
+                    !local && !self.show_result && !state.history_open,
+                    t,
+                    cx,
+                    |a, _| {
+                        a.insights.dialogue.open = false;
+                        a.assistant.history_open = false;
+                        a.show_result = false;
+                    },
+                )
+                .flex_1()
+                .px(px(5.))
+                .text_center(),
             );
         }
-        tabs = tabs.child(div().flex_1()).child(
-            btn("history", "历史", t, cx, |a, _| {
-                a.assistant.history_open = !a.assistant.history_open
-            })
-            .when(state.history_open, |el| {
-                el.bg(t.card_bg).text_color(t.accent)
-            }),
-        );
+        let tabs = row()
+            .flex_nowrap()
+            .px(px(12.))
+            .pt(px(10.))
+            .pb(px(6.))
+            .gap(px(6.))
+            .child(seg)
+            .child(
+                ghost("history", "历史", t, cx, |a, _| {
+                    a.assistant.history_open = !a.assistant.history_open
+                })
+                .px(px(6.))
+                .when(state.history_open, |el| {
+                    el.bg(t.accent_soft).text_color(t.accent)
+                }),
+            );
         panel = panel.child(tabs);
         let pinned = self.show_result && self.analysis_target.is_some();
         let mut pane = scroll(if state.history_open {
@@ -225,7 +245,7 @@ impl SpaceCleanerApp {
                         cx,
                     ))
                     .when(!local, |r| {
-                        r.child(btn("preview", "预览", t, cx, |a, _| a.ask(true)))
+                        r.child(ghost("preview", "预览", t, cx, |a, _| a.ask(true)).px(px(6.)))
                     })
                     .child(
                         primary(
@@ -261,27 +281,27 @@ impl SpaceCleanerApp {
                 .flex_nowrap()
                 .gap(px(2.))
                 .child(
-                    btn("model", p.model.clone() + " ▾", t, cx, |a, _| {
+                    ghost("model", p.model.clone() + " ▾", t, cx, |a, _| {
                         a.open_settings();
                         a.show_model_picker = true;
                     })
                     .flex_1()
-                    .px(px(3.))
+                    .px(px(4.))
                     .text_ellipsis_middle()
                     .tooltip(tooltip(format!("{} · {}", p.name, p.model), t)),
                 )
                 .child(
-                    btn(
+                    ghost(
                         "effort",
                         format!("{} ▾", p.reasoning_effort.label()),
                         t,
                         cx,
                         |a, _| a.open_settings(),
                     )
-                    .px(px(4.)),
+                    .px(px(5.)),
                 )
                 .child(
-                    btn(
+                    link_btn(
                         "cost",
                         self.quota.snapshot().format_session_tokens(),
                         t,
@@ -291,8 +311,7 @@ impl SpaceCleanerApp {
                             a.show_quota = true;
                         },
                     )
-                    .px(px(4.))
-                    .text_color(t.accent)
+                    .px(px(5.))
                     .tooltip(tooltip("本次用量 · 查看费用与额度".into(), t)),
                 ),
         );
@@ -406,43 +425,38 @@ impl SpaceCleanerApp {
                     btn("diagnose", action, t, cx, move |a, _| a.analyze(id, !root)),
                     t,
                 )
+                .w_full()
                 .text_center()
                 .py(px(t.spacing + 3.)),
             );
             let mut options = row()
-                .child(
-                    btn("local-audit", "本地诊断", t, cx, move |a, _| {
-                        a.inspect_local(id)
-                    })
-                    .text_color(t.accent),
-                )
-                .child(
-                    btn("plan", "对话规划", t, cx, |a, _| a.show_local_plan()).text_color(t.accent),
-                )
-                .child(btn("usage", "软件占用", t, cx, |a, _| {
-                    a.tab = MainTab::Software
+                .gap(px(2.))
+                .child(link_btn("local-audit", "本地诊断", t, cx, move |a, _| {
+                    a.inspect_local(id)
+                }))
+                .child(link_btn("plan", "对话规划", t, cx, |a, _| {
+                    a.show_local_plan()
                 }));
-            if self.prev_snapshot_time.is_some() {
-                options = options.child(btn("growth", "空间变化", t, cx, |a, _| {
-                    a.tab = MainTab::Changes
-                }));
-            }
             if id != self.view_root {
-                options = options.child(btn("scope", "诊断当前目录", t, cx, |a, _| {
+                options = options.child(ghost("scope", "诊断当前目录", t, cx, |a, _| {
                     a.analyze(a.view_root, false)
                 }));
             }
             if self.view_root != tree.root {
                 let base = tree.root;
-                options =
-                    options.child(btn("whole", "诊断扫描根目录", t, cx, move |a, _| {
-                        a.analyze(base, false)
-                    }));
+                options = options.child(ghost("whole", "诊断根目录", t, cx, move |a, _| {
+                    a.analyze(base, false)
+                }));
             }
             body = body.child(options);
         }
         if let Some(entry) = space_ai::knowledge::identify(&path) {
-            let mut info = card(t)
+            let mut info = column()
+                .gap(px(t.spacing))
+                .p(px(t.spacing + 5.))
+                .rounded(px(10.))
+                .bg(t.card_bg)
+                .shadow(pill_shadow(t))
                 .child(heading(
                     format!("{} · {}", entry.software, entry.category),
                     t,
@@ -488,26 +502,29 @@ impl SpaceCleanerApp {
             .as_ref()
             .and_then(|inv| inv.locations.installed.iter().find(|(node, _)| *node == id))
         {
-            body = body.child(heading(name.clone(), t)).child(btn(
-                "manage-installed-item",
-                "打开 Windows 已安装的应用",
-                t,
-                cx,
-                |a, _| a.manage_apps(),
-            ));
+            body = body
+                .child(heading(name.clone(), t))
+                .child(link_btn(
+                    "manage-installed-item",
+                    "打开 Windows 已安装的应用 →",
+                    t,
+                    cx,
+                    |a, _| a.manage_apps(),
+                ));
         } else if let Some(rule) = classify_path(&path) {
             body = body
                 .child(row().child(badge(rule.tier, t)).child(note(rule.title, t)))
                 .child(note(rule.side_effect, t));
         }
         let mut tools = row()
-            .child(btn("locate", "定位", t, cx, move |a, _| {
+            .gap(px(2.))
+            .child(ghost("locate", "定位", t, cx, move |a, _| {
                 a.ctx_open_folder(id)
             }))
-            .child(btn("copy", "复制路径", t, cx, move |a, cx| {
+            .child(ghost("copy", "复制路径", t, cx, move |a, cx| {
                 a.ctx_copy_path(id, cx)
             }))
-            .child(btn("props", "属性", t, cx, move |a, _| {
+            .child(ghost("props", "属性", t, cx, move |a, _| {
                 a.ctx_show_properties(id)
             }));
         if !root
@@ -518,7 +535,7 @@ impl SpaceCleanerApp {
             tools = tools.child(self.queue_button(id, &path, t, cx));
         }
         if root {
-            tools = tools.child(btn("scan-report", "导出扫描报告", t, cx, |a, cx| {
+            tools = tools.child(ghost("scan-report", "导出报告", t, cx, |a, cx| {
                 a.export_scan(cx)
             }));
         }
@@ -530,40 +547,44 @@ impl SpaceCleanerApp {
                 .filter(|&&i| self.cleanup_items[i].tier == RiskTier::Tier0Safe)
                 .map(|&i| self.cleanup_items[i].bytes)
                 .sum();
-            body = body.child(row().justify_between().child(heading("本地建议", t)).when(
-                low > 0,
-                |el| {
-                    el.child(
-                        label(format!("低风险 {}", format_bytes(low)), t).text_color(t.success),
-                    )
-                },
-            ));
+            body = body.child(
+                row()
+                    .pt(px(4.))
+                    .border_t_1()
+                    .border_color(t.border)
+                    .justify_between()
+                    .child(section_title("本地建议", t))
+                    .when(low > 0, |el| {
+                        el.child(
+                            label(format!("低风险 {}", format_bytes(low)), t).text_color(t.success),
+                        )
+                    }),
+            );
             for &i in rows.iter().take(4) {
                 body = body.child(self.suggestion_row(i, false, t, cx));
             }
             if rows.is_empty() && check_hard_redline(&path).is_none() {
-                body = body.child(
-                    btn(
-                        "inspect-deeper",
-                        "单独筛选这里的文件与重复线索 →",
-                        t,
-                        cx,
-                        move |a, _| a.inspect_local(id),
-                    )
-                    .text_color(t.accent),
-                );
+                body = body.child(link_btn(
+                    "inspect-deeper",
+                    "单独筛选这里的文件与重复线索 →",
+                    t,
+                    cx,
+                    move |a, _| a.inspect_local(id),
+                ));
             }
-            body = body.child(
-                btn("all-local", "查看清理中心 →", t, cx, |a, _| {
-                    a.low_only = false;
-                    a.ai_only = false;
-                    a.center(CleanupPage::Suggestions);
-                })
-                .text_color(t.accent),
-            );
+            body = body.child(link_btn("all-local", "查看清理中心 →", t, cx, |a, _| {
+                a.low_only = false;
+                a.ai_only = false;
+                a.center(CleanupPage::Suggestions);
+            }));
         }
         if self.ai_progress.is_none() && self.configured() {
-            body = body.child(heading("你也可以问", t));
+            body = body.child(
+                section_title("你也可以直接问", t)
+                    .pt(px(6.))
+                    .border_t_1()
+                    .border_color(t.border),
+            );
             let single = !n.is_dir();
             for (i, q) in [
                 "为什么占用这么多空间？",
@@ -577,7 +598,7 @@ impl SpaceCleanerApp {
                     continue;
                 }
                 body = body.child(
-                    btn(
+                    link_btn(
                         format!("prompt-{i}"),
                         format!("{q} ↗"),
                         t,
@@ -591,7 +612,7 @@ impl SpaceCleanerApp {
                             )
                         },
                     )
-                    .text_color(t.accent),
+                    .w_full(),
                 );
             }
         }
@@ -625,12 +646,13 @@ impl SpaceCleanerApp {
         }
         details = details.child(note(super::cleanup::action_label(item.action), t));
         if quick && !self.scans.restored {
-            details = details.child(
-                btn(format!("review-{idx}"), "预演", t, cx, move |a, _| {
-                    a.review(Some(idx))
-                })
-                .text_color(t.accent),
-            );
+            details = details.child(link_btn(
+                format!("review-{idx}"),
+                "预演",
+                t,
+                cx,
+                move |a, _| a.review(Some(idx)),
+            ));
         }
         let mut actions = row()
             .gap(px(4.))
@@ -642,20 +664,16 @@ impl SpaceCleanerApp {
                 move |a| a.toggle_pending(idx),
             ))
             .child(
-                btn(format!("open-{idx}"), "打开位置", t, cx, move |a, _| {
+                ghost(format!("open-{idx}"), "定位", t, cx, move |a, _| {
                     a.ctx_open_folder(node)
                 })
                 .px(px(6.)),
             );
         if self.assistant.local_review.contains(&idx) || self.ai_matches.contains(&item.path) {
             actions = actions.child(
-                btn(
-                    format!("keep-finding-{idx}"),
-                    "本次保留",
-                    t,
-                    cx,
-                    move |a, _| a.dismiss_finding(idx),
-                )
+                ghost(format!("keep-finding-{idx}"), "本次保留", t, cx, move |a, _| {
+                    a.dismiss_finding(idx)
+                })
                 .px(px(6.)),
             );
         }

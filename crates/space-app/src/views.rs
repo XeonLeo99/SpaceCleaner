@@ -48,12 +48,30 @@ fn column() -> Div {
 fn card(t: AppleTheme) -> Div {
     column()
         .gap(px(t.spacing + 1.))
-        .p(px(t.spacing + 4.))
-        .rounded(px(9.))
+        .p(px(t.spacing + 5.))
+        .rounded(px(11.))
         .bg(t.card_bg)
         .border_1()
         .border_color(t.border)
         .overflow_hidden()
+}
+fn group_list(t: AppleTheme) -> Div {
+    column()
+        .gap(px(0.))
+        .rounded(px(11.))
+        .bg(t.card_bg)
+        .border_1()
+        .border_color(t.border)
+        .overflow_hidden()
+}
+fn section_title(text: impl Into<SharedString>, t: AppleTheme) -> Div {
+    div()
+        .px(px(4.))
+        .text_xs()
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(t.text_tertiary)
+        .min_w_0()
+        .child(text.into())
 }
 fn heading(text: impl Into<SharedString>, t: AppleTheme) -> Div {
     div()
@@ -73,6 +91,21 @@ fn note(text: impl Into<SharedString>, t: AppleTheme) -> Div {
 fn label(text: impl Into<SharedString>, t: AppleTheme) -> Div {
     note(text, t).truncate()
 }
+fn pill_shadow(t: AppleTheme) -> Vec<gpui::BoxShadow> {
+    let drop_alpha = if t.mode == ThemeMode::Light { 0.08 } else { 0.28 };
+    vec![
+        gpui::BoxShadow::new(
+            px(0.),
+            px(1.),
+            gpui::rgba(0x000000ff).opacity(drop_alpha).into(),
+        )
+        .blur_radius(px(2.5)),
+        gpui::BoxShadow::new(px(0.), px(0.), t.border.into())
+            .spread_radius(px(0.5))
+            .inset(),
+    ]
+}
+/// Secondary button: soft neutral surface, NO harsh dark stroke.
 fn btn(
     id: impl Into<SharedString>,
     text: impl Into<SharedString>,
@@ -80,34 +113,135 @@ fn btn(
     cx: &mut Context<SpaceCleanerApp>,
     action: impl Fn(&mut SpaceCleanerApp, &mut Context<SpaceCleanerApp>) + 'static,
 ) -> Stateful<Div> {
-    // Inset shadows tint only the fill, preserving selected tabs, primary and destructive colors.
-    let inset = |spread, color: gpui::Rgba| {
-        gpui::BoxShadow::new(px(0.), px(0.), color.into())
-            .spread_radius(px(spread))
-            .inset()
-    };
-    let tint = |edge, fill| {
-        vec![
-            inset(1., t.text.opacity(edge)),
-            inset(24., t.text.opacity(fill)),
-        ]
-    };
+    let hover_bg = t.text.opacity(0.08);
+    let active_bg = t.text.opacity(0.13);
+    div()
+        .id(id.into())
+        .min_w_0()
+        .max_w_full()
+        .flex_shrink_0()
+        .px(px(4. + t.spacing))
+        .py(px(t.spacing - 0.5))
+        .rounded(px(8.))
+        .bg(t.button_bg)
+        .text_xs()
+        .text_color(t.text)
+        .truncate()
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .active(move |s| s.bg(active_bg))
+        .on_click(cx.listener(move |app, _, _, cx| {
+            cx.stop_propagation();
+            app.active_field = ActiveField::None;
+            action(app, cx);
+            cx.notify();
+        }))
+        .child(text.into())
+}
+/// Borderless transparent button for toolbar icons, nav arrows, breadcrumbs & sidebar rows.
+fn ghost(
+    id: impl Into<SharedString>,
+    text: impl Into<SharedString>,
+    t: AppleTheme,
+    cx: &mut Context<SpaceCleanerApp>,
+    action: impl Fn(&mut SpaceCleanerApp, &mut Context<SpaceCleanerApp>) + 'static,
+) -> Stateful<Div> {
+    let hover_bg = t.text.opacity(0.055);
+    let active_bg = t.text.opacity(0.095);
+    let hover_fg = t.text;
     div()
         .id(id.into())
         .min_w_0()
         .max_w_full()
         .flex_shrink_0()
         .px(px(3. + t.spacing))
-        .py(px(t.spacing - 1.))
+        .py(px(t.spacing - 0.5))
         .rounded(px(7.))
-        .bg(t.button_bg)
-        .shadow(vec![inset(1., t.border_strong)])
+        .bg(gpui::rgba(0))
         .text_xs()
-        .text_color(t.text)
+        .text_color(t.text_secondary)
         .truncate()
         .cursor_pointer()
-        .hover(|s| s.shadow(tint(0.28, 0.06)))
-        .active(|s| s.shadow(tint(0.4, 0.1)))
+        .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+        .active(move |s| s.bg(active_bg))
+        .on_click(cx.listener(move |app, _, _, cx| {
+            cx.stop_propagation();
+            app.active_field = ActiveField::None;
+            action(app, cx);
+            cx.notify();
+        }))
+        .child(text.into())
+}
+/// Lightweight Apple Blue text link for navigation hints & prompt suggestions.
+fn link_btn(
+    id: impl Into<SharedString>,
+    text: impl Into<SharedString>,
+    t: AppleTheme,
+    cx: &mut Context<SpaceCleanerApp>,
+    action: impl Fn(&mut SpaceCleanerApp, &mut Context<SpaceCleanerApp>) + 'static,
+) -> Stateful<Div> {
+    let hover_bg = t.accent_soft;
+    div()
+        .id(id.into())
+        .min_w_0()
+        .max_w_full()
+        .flex_shrink_0()
+        .px(px(2. + t.spacing))
+        .py(px(t.spacing - 1.))
+        .rounded(px(7.))
+        .bg(gpui::rgba(0))
+        .text_xs()
+        .text_color(t.accent)
+        .truncate()
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover_bg))
+        .on_click(cx.listener(move |app, _, _, cx| {
+            cx.stop_propagation();
+            app.active_field = ActiveField::None;
+            action(app, cx);
+            cx.notify();
+        }))
+        .child(text.into())
+}
+/// Authentic Apple Segmented Control track.
+fn seg_track(t: AppleTheme) -> Div {
+    row()
+        .flex_nowrap()
+        .p(px(2.5))
+        .gap(px(2.))
+        .rounded(px(9.))
+        .bg(t.card_muted)
+}
+/// Authentic Apple Segmented Control item: unselected is 100% transparent; selected floats cleanly.
+fn seg_item(
+    id: impl Into<SharedString>,
+    text: impl Into<SharedString>,
+    active: bool,
+    t: AppleTheme,
+    cx: &mut Context<SpaceCleanerApp>,
+    action: impl Fn(&mut SpaceCleanerApp, &mut Context<SpaceCleanerApp>) + 'static,
+) -> Stateful<Div> {
+    let hover_fg = t.text;
+    div()
+        .id(id.into())
+        .min_w_0()
+        .max_w_full()
+        .flex_shrink_0()
+        .px(px(5. + t.spacing))
+        .py(px((t.spacing - 1.5).max(2.5)))
+        .rounded(px(7.))
+        .bg(if active { t.card_bg } else { gpui::rgba(0) })
+        .when(active, |el| el.shadow(pill_shadow(t)))
+        .text_xs()
+        .font_weight(if active {
+            gpui::FontWeight::SEMIBOLD
+        } else {
+            gpui::FontWeight::NORMAL
+        })
+        .text_color(if active { t.text } else { t.text_secondary })
+        .truncate()
+        .cursor_pointer()
+        .hover(move |s| s.text_color(hover_fg))
         .on_click(cx.listener(move |app, _, _, cx| {
             cx.stop_propagation();
             app.active_field = ActiveField::None;
@@ -120,6 +254,7 @@ fn primary(b: Stateful<Div>, t: AppleTheme) -> Stateful<Div> {
     b.bg(t.primary_bg)
         .text_color(gpui::rgb(0xffffff))
         .font_weight(gpui::FontWeight::SEMIBOLD)
+        .hover(|s| s.opacity(0.9))
 }
 fn scroll(id: impl Into<SharedString>) -> Stateful<Div> {
     div()

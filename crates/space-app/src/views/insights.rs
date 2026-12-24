@@ -72,7 +72,7 @@ impl SpaceCleanerApp {
                         t,
                     ))
                     .when(!unknown && rows.len() > 1, |r| {
-                        r.child(btn(
+                        r.child(ghost(
                             "sort-apps",
                             if by_risk {
                                 "低风险 ↓"
@@ -92,30 +92,26 @@ impl SpaceCleanerApp {
             )
             .child(meter(classified as f32 / total.max(1) as f32, t.accent, t))
             .child(
-                row()
+                seg_track(t)
                     .when(classified > 0, |r| {
-                        r.child(
-                            btn(
-                                "known-apps",
-                                format!("已归属 {}", format_bytes(classified)),
-                                t,
-                                cx,
-                                |a, _| a.insights.show_unassigned = false,
-                            )
-                            .when(!unknown, |el| primary(el, t)),
-                        )
+                        r.child(seg_item(
+                            "known-apps",
+                            format!("已归属 {}", format_bytes(classified)),
+                            !unknown,
+                            t,
+                            cx,
+                            |a, _| a.insights.show_unassigned = false,
+                        ))
                     })
                     .when(locations.remaining > 0, |r| {
-                        r.child(
-                            btn(
-                                "unassigned-apps",
-                                format!("未归属 {}", format_bytes(locations.remaining)),
-                                t,
-                                cx,
-                                |a, _| a.insights.show_unassigned = true,
-                            )
-                            .when(unknown, |el| primary(el, t)),
-                        )
+                        r.child(seg_item(
+                            "unassigned-apps",
+                            format!("未归属 {}", format_bytes(locations.remaining)),
+                            unknown,
+                            t,
+                            cx,
+                            |a, _| a.insights.show_unassigned = true,
+                        ))
                     }),
             );
         if self.scan_errors.total > 0 {
@@ -223,18 +219,26 @@ impl SpaceCleanerApp {
                 .into_any_element();
         }
         if !rows.is_empty() {
-            pane = pane.child(heading(format!("知识库匹配 · {} 项", rows.len()), t));
+            pane = pane.child(section_title(format!("知识库匹配 · {} 项", rows.len()), t));
         }
+        let mut sw_list = group_list(t);
         for (index, app) in rows {
             let open = self.insights.expanded == Some(index);
             let name = app.software.clone();
             let keep = self.insights.keep_software.contains(&name);
-            let mut entry = card(t)
+            let hover_bg = t.text.opacity(0.035);
+            let mut entry = column()
+                .gap(px(t.spacing + 1.))
+                .px(px(12.))
+                .py(px(t.spacing + 5.))
+                .border_b_1()
+                .border_color(t.border)
+                .hover(move |s| s.bg(hover_bg))
                 .child(
                     row()
                         .flex_nowrap()
                         .child(
-                            btn(
+                            ghost(
                                 format!("app-{index}"),
                                 format!("{} {}", if open { "▾" } else { "▸" }, name),
                                 t,
@@ -242,9 +246,8 @@ impl SpaceCleanerApp {
                                 move |a, _| a.insights.expanded = (!open).then_some(index),
                             )
                             .flex_1()
-                            .bg(t.card_bg)
-                            .px(px(0.))
-                            .text_color(t.accent)
+                            .px(px(2.))
+                            .text_color(t.text)
                             .font_weight(gpui::FontWeight::SEMIBOLD),
                         )
                         .child(heading(format_bytes(app.bytes), t)),
@@ -267,8 +270,9 @@ impl SpaceCleanerApp {
                         ))
                         .child(
                             row()
+                                .gap(px(2.))
                                 .child(
-                                    btn(
+                                    ghost(
                                         format!("keep-{index}"),
                                         if keep {
                                             "✓ 规划已排除"
@@ -281,16 +285,13 @@ impl SpaceCleanerApp {
                                     )
                                     .when(keep, |b| b.text_color(t.success)),
                                 )
-                                .child(
-                                    btn(
-                                        format!("app-ai-{index}"),
-                                        "✦ 分析",
-                                        t,
-                                        cx,
-                                        move |a, _| a.software_ai(index),
-                                    )
-                                    .text_color(t.accent),
-                                ),
+                                .child(link_btn(
+                                    format!("app-ai-{index}"),
+                                    "✦ 分析",
+                                    t,
+                                    cx,
+                                    move |a, _| a.software_ai(index),
+                                )),
                         ),
                 );
             if open {
@@ -313,15 +314,19 @@ impl SpaceCleanerApp {
                         row()
                             .flex_nowrap()
                             .child(
-                                btn(format!("root-{node}"), full.clone(), t, cx, move |a, _| {
-                                    a.jump_path(&jump)
-                                })
+                                link_btn(
+                                    format!("root-{node}"),
+                                    full.clone(),
+                                    t,
+                                    cx,
+                                    move |a, _| a.jump_path(&jump),
+                                )
                                 .flex_1()
                                 .text_ellipsis_middle()
                                 .tooltip(tooltip(full, t)),
                             )
                             .when(!self.blocked(&path), |r| {
-                                r.child(btn(
+                                r.child(ghost(
                                     format!("protect-{node}"),
                                     "保护",
                                     t,
@@ -335,7 +340,10 @@ impl SpaceCleanerApp {
                     entry = entry.child(note("AI 仅分析前 20 个目录。", t));
                 }
             }
-            pane = pane.child(entry);
+            sw_list = sw_list.child(entry);
+        }
+        if !inv.usage.is_empty() {
+            pane = pane.child(sw_list);
         }
         if !locations.installed.is_empty() {
             pane = pane

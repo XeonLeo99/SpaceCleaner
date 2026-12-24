@@ -131,13 +131,13 @@ impl SpaceCleanerApp {
             .h(px(30.))
             .min_w_0()
             .flex_1()
-            .px(px(8.))
+            .px(px(9.))
             .py(px(5.))
             .overflow_hidden()
-            .bg(t.card_bg)
+            .bg(if active { t.card_bg } else { t.card_muted })
             .rounded(px(8.))
             .border_1()
-            .border_color(if active { t.accent } else { t.border_strong })
+            .border_color(if active { t.accent } else { t.border })
             .cursor_text()
             .on_mouse_down(
                 MouseButton::Left,

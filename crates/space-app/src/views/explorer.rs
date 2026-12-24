@@ -2,98 +2,42 @@ use super::*;
 use crate::app::explorer::{Mode, Paint};
 
 impl SpaceCleanerApp {
-    pub(super) fn explorer_tools(&self, t: AppleTheme, cx: &mut Context<Self>) -> Div {
+    pub(super) fn explorer_tools(&self, t: AppleTheme, cx: &mut Context<Self>) -> Option<Div> {
         let e = &self.explorer;
-        let mut bar = row().gap(px(3.));
-        for (mode, name) in [
-            (Mode::Map, "分布图"),
-            (Mode::Mixed, "混合"),
-            (Mode::List, "列表"),
-        ] {
-            bar = bar.child(
-                btn(name, name, t, cx, move |a, _| {
-                    a.explorer.group = None;
-                    a.explorer.mode = mode;
-                })
-                .py(px(2.))
-                .px(px(5.))
-                .when(e.mode == mode, |el| {
-                    el.bg(t.accent_soft).text_color(t.accent)
-                }),
-            );
+        let show_legend = e.mode != Mode::List && e.paint != Paint::Folders;
+        let show_batch = !e.multi.is_empty();
+        if !show_legend && !show_batch {
+            return None;
         }
-        bar = bar.child(
-            btn(
-                "size-mode",
-                if e.logical {
-                    "逻辑大小"
-                } else {
-                    "磁盘占用"
-                },
-                t,
-                cx,
-                |a, _| {
-                    a.explorer.logical = !a.explorer.logical;
-                    a.recompute_values();
-                },
-            )
-            .py(px(2.))
-            .px(px(5.)),
-        );
-        if e.mode != Mode::List {
-            bar = bar.child(
-                btn(
-                    "paint",
-                    match e.paint {
-                        Paint::Folders => "目录色 ▾",
-                        Paint::Risk => "风险色 ▾",
-                        Paint::Kind => "类型色 ▾",
-                        Paint::Growth => "增长色 ▾",
-                    },
-                    t,
-                    cx,
-                    |a, _| {
-                        a.explorer.paint = match a.explorer.paint {
-                            Paint::Folders => Paint::Risk,
-                            Paint::Risk => Paint::Kind,
-                            Paint::Kind => Paint::Growth,
-                            Paint::Growth => Paint::Folders,
-                        }
-                    },
-                )
-                .py(px(2.))
-                .px(px(5.))
-                .tooltip(tooltip(
-                    "切换：目录 / 清理风险 / 文件类型 / 近期增长".into(),
-                    t,
-                )),
-            );
-            match e.paint {
-                Paint::Risk => {
-                    bar = bar.child(note("绿 低风险 · 黄 需确认 · 红 保护 · 灰 未知", t))
-                }
-                Paint::Growth => bar = bar.child(note("橙 增长 · 蓝 减少 · 灰 无变化", t)),
-                Paint::Kind => bar = bar.child(note("按扩展名分组着色", t)),
-                _ => {}
-            }
+        let mut bar = row().justify_between().gap(px(6.)).py(px(1.));
+        if show_legend {
+            let legend = match e.paint {
+                Paint::Risk => "风险色：绿 低风险 · 黄 需确认 · 红 保护 · 灰 未知",
+                Paint::Growth => "增长色：橙 增长 · 蓝 减少 · 灰 无变化",
+                Paint::Kind => "类型色：按扩展名分组着色",
+                Paint::Folders => "",
+            };
+            bar = bar.child(note(legend, t));
         }
-        if !e.multi.is_empty() {
+        if show_batch {
             bar = bar.child(
                 row()
                     .child(label(format!("已选 {} 项", e.multi.len()), t))
-                    .child(btn("batch-ai", "批量分析", t, cx, |a, _| a.batch_ai()))
+                    .child(link_btn("batch-ai", "✦ 批量分析", t, cx, |a, _| {
+                        a.batch_ai()
+                    }))
                     .child(primary(
                         btn("batch-add", "加入待清理", t, cx, |a, _| {
                             a.queue_multiple()
                         }),
                         t,
                     ))
-                    .child(btn("reset-pick", "取消", t, cx, |a, _| {
+                    .child(ghost("reset-pick", "取消", t, cx, |a, _| {
                         a.explorer.multi.clear()
                     })),
             );
         }
-        bar
+        Some(bar)
     }
 
     pub(super) fn directory_list(&self, t: AppleTheme, cx: &mut Context<Self>) -> AnyElement {
