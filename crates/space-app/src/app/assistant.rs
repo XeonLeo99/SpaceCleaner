@@ -76,7 +76,7 @@ impl Report {
                 && item.action == CleanupActionKind::PurgeBuildCache))
             .then_some(rank)
     }
-    fn accepts(
+    pub(super) fn accepts(
         &self,
         item: &SelectableCleanupItem,
         inv: Option<&Arc<insights::Inventory>>,

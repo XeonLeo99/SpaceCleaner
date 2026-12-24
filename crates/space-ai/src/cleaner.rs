@@ -483,7 +483,7 @@ pub fn execute_scanned_batch(
                         bail!("已备份，部分完成（跳过 {skipped} 个占用项目）")
                     } else {
                         Ok(format!(
-                            "已转存到 {}，可从「备份与恢复」还原",
+                            "已转存到 {}，可从「清理记录 → 跨盘转存记录」还原",
                             manifest.backup_dir
                         ))
                     }

@@ -82,7 +82,7 @@ impl SpaceCleanerApp {
                     column()
                         .gap(px(2.))
                         .child(note(item.source, t).text_color(t.text_secondary))
-                        .child(self.suggestion_row(i, true, t, cx)),
+                        .child(self.suggestion_row(i, t, cx)),
                 );
             }
         }
@@ -116,10 +116,6 @@ impl SpaceCleanerApp {
                 t.text
             }));
             if group == Rebuild {
-                let remaining = rows
-                    .iter()
-                    .filter(|&&i| !self.cleanup_items[i].selected)
-                    .count();
                 let owners = rows
                     .iter()
                     .map(|&i| self.cleanup_items[i].software.as_str())
@@ -139,19 +135,14 @@ impl SpaceCleanerApp {
                     let mut controls = row();
                     if !self.scans.restored {
                         controls = controls.child(primary(
-                            btn("clean-rebuildable", "一键清理可重建缓存…", t, cx, |a, _| {
-                                a.review_rebuildable()
-                            }),
+                            btn(
+                                "clean-rebuildable",
+                                "一键清理可重建缓存…",
+                                t,
+                                cx,
+                                |a, _| a.review_rebuildable(),
+                            ),
                             t,
-                        ));
-                    }
-                    if remaining > 0 {
-                        controls = controls.child(btn(
-                            "pick-rebuildable",
-                            format!("加入待清理 · {remaining} 项"),
-                            t,
-                            cx,
-                            |a, _| a.select_rebuildable(),
                         ));
                     }
                     body = body.child(controls.child(ghost(
@@ -183,7 +174,7 @@ impl SpaceCleanerApp {
                         note("模型与本地规则有分歧，已关闭快捷清理。", t).text_color(t.warning),
                     );
                 }
-                body = body.child(self.suggestion_row(i, false, t, cx));
+                body = body.child(self.suggestion_row(i, t, cx));
                 shown += 1;
             }
         }
@@ -449,7 +440,8 @@ impl SpaceCleanerApp {
                             .when(
                                 !self.scans.restored
                                     && !self.blocked(&file_path)
-                                    && check_hard_redline(&file_path).is_none(),
+                                    && check_hard_redline(&file_path).is_none()
+                                    && self.report_recyclable(file),
                                 |r| {
                                     r.child(
                                         ghost(
@@ -523,7 +515,7 @@ impl SpaceCleanerApp {
                             cx,
                             move |a, _| a.ctx_open_folder(id),
                         ))
-                        .when(!self.scans.restored, |r| {
+                        .when(!self.scans.restored && self.report_recyclable(id), |r| {
                             r.child(
                                 btn(
                                     format!("file-recycle-{id}"),

@@ -74,7 +74,11 @@ impl SpaceCleanerApp {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         if self.tab == MainTab::Cleanup
-            && (self.active_scan.is_none() || self.cleanup_page == CleanupPage::History)
+            && (self.active_scan.is_none()
+                || matches!(
+                    self.cleanup_page,
+                    CleanupPage::History | CleanupPage::Recycle
+                ))
         {
             return self.render_cleanup_tab(theme, cx);
         }
@@ -783,13 +787,31 @@ impl SpaceCleanerApp {
         t: AppleTheme,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let selected = self
+        if let Some(idx) = self
             .cleanup_items
             .iter()
-            .any(|i| i.selected && std::path::Path::new(&i.path) == path);
-        Self::pending_button(format!("queue-{id}"), selected, t, cx, move |a| {
-            a.queue_node(id)
-        })
+            .position(|i| std::path::Path::new(&i.path) == path)
+        {
+            return self.direct_button(idx, t, cx);
+        }
+        let title = if self.scans.restored {
+            "刷新后处理"
+        } else if classify_path(path).is_some() {
+            "查看处理方式…"
+        } else {
+            "移入回收站…"
+        };
+        primary(
+            btn(format!("single-{id}"), title, t, cx, move |a, _| {
+                a.context_menu = None;
+                if a.scans.restored {
+                    a.rescan()
+                } else {
+                    a.review_manual_node(id)
+                }
+            }),
+            t,
+        )
     }
 
     pub(super) fn pending_button(
@@ -800,22 +822,15 @@ impl SpaceCleanerApp {
         toggle: impl Fn(&mut Self) + 'static,
     ) -> Stateful<Div> {
         let text = if selected {
-            "移出待清理"
+            "☑ 已选 · 取消"
         } else {
-            "加入待清理"
+            "☐ 批量选择"
         };
-        let fill = match (t.mode, selected) {
-            (ThemeMode::Light, false) => 0x005bbd,
-            (ThemeMode::Light, true) => 0x435670,
-            (ThemeMode::Dark, false) => 0x74baff,
-            (ThemeMode::Dark, true) => 0xb5c6db,
-        };
-        btn(id, text, t, cx, move |a, _| toggle(a))
-            .px(px(8.))
-            .bg(gpui::rgb(fill))
-            .text_color(t.window_bg)
-            .font_weight(gpui::FontWeight::SEMIBOLD)
-            .text_center()
+        ghost(id, text, t, cx, move |a, _| toggle(a)).text_color(if selected {
+            t.accent
+        } else {
+            t.text_secondary
+        })
     }
     pub(crate) fn render_context_menu(
         &self,
@@ -897,9 +912,13 @@ impl SpaceCleanerApp {
                 .text_color(t.text),
             )
             .child(
-                link_btn("ctx-ai", "✦ 问 AI 能不能清理", t, cx, move |a, _| {
-                    a.analyze(id, true)
-                })
+                link_btn(
+                    "ctx-ai",
+                    "✦ 问 AI 能不能清理",
+                    t,
+                    cx,
+                    move |a, _| a.analyze(id, true),
+                )
                 .w_full()
                 .font_weight(gpui::FontWeight::SEMIBOLD),
             );
@@ -924,12 +943,7 @@ impl SpaceCleanerApp {
         if self.blocked(&path) {
             popup.child(note("已保护或忽略 · 设置中管理", t).px(px(8.)).py(px(4.)))
         } else if let Some(reason) = check_hard_redline(&path) {
-            popup.child(
-                note(reason, t)
-                    .text_color(t.danger)
-                    .px(px(8.))
-                    .py(px(4.)),
-            )
+            popup.child(note(reason, t).text_color(t.danger).px(px(8.)).py(px(4.)))
         } else if id != tree.root && (!n.is_dir() || classify_path(&path).is_some()) {
             popup
                 .child(div().h(px(1.)).w_full().my(px(2.)).bg(t.border))

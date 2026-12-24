@@ -12,6 +12,36 @@ pub(super) fn action_label(action: CleanupActionKind) -> &'static str {
 }
 
 impl SpaceCleanerApp {
+    pub(super) fn direct_button(
+        &self,
+        idx: usize,
+        t: AppleTheme,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let action = self.cleanup_items[idx].action;
+        let refresh = self.scans.restored;
+        let title = if refresh {
+            "刷新后处理"
+        } else {
+            match action {
+                CleanupActionKind::PurgeBuildCache => "清除缓存…",
+                CleanupActionKind::BackupAndClean => "转存到其他盘…",
+                CleanupActionKind::Official(_) => "执行清理…",
+                CleanupActionKind::RecycleBin | CleanupActionKind::RecycleContents => "移入回收站…",
+            }
+        };
+        primary(
+            btn(format!("clean-now-{idx}"), title, t, cx, move |a, _| {
+                a.context_menu = None;
+                if refresh {
+                    a.rescan()
+                } else {
+                    a.review_by_index(idx)
+                }
+            }),
+            t,
+        )
+    }
     pub(crate) fn close_dialog(&self, t: AppleTheme, cx: &mut Context<Self>) -> Div {
         overlay().child(
             modal(t)
@@ -43,13 +73,13 @@ impl SpaceCleanerApp {
         let selected = self.cleanup_items.iter().filter(|i| i.selected);
         let count = selected.clone().count();
         let total = selected.map(|i| i.bytes).sum();
-        let mut seg = seg_track(t);
+        let mut seg = seg_track(t).flex_wrap();
         for (page, name) in [
             (CleanupPage::Suggestions, "清理建议"),
             (CleanupPage::Plan, "离线规划"),
             (CleanupPage::Pending, "待清理"),
             (CleanupPage::History, "清理记录"),
-            (CleanupPage::Backups, "备份与恢复"),
+            (CleanupPage::Recycle, "回收站"),
         ] {
             seg = seg.child(seg_item(
                 format!("center-{name}"),
@@ -76,14 +106,14 @@ impl SpaceCleanerApp {
                         card(t)
                             .child(heading("上次操作未正常结束", t))
                             .child(note(
-                                "以下是原计划处理的项目。请重新扫描并核对备份，软件不会自动重试。",
+                                "这些操作上次没有正常结束，请核对结果。软件不会自动重试。",
                                 t,
                             ))
                             .children(self.interrupted.iter().map(|p| note(p.clone(), t)))
                             .child(
                                 row()
-                                    .child(btn("check-backup", "查看备份", t, cx, |a, _| {
-                                        a.center(CleanupPage::Backups)
+                                    .child(btn("check-backup", "查看回收站", t, cx, |a, _| {
+                                        a.center(CleanupPage::Recycle)
                                     }))
                                     .child(btn("acknowledge", "已核对", t, cx, |a, _| {
                                         if !a.cleanup_busy {
@@ -108,10 +138,14 @@ impl SpaceCleanerApp {
                     let ok = report.outcomes.iter().filter(|o| o.ok).count();
                     let count = report.outcomes.len();
                     let open = self.impact.expanded_batch == Some(idx);
+                    let recycled = Self::recycled_bytes(report);
+                    let headline = recycled
+                        .map(|n| format!("已移入回收站约 {}", format_bytes(n)))
+                        .unwrap_or_else(|| net_label(Self::measured_net(report)));
                     let mut summary = card(t).child(
                         row()
                             .child(note(super::inspector::age(report.time), t))
-                            .child(heading(net_label(Self::measured_net(report)), t))
+                            .child(heading(headline, t))
                             .child(
                                 note(format!("成功 {ok}/{count} 项"), t)
                                     .when(ok < count, |el| el.text_color(t.danger)),
@@ -124,33 +158,34 @@ impl SpaceCleanerApp {
                                 move |a, _| a.impact.expanded_batch = (!open).then_some(idx),
                             )),
                     );
+                    if recycled.is_some() {
+                        summary = summary.child(
+                            row()
+                                .child(note("移入回收站不会立即腾出空间。", t))
+                                .child(link_btn(
+                                    format!("history-bin-{idx}"),
+                                    "查看回收站 →",
+                                    t,
+                                    cx,
+                                    |a, _| a.center(CleanupPage::Recycle),
+                                )),
+                        );
+                    }
                     if !open {
                         pane = pane.child(summary);
                         continue;
                     }
                     if !report.drive_deltas.is_empty() {
-                        summary = summary.child(row().children(report.drive_deltas.iter().map(
-                            |&(letter, delta)| {
-                                note(format!("{letter}: {}", signed_bytes(delta.into())), t)
-                            },
-                        )));
+                        summary =
+                            summary.child(row().child(note("操作期间可用空间变化", t)).children(
+                                report.drive_deltas.iter().map(|&(letter, delta)| {
+                                    note(format!("{letter}: {}", signed_bytes(delta.into())), t)
+                                }),
+                            ));
                     }
-                    let recycled = report
-                        .outcomes
-                        .iter()
-                        .filter(|o| {
-                            o.ok && matches!(
-                                o.action,
-                                CleanupActionKind::RecycleBin | CleanupActionKind::RecycleContents
-                            )
-                        })
-                        .fold(0_u64, |sum, o| sum.saturating_add(o.estimated_bytes));
-                    if recycled > 0 {
+                    if recycled.is_some() && !report.drive_deltas.is_empty() {
                         summary = summary.child(note(
-                            format!(
-                                "移入回收站约 {} · 不一定立即释放空间",
-                                format_bytes(recycled)
-                            ),
+                            "这是整盘的变化，回收站记录和其他程序写入都可能让可用空间略微减少。",
                             t,
                         ));
                     }
@@ -165,12 +200,25 @@ impl SpaceCleanerApp {
                     }
                     pane = pane.child(summary);
                 }
-            }
-            CleanupPage::Backups => {
-                if self.backups.is_empty() {
-                    pane = pane.child(note("暂无备份。转存到其他盘的文件可以在这里恢复。", t));
+                if !self.backups.is_empty() {
+                    pane = pane.child(btn(
+                        "transfers",
+                        format!(
+                            "{} 跨盘转存记录 · {} 份",
+                            if self.show_transfers { "▾" } else { "▸" },
+                            self.backups.len()
+                        ),
+                        t,
+                        cx,
+                        |a, _| a.show_transfers = !a.show_transfers,
+                    ));
                 }
-                for (idx, b) in self.backups.iter().enumerate() {
+                for (idx, b) in self
+                    .backups
+                    .iter()
+                    .enumerate()
+                    .filter(|_| self.show_transfers)
+                {
                     pane =
                         pane.child(
                             card(t)
@@ -230,6 +278,7 @@ impl SpaceCleanerApp {
                         );
                 }
             }
+            CleanupPage::Recycle => pane = pane.child(self.recycle_view(t, cx)),
             page => {
                 let pending = page == CleanupPage::Pending;
                 if self.scans.restored && pending && count > 0 {
@@ -321,25 +370,21 @@ impl SpaceCleanerApp {
                             self.protected_count
                         )
                     };
-                    pane = pane.child(
-                        row()
-                            .justify_between()
-                            .child(note(summary, t))
-                            .child(ghost(
-                                "low-only",
-                                if self.low_only {
-                                    "查看全部"
-                                } else {
-                                    "只看低风险"
-                                },
-                                t,
-                                cx,
-                                |a, _| {
-                                    a.low_only = !a.low_only;
-                                    a.ai_only = false;
-                                },
-                            )),
-                    );
+                    pane =
+                        pane.child(row().justify_between().child(note(summary, t)).child(ghost(
+                            "low-only",
+                            if self.low_only {
+                                "查看全部"
+                            } else {
+                                "只看低风险"
+                            },
+                            t,
+                            cx,
+                            |a, _| {
+                                a.low_only = !a.low_only;
+                                a.ai_only = false;
+                            },
+                        )));
                 }
                 if self.tree.is_none() {
                     pane = pane.child(note("请选择磁盘或文件夹开始扫描。", t));
@@ -468,13 +513,18 @@ impl SpaceCleanerApp {
                                     move |a, _| a.dismiss_finding(idx),
                                 ));
                             }
-                            buttons = buttons.child(Self::pending_button(
-                                format!("select-{idx}"),
-                                item.selected,
-                                t,
-                                cx,
-                                move |a| a.toggle_pending(idx),
-                            ));
+                            if !pending {
+                                buttons = buttons.child(self.direct_button(idx, t, cx));
+                            }
+                            if pending || !self.ai_only {
+                                buttons = buttons.child(Self::pending_button(
+                                    format!("select-{idx}"),
+                                    item.selected,
+                                    t,
+                                    cx,
+                                    move |a| a.toggle_pending(idx),
+                                ));
+                            }
                         }
                         item_card = item_card.child(buttons);
                         pane = pane.child(item_card);
@@ -571,6 +621,14 @@ impl SpaceCleanerApp {
         let title = match confirmation {
             Confirmation::Jobs(jobs) => {
                 let plan = self.preview_jobs(jobs);
+                if jobs.iter().all(|j| {
+                    matches!(
+                        j.action,
+                        CleanupActionKind::RecycleBin | CleanupActionKind::RecycleContents
+                    )
+                }) {
+                    confirm_label = "确认移入回收站";
+                }
                 body = body.child(super::insights::forecast(&plan, t));
                 let caches: Vec<_> = jobs
                     .iter()
@@ -602,7 +660,7 @@ impl SpaceCleanerApp {
                 }
                 if plan.backup > 0 {
                     body = body.child(note(
-                        "其他盘空间不足时会保留原文件。转存成功后可在「备份与恢复」还原。",
+                        "其他盘空间不足时会保留原文件。转存后可在「清理记录 → 跨盘转存记录」还原。",
                         t,
                     ));
                 }
@@ -652,6 +710,36 @@ impl SpaceCleanerApp {
                 body=body.child(note(cmd.label(),t)).child(note("将对系统或当前工具默认缓存执行维护，不限于正在浏览的目录。此操作不能通过回收站还原。",t));
                 "执行维护命令？".into()
             }
+            Confirmation::Recycle { entry, permanent } => {
+                body = body
+                    .child(heading(entry.name.clone(), t))
+                    .child(note(entry.original_path.clone(), t))
+                    .child(note(
+                        format!(
+                            "原始大小 {}",
+                            entry
+                                .size
+                                .map(format_bytes)
+                                .unwrap_or_else(|| "未知".into())
+                        ),
+                        t,
+                    ));
+                if *permanent {
+                    confirm_label = "确认彻底删除";
+                    body = body.child(
+                        note("此操作会从 Windows 回收站永久删除该项目，无法恢复。", t)
+                            .text_color(t.danger),
+                    );
+                    "彻底删除这个项目？".into()
+                } else {
+                    confirm_label = "确认还原";
+                    body = body.child(note(
+                        "将恢复到原位置。遇到同名文件时保留原文件，不覆盖。",
+                        t,
+                    ));
+                    "还原这个项目？".into()
+                }
+            }
             Confirmation::Backup { manifest, restore } => {
                 body = body.child(note(manifest.backup_dir.clone(), t)).children(
                     manifest
@@ -682,7 +770,13 @@ impl SpaceCleanerApp {
         overlay().child(
             modal(t)
                 .h_full()
-                .max_h(px(530.))
+                .max_h(px(
+                    if matches!(confirmation, Confirmation::Recycle { .. }) {
+                        252.
+                    } else {
+                        530.
+                    },
+                ))
                 .child(heading(title, t))
                 .child(body)
                 .child(
@@ -696,7 +790,16 @@ impl SpaceCleanerApp {
                                 btn("confirm-job", confirm_label, t, cx, |a, _| a.confirm()),
                                 t,
                             )
-                            .bg(t.danger),
+                            .when(
+                                !matches!(
+                                    confirmation,
+                                    Confirmation::Recycle {
+                                        permanent: false,
+                                        ..
+                                    }
+                                ),
+                                |el| el.bg(t.danger),
+                            ),
                         ),
                 ),
         )

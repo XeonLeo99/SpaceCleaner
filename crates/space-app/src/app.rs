@@ -8,6 +8,7 @@ pub(crate) mod impact;
 mod input;
 pub(crate) mod insights;
 mod opportunities;
+mod recycle;
 mod settings;
 pub(crate) mod trends;
 pub(crate) mod workspace;
@@ -20,7 +21,7 @@ use gpui::{
 };
 use space_ai::cleaner::{
     BackupManifest, CleanupActionKind, CleanupBatchReport, CleanupJobItem, CleanupProgress,
-    OfficialCmd, delete_backup, execute_scanned_batch, list_backups, restore_backup,
+    OfficialCmd, RecycleEntry, delete_backup, execute_scanned_batch, list_backups, restore_backup,
 };
 use space_ai::client::{
     AiAnalysisResult, RemoteBalanceResult, fetch_remote_models, query_remote_balance,
@@ -195,6 +196,14 @@ pub(crate) enum AsyncAiMsg {
         backups: Vec<BackupManifest>,
         drives: Vec<DriveInfo>,
     },
+    RecycleListed(u64, Result<(Vec<RecycleEntry>, usize), String>),
+    RecycleOpDone {
+        result: Result<(), String>,
+        entry: RecycleEntry,
+        permanent: bool,
+        drives: Vec<DriveInfo>,
+        delta: Option<i128>,
+    },
     CleanupDone(CleanupBatchReport, Vec<DriveInfo>, Vec<BackupManifest>),
 }
 
@@ -315,6 +324,8 @@ pub struct SpaceCleanerApp {
     pub(crate) cleanup_busy: bool,
     pub(crate) running_blockers: Vec<String>,
     pub(crate) backups: Vec<BackupManifest>,
+    pub(crate) recycle: recycle::RecycleState,
+    pub(crate) show_transfers: bool,
 }
 
 pub(crate) const DUP_MIN_PRESETS: &[(u64, &str)] = &[
@@ -510,6 +521,8 @@ impl SpaceCleanerApp {
             cleanup_busy: false,
             running_blockers: Vec::new(),
             backups,
+            recycle: Default::default(),
+            show_transfers: false,
         };
 
         cx.spawn(async move |this, cx| {

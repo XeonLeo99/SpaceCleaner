@@ -255,7 +255,7 @@ impl SpaceCleanerApp {
         }
         pane = pane.child(controls.child(self.plan_memory("chat", t, cx)));
         for &index in p.indices.iter().take(5) {
-            pane = pane.child(self.suggestion_row(index, false, t, cx));
+            pane = pane.child(self.suggestion_row(index, t, cx));
         }
         let selected = self.cleanup_items.iter().filter(|c| c.selected).count();
         if selected > 0 {

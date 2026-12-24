@@ -96,23 +96,24 @@ impl SpaceCleanerApp {
                         .px(px(6.)),
                     ),
             )
-            .child(
-                seg_track(t).children(tabs.into_iter().map(|(tab, title)| {
-                    seg_item(
-                        format!("tab-{title}"),
-                        title,
-                        self.tab == tab,
-                        t,
-                        cx,
-                        move |a, _| {
-                            a.tab = tab;
-                            a.context_menu = None;
-                            a.hovered_node = None;
-                        },
-                    )
-                    .when(self.viewport.0 < 940., |b| b.px(px(5.)))
-                })),
-            )
+            .child(seg_track(t).children(tabs.into_iter().map(|(tab, title)| {
+                seg_item(
+                    format!("tab-{title}"),
+                    title,
+                    self.tab == tab,
+                    t,
+                    cx,
+                    move |a, _| {
+                        a.tab = tab;
+                        if tab == MainTab::Cleanup && a.cleanup_page == CleanupPage::Recycle {
+                            a.reload_recycle_bin();
+                        }
+                        a.context_menu = None;
+                        a.hovered_node = None;
+                    },
+                )
+                .when(self.viewport.0 < 940., |b| b.px(px(5.)))
+            })))
             .child(
                 row()
                     .gap(px(2.))

@@ -171,7 +171,7 @@ impl SpaceCleanerApp {
                 if !candidates.is_empty() {
                     pane = pane.child(heading("增长目录内的本地建议", t));
                     for (idx, _) in candidates {
-                        pane = pane.child(self.suggestion_row(idx, false, t, cx));
+                        pane = pane.child(self.suggestion_row(idx, t, cx));
                     }
                 }
             }

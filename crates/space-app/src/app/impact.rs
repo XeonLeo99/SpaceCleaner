@@ -79,6 +79,16 @@ impl DriveImpact {
 }
 
 impl SpaceCleanerApp {
+    pub(crate) fn recycled_bytes(report: &CleanupBatchReport) -> Option<u64> {
+        use space_ai::cleaner::CleanupActionKind::{RecycleBin, RecycleContents};
+        report
+            .outcomes
+            .iter()
+            .filter(|o| o.ok && matches!(o.action, RecycleBin | RecycleContents))
+            .map(|o| o.estimated_bytes)
+            .reduce(u64::saturating_add)
+    }
+
     // total_freed_bytes clips negative results to zero. Retain the sign of
     // every measured volume, including space consumed on the backup drive.
     pub(crate) fn measured_net(report: &CleanupBatchReport) -> Option<i128> {
@@ -216,6 +226,22 @@ mod tests {
             used: 1000 - avail,
             avail,
         }
+    }
+
+    #[test]
+    fn recycled_size_is_independent_of_volume_noise_and_failed_items() {
+        let mut r = report(30, &[('C', -4096)]);
+        r.outcomes[0].estimated_bytes = 60_000_000;
+        let mut failed = r.outcomes[0].clone();
+        failed.ok = false;
+        r.outcomes.push(failed);
+        let mut cleared = r.outcomes[0].clone();
+        cleared.action = CleanupActionKind::PurgeBuildCache;
+        r.outcomes.push(cleared);
+        assert_eq!(SpaceCleanerApp::recycled_bytes(&r), Some(60_000_000));
+        assert_eq!(SpaceCleanerApp::measured_net(&r), Some(-4096));
+        r.outcomes[0].ok = false;
+        assert_eq!(SpaceCleanerApp::recycled_bytes(&r), None);
     }
 
     #[test]

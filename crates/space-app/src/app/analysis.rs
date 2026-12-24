@@ -116,6 +116,14 @@ impl SpaceCleanerApp {
                 self.after_cleanup(drives, backups);
                 self.set_notice(result.unwrap_or_else(|e| format!("备份操作失败：{e}")));
             }
+            AsyncAiMsg::RecycleListed(epoch, result) => self.recycle.install(epoch, result),
+            AsyncAiMsg::RecycleOpDone {
+                result,
+                entry,
+                permanent,
+                drives,
+                delta,
+            } => self.finish_recycle(result, entry, permanent, drives, delta),
             AsyncAiMsg::CleanupDone(report, drives, backups) => {
                 let impact = self.impact.record(&report, &drives);
                 let mut ok = 0;
@@ -125,13 +133,17 @@ impl SpaceCleanerApp {
                         self.cleanup_items.retain(|i| i.path != outcome.path);
                     }
                 }
-                let measurement = match Self::measured_net(&report) {
-                    Some(n) => format!(
+                let measurement = match (Self::recycled_bytes(&report), Self::measured_net(&report))
+                {
+                    (Some(bytes), _) => {
+                        format!("已移入回收站约 {}，仍占用磁盘空间", format_bytes(bytes))
+                    }
+                    (_, Some(n)) => format!(
                         "可用空间 {}{}",
                         if n >= 0 { "+" } else { "−" },
                         format_bytes(n.unsigned_abs().min(u64::MAX as u128) as u64)
                     ),
-                    None => "未测得可用空间变化".into(),
+                    (_, None) => "未测得可用空间变化".into(),
                 };
                 let msg = format!("完成 {ok}/{} 项 · {measurement}", report.outcomes.len());
                 self.cleanup_history.insert(0, report);

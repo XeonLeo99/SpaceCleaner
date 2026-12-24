@@ -7,6 +7,7 @@ mod explorer;
 mod impact;
 mod insights;
 mod inspector;
+mod recycle;
 mod settings;
 mod trends;
 use crate::app::{
@@ -92,7 +93,11 @@ fn label(text: impl Into<SharedString>, t: AppleTheme) -> Div {
     note(text, t).truncate()
 }
 fn pill_shadow(t: AppleTheme) -> Vec<gpui::BoxShadow> {
-    let drop_alpha = if t.mode == ThemeMode::Light { 0.08 } else { 0.28 };
+    let drop_alpha = if t.mode == ThemeMode::Light {
+        0.08
+    } else {
+        0.28
+    };
     vec![
         gpui::BoxShadow::new(
             px(0.),
@@ -113,8 +118,6 @@ fn btn(
     cx: &mut Context<SpaceCleanerApp>,
     action: impl Fn(&mut SpaceCleanerApp, &mut Context<SpaceCleanerApp>) + 'static,
 ) -> Stateful<Div> {
-    let hover_bg = t.text.opacity(0.08);
-    let active_bg = t.text.opacity(0.13);
     div()
         .id(id.into())
         .min_w_0()
@@ -128,8 +131,8 @@ fn btn(
         .text_color(t.text)
         .truncate()
         .cursor_pointer()
-        .hover(move |s| s.bg(hover_bg))
-        .active(move |s| s.bg(active_bg))
+        .hover(|s| s.opacity(0.88))
+        .active(|s| s.opacity(0.75))
         .on_click(cx.listener(move |app, _, _, cx| {
             cx.stop_propagation();
             app.active_field = ActiveField::None;
@@ -254,7 +257,6 @@ fn primary(b: Stateful<Div>, t: AppleTheme) -> Stateful<Div> {
     b.bg(t.primary_bg)
         .text_color(gpui::rgb(0xffffff))
         .font_weight(gpui::FontWeight::SEMIBOLD)
-        .hover(|s| s.opacity(0.9))
 }
 fn scroll(id: impl Into<SharedString>) -> Stateful<Div> {
     div()

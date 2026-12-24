@@ -158,14 +158,21 @@ impl SpaceCleanerApp {
             return summary.child(note("清理完成后，这里会显示实测净释放和后续空间变化。", t));
         };
         let total = match data.net() {
-            Some(n) if n < 0 => format!("累计可用空间变化 {}", signed_bytes(n)),
-            Some(n) => format!("累计实测净释放 {}", signed_bytes(n)),
+            Some(n) if n.unsigned_abs() < 1 << 20 => "累计可用空间变化不足 1 MB".into(),
+            Some(n) => format!("累计可用空间变化 {}", signed_bytes(n)),
             None => "暂无实测数据".into(),
         };
         let since = data
             .since_last(&self.drives)
             .map(signed_bytes)
             .unwrap_or_else(|| "暂无可比数据".into());
+        let last_action = self
+            .cleanup_history
+            .first()
+            .filter(|r| r.time == last.time)
+            .and_then(Self::recycled_bytes)
+            .map(|bytes| format!("移入回收站约 {}", format_bytes(bytes)))
+            .unwrap_or_else(|| net_label(last.net));
         summary
             .child(row().justify_between().child(heading(total, t)).child(note(
                 format!("共 {} 次 · {} 次有实测", data.batches, data.measured),
@@ -177,7 +184,7 @@ impl SpaceCleanerApp {
                     super::inspector::age(last.time),
                     last.ok,
                     last.items,
-                    net_label(last.net)
+                    last_action
                 ),
                 t,
             ))

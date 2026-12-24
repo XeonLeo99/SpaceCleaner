@@ -2,6 +2,17 @@ use super::*;
 use space_ai::{knowledge, planner::Plan};
 
 pub(super) fn forecast(plan: &Plan, t: AppleTheme) -> Div {
+    if plan.recyclable > 0 && plan.immediate == 0 && plan.backup == 0 {
+        return card(t)
+            .child(heading(
+                format!("将移入回收站约 {}", format_bytes(plan.recyclable)),
+                t,
+            ))
+            .child(note(
+                "可在「清理中心 → 回收站」还原。彻底删除后才会腾出空间。",
+                t,
+            ));
+    }
     card(t)
         .child(
             row().justify_between().child(heading("清理预演", t)).child(

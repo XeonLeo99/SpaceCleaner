@@ -624,6 +624,12 @@ impl SpaceCleanerApp {
         self.insights.dialogue = Default::default();
         self.trends
             .install(scan.timeline, scan.history_error, scan.finished);
+        if self.tab == MainTab::Cleanup
+            && self.cleanup_page == CleanupPage::Recycle
+            && !self.recycle.loaded
+        {
+            self.reload_recycle_bin();
+        }
         if !restored
             && let Some(space) = scan.tree.space
             && let Some(drive) = self.drives.iter_mut().find(|d| target.starts_with(&d.root))

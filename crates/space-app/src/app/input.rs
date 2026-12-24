@@ -310,6 +310,11 @@ impl SpaceCleanerApp {
                 "up" if m.alt => self.open_parent(),
                 "left" if m.alt => self.navigate_back(),
                 "right" if m.alt => self.navigate_forward(),
+                "f5" if self.tab == MainTab::Cleanup
+                    && self.cleanup_page == CleanupPage::Recycle =>
+                {
+                    self.reload_recycle_bin()
+                }
                 "f5" => self.rescan(),
                 _ => return,
             }

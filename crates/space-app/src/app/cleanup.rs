@@ -8,7 +8,7 @@ pub(crate) enum CleanupPage {
     Plan,
     Pending,
     History,
-    Backups,
+    Recycle,
 }
 
 pub(crate) enum Confirmation {
@@ -18,6 +18,10 @@ pub(crate) enum Confirmation {
         restore: bool,
     },
     Command(OfficialCmd),
+    Recycle {
+        entry: space_ai::cleaner::RecycleEntry,
+        permanent: bool,
+    },
 }
 
 fn local_action(path: &Path, tier: RiskTier, is_dir: bool) -> CleanupActionKind {
@@ -336,6 +340,9 @@ impl SpaceCleanerApp {
     pub(crate) fn center(&mut self, page: CleanupPage) {
         self.tab = MainTab::Cleanup;
         self.cleanup_page = page;
+        if page == CleanupPage::Recycle {
+            self.reload_recycle_bin();
+        }
         self.context_menu = None;
         self.active_field = ActiveField::None;
     }
@@ -541,32 +548,6 @@ impl SpaceCleanerApp {
         ));
     }
 
-    pub(crate) fn select_rebuildable(&mut self) {
-        if self.cleanup_busy || self.active_scan.is_some() || self.stale_tree {
-            return;
-        }
-        let mut added = 0;
-        let mut skipped = 0;
-        for idx in self.assistant.local_review.clone() {
-            let Some(item) = self.cleanup_items.get(idx) else {
-                continue;
-            };
-            if !item.rebuildable() || item.selected {
-                continue;
-            }
-            self.toggle_pending(idx);
-            if self.cleanup_items[idx].selected {
-                added += 1;
-            } else {
-                skipped += 1;
-            }
-        }
-        self.undo_pending = None;
-        self.set_notice(format!(
-            "已加入 {added} 项可重建缓存，跳过 {skipped} 项。还没有删除文件。"
-        ));
-    }
-
     pub(crate) fn toggle_pending(&mut self, idx: usize) {
         if self.cleanup_busy || self.active_scan.is_some() || self.stale_tree {
             return;
@@ -579,13 +560,7 @@ impl SpaceCleanerApp {
             self.set_notice("该路径被保护或已忽略");
             return;
         }
-        if adding
-            && self.assistant.dismissed.iter().any(|&(i, _)| {
-                self.cleanup_items
-                    .get(i)
-                    .is_some_and(|c| overlap(Path::new(&c.path), Path::new(&item.path)))
-            })
-        {
+        if adding && self.dismissed_path(Path::new(&item.path)) {
             self.set_notice("本次报告已保留该范围，请先撤销保留");
             return;
         }
@@ -685,6 +660,7 @@ impl SpaceCleanerApp {
     }
 
     pub(crate) fn review_by_index(&mut self, idx: usize) {
+        self.context_menu = None;
         if self.ai_progress.is_some() {
             self.set_notice("请先完成当前分析");
             return;
@@ -698,6 +674,34 @@ impl SpaceCleanerApp {
             return;
         }
         self.open_confirmation_for_indices(&[idx]);
+    }
+
+    fn dismissed_path(&self, path: &Path) -> bool {
+        self.assistant.dismissed.iter().any(|&(i, _)| {
+            self.cleanup_items
+                .get(i)
+                .is_some_and(|c| overlap(Path::new(&c.path), path))
+        })
+    }
+
+    pub(crate) fn report_recyclable(&self, id: u32) -> bool {
+        let (Some(tree), Some(vals), Some(report)) =
+            (&self.tree, &self.full_values, &self.assistant.current)
+        else {
+            return false;
+        };
+        if tree.nodes.get(id as usize).is_none_or(|node| node.is_dir()) {
+            return false;
+        }
+        let Some(item) = candidate(tree, vals, id, true) else {
+            return false;
+        };
+        let path = Path::new(&item.path);
+        item.action == CleanupActionKind::RecycleBin
+            && path.starts_with(&report.path)
+            && !self.blocked(path)
+            && !self.dismissed_path(path)
+            && report.accepts(&item, self.insights.inventory.as_ref())
     }
 
     pub(crate) fn review_manual_node(&mut self, id: u32) {
@@ -746,9 +750,7 @@ impl SpaceCleanerApp {
             .filter(|&idx| {
                 self.cleanup_items.get(idx).is_some_and(|i| {
                     let path = Path::new(&i.path);
-                    i.rebuildable()
-                        && !self.blocked(path)
-                        && check_hard_redline(path).is_none()
+                    i.rebuildable() && !self.blocked(path) && check_hard_redline(path).is_none()
                 })
             })
             .collect();
@@ -772,6 +774,14 @@ impl SpaceCleanerApp {
             return;
         }
         let Some(tree) = &self.tree else { return };
+        if indices.iter().any(|&idx| {
+            self.cleanup_items
+                .get(idx)
+                .is_none_or(|item| self.dismissed_path(Path::new(&item.path)))
+        }) {
+            self.set_notice("本次报告已保留该范围，请先撤销保留");
+            return;
+        }
         if indices
             .iter()
             .any(|&idx| idx < self.cleanup_items.len() && !self.retention_allows(idx))
@@ -830,7 +840,10 @@ impl SpaceCleanerApp {
         if self.elev_busy {
             return;
         }
-        if self.cleanup_busy || self.active_scan.is_some() || self.stale_tree {
+        if self.cleanup_busy
+            || self.active_scan.is_some()
+            || (self.stale_tree && !matches!(self.confirmation, Some(Confirmation::Recycle { .. })))
+        {
             return;
         }
         let Some(action) = self.confirmation.take() else {
@@ -843,6 +856,11 @@ impl SpaceCleanerApp {
                 .iter()
                 .map(|j| j.path.display().to_string())
                 .collect::<Vec<_>>(),
+            Confirmation::Recycle { entry, permanent } => vec![format!(
+                "回收站 · {} · {}",
+                if *permanent { "彻底删除" } else { "还原" },
+                entry.name
+            )],
             Confirmation::Command(c) => vec![c.label().into()],
             Confirmation::Backup { manifest, .. } => vec![manifest.id.clone()],
         };
@@ -882,6 +900,45 @@ impl SpaceCleanerApp {
                         result,
                         drives: list_windows_drives(),
                         backups: list_backups(),
+                    });
+                });
+                return;
+            }
+            Confirmation::Recycle { entry, permanent } => {
+                if self.recycle.loading
+                    || !self.recycle.entries.contains(&entry)
+                    || self.recycle_protected(&entry, permanent)
+                {
+                    let _ = std::fs::remove_file(log);
+                    self.set_notice("项目已变化或受到保护，请刷新回收站");
+                    return;
+                }
+                self.cleanup_busy = true;
+                self.cleanup_progress = Default::default();
+                self.cleanup_progress.total.store(1, Relaxed);
+                self.recycle.working = true;
+                self.recycle.feedback = None;
+                self.set_notice(if permanent {
+                    "正在彻底删除…"
+                } else {
+                    "正在还原…"
+                });
+                std::thread::spawn(move || {
+                    let root = Path::new(&entry.original_path).ancestors().last();
+                    let available = || {
+                        root.and_then(space_core::model::query_fs_space)
+                            .map(|space| i128::from(space.avail))
+                    };
+                    let before = available();
+                    let result = space_ai::cleaner::apply_recycle_item(&entry, permanent)
+                        .map_err(|e| format!("{e:#}"));
+                    let delta = before.zip(available()).map(|(a, b)| b - a);
+                    let _ = tx.send(AsyncAiMsg::RecycleOpDone {
+                        result,
+                        entry,
+                        permanent,
+                        drives: list_windows_drives(),
+                        delta,
                     });
                 });
                 return;
@@ -956,6 +1013,7 @@ impl SpaceCleanerApp {
         });
     }
     pub(super) fn after_cleanup(&mut self, drives: Vec<DriveInfo>, backups: Vec<BackupManifest>) {
+        self.recycle.invalidate();
         self.insights.plan = None;
         self.drives = drives;
         self.backups = backups;
@@ -1153,8 +1211,6 @@ mod tests {
         assert_eq!(file_item.tier, RiskTier::Tier2Confirm);
         assert!(candidate(&tree, &vals, tree.root, true).is_none());
         assert!(check_hard_redline(&root_p).is_none());
-        assert!(
-            check_hard_redline(Path::new(r"C:\Windows\System32\ntdll.dll")).is_some()
-        );
+        assert!(check_hard_redline(Path::new(r"C:\Windows\System32\ntdll.dll")).is_some());
     }
 }
