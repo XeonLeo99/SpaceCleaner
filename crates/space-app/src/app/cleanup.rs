@@ -669,6 +669,97 @@ impl SpaceCleanerApp {
         self.toggle_pending(idx);
     }
     pub(crate) fn review(&mut self, quick: Option<usize>) {
+        match quick {
+            Some(idx) => self.review_by_index(idx),
+            None => {
+                let indices: Vec<_> = self
+                    .cleanup_items
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, i)| i.selected)
+                    .map(|(idx, _)| idx)
+                    .collect();
+                self.open_confirmation_for_indices(&indices);
+            }
+        }
+    }
+
+    pub(crate) fn review_by_index(&mut self, idx: usize) {
+        if self.ai_progress.is_some() {
+            self.set_notice("请先完成当前分析");
+            return;
+        }
+        let Some(item) = self.cleanup_items.get(idx) else {
+            return;
+        };
+        let path = Path::new(&item.path);
+        if self.blocked(path) || check_hard_redline(path).is_some() {
+            self.set_notice("该路径受保护或已被忽略");
+            return;
+        }
+        self.open_confirmation_for_indices(&[idx]);
+    }
+
+    pub(crate) fn review_manual_node(&mut self, id: u32) {
+        if self.scans.restored {
+            self.set_notice("这是缓存的扫描结果，请先按 F5 刷新后复核清理项");
+            return;
+        }
+        if self.cleanup_busy || self.active_scan.is_some() || self.stale_tree {
+            return;
+        }
+        let (Some(tree), Some(vals)) = (&self.tree, &self.full_values) else {
+            return;
+        };
+        let path = tree.path_of(id);
+        if id == tree.root || self.blocked(&path) || check_hard_redline(&path).is_some() {
+            self.set_notice("该路径受保护或不可直接清理");
+            return;
+        }
+        let Some(item) = candidate(tree, vals, id, true) else {
+            self.set_notice("仅可从此处直接确认单文件或已识别的缓存目录");
+            return;
+        };
+        let idx = if let Some(existing) = self
+            .cleanup_items
+            .iter()
+            .position(|i| Path::new(&i.path) == Path::new(&item.path))
+        {
+            existing
+        } else {
+            self.cleanup_items.push(item);
+            self.cleanup_items.len() - 1
+        };
+        self.review_by_index(idx);
+    }
+
+    pub(crate) fn review_rebuildable(&mut self) {
+        if self.ai_progress.is_some() {
+            self.set_notice("请先完成当前分析");
+            return;
+        }
+        let indices: Vec<_> = self
+            .assistant
+            .local_review
+            .iter()
+            .copied()
+            .filter(|&idx| {
+                self.cleanup_items.get(idx).is_some_and(|i| {
+                    let path = Path::new(&i.path);
+                    i.rebuildable()
+                        && !self.blocked(path)
+                        && check_hard_redline(path).is_none()
+                })
+            })
+            .collect();
+        if indices.is_empty() {
+            self.set_notice("当前没有可直接清理的可重建缓存");
+            return;
+        }
+        self.open_confirmation_for_indices(&indices);
+    }
+
+    fn open_confirmation_for_indices(&mut self, indices: &[usize]) {
         if self.scans.restored {
             self.set_notice("这是缓存的扫描结果，请先按 F5 刷新后复核清理项");
             return;
@@ -681,26 +772,17 @@ impl SpaceCleanerApp {
             return;
         }
         let Some(tree) = &self.tree else { return };
-        if self.cleanup_items.iter().enumerate().any(|(idx, item)| {
-            quick.map_or(item.selected, |i| i == idx) && !self.retention_allows(idx)
-        }) {
+        if indices
+            .iter()
+            .any(|&idx| idx < self.cleanup_items.len() && !self.retention_allows(idx))
+        {
             self.set_notice("选项与当前保留条件冲突，请移除对应项目或重新规划。");
             return;
         }
-        let jobs: Vec<_> = self
-            .cleanup_items
+        let jobs: Vec<_> = indices
             .iter()
-            .enumerate()
-            .filter(|(idx, i)| match quick {
-                Some(q) => {
-                    *idx == q
-                        && i.tier == RiskTier::Tier0Safe
-                        && self.ai_matches.contains(&i.path)
-                        && self.ai_progress.is_none()
-                }
-                None => i.selected,
-            })
-            .map(|(_, i)| CleanupJobItem {
+            .filter_map(|&idx| self.cleanup_items.get(idx))
+            .map(|i| CleanupJobItem {
                 title: i.title.clone(),
                 path: PathBuf::from(&i.path),
                 estimated_bytes: i.bytes,
@@ -711,15 +793,19 @@ impl SpaceCleanerApp {
                         is_dir: n.is_dir(),
                         modified: n.mtime,
                         len: n.apparent,
-                        identity: if quick.is_some() && !i.selected {
-                            file_identity(Path::new(&i.path)).ok()
-                        } else {
+                        identity: if i.selected {
                             i.identity
+                        } else {
+                            file_identity(Path::new(&i.path)).ok()
                         },
                     }
                 }),
             })
             .collect();
+        if jobs.is_empty() {
+            self.set_notice("请先选择要处理的项目");
+            return;
+        }
         if jobs
             .iter()
             .any(|job| job.scanned.as_ref().and_then(|s| s.identity).is_none())
@@ -1052,5 +1138,23 @@ mod tests {
             size: 42,
         };
         assert!(validate_jobs(&tree, &[a, b], &[group]).is_err());
+    }
+
+    #[test]
+    fn manual_file_review_rejects_redlines_and_root() {
+        let tree = fixture();
+        let vals = tree.compute_values(SizeMode::OnDisk, &Filter::default(), false, false);
+        let root_p = tree.path_of(tree.root);
+        let file_id = tree
+            .find_node_by_path(&tree.root_path.join(r"Local\personal.txt"))
+            .unwrap();
+        let file_item = candidate(&tree, &vals, file_id, true).unwrap();
+        assert_eq!(file_item.action, CleanupActionKind::RecycleBin);
+        assert_eq!(file_item.tier, RiskTier::Tier2Confirm);
+        assert!(candidate(&tree, &vals, tree.root, true).is_none());
+        assert!(check_hard_redline(&root_p).is_none());
+        assert!(
+            check_hard_redline(Path::new(r"C:\Windows\System32\ntdll.dll")).is_some()
+        );
     }
 }

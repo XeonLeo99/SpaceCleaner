@@ -222,13 +222,15 @@ pub fn treemap_canvas(props: TreemapRenderProps) -> impl IntoElement {
                     .paint(origin, px(16.), TextAlign::Left, None, window, cx);
             }
 
-            // Overlay Apple Blue highlight border for hovered and selected boxes.
+            // Overlay Apple Blue highlight border for hovered and selected child boxes (never root depth 0).
             for (target, border_w, alpha) in
                 [(hovered, 1.5f32, 0.75f32), (selected, 2.2f32, 1.0f32)]
             {
                 let Some(tid) = target else { continue };
                 if let Some(it) = st.items.iter().rev().find(|it| {
-                    it.kind != ItemKind::Group && (it.node == tid || it.chain_start == tid)
+                    it.depth > 0
+                        && it.kind != ItemKind::Group
+                        && (it.node == tid || it.chain_start == tid)
                 }) {
                     let mut border: Hsla = theme.accent.into();
                     border.a = alpha;

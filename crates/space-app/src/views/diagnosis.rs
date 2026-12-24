@@ -137,19 +137,24 @@ impl SpaceCleanerApp {
                 if rows.len() > 1 {
                     body = body.child(note("确认后永久清除，不留备份。下载的包要另选。", t));
                     let mut controls = row();
-                    if remaining > 0 {
+                    if !self.scans.restored {
                         controls = controls.child(primary(
-                            btn(
-                                "pick-rebuildable",
-                                format!("加入待清理 · {remaining} 项"),
-                                t,
-                                cx,
-                                |a, _| a.select_rebuildable(),
-                            ),
+                            btn("clean-rebuildable", "一键清理可重建缓存…", t, cx, |a, _| {
+                                a.review_rebuildable()
+                            }),
                             t,
                         ));
                     }
-                    body = body.child(controls.child(btn(
+                    if remaining > 0 {
+                        controls = controls.child(btn(
+                            "pick-rebuildable",
+                            format!("加入待清理 · {remaining} 项"),
+                            t,
+                            cx,
+                            |a, _| a.select_rebuildable(),
+                        ));
+                    }
+                    body = body.child(controls.child(ghost(
                         "see-rebuildable",
                         if self.assistant.show_build_items {
                             "收起明细"
@@ -427,15 +432,37 @@ impl SpaceCleanerApp {
                     let n = &tree.nodes[file as usize];
                     let file_path = tree.path_of(file);
                     item = item.child(
-                        btn(
-                            format!("source-large-{id}"),
-                            format!("最大文件 · {} · {}", format_bytes(n.alloc), n.name()),
-                            t,
-                            cx,
-                            move |a, _| a.locate_node(file),
-                        )
-                        .text_ellipsis_middle()
-                        .tooltip(tooltip(file_path.display().to_string(), t)),
+                        row()
+                            .flex_nowrap()
+                            .child(
+                                link_btn(
+                                    format!("source-large-{id}"),
+                                    format!("最大文件 · {} · {}", format_bytes(n.alloc), n.name()),
+                                    t,
+                                    cx,
+                                    move |a, _| a.locate_node(file),
+                                )
+                                .flex_1()
+                                .text_ellipsis_middle()
+                                .tooltip(tooltip(file_path.display().to_string(), t)),
+                            )
+                            .when(
+                                !self.scans.restored
+                                    && !self.blocked(&file_path)
+                                    && check_hard_redline(&file_path).is_none(),
+                                |r| {
+                                    r.child(
+                                        ghost(
+                                            format!("source-large-del-{id}"),
+                                            "移入回收站…",
+                                            t,
+                                            cx,
+                                            move |a, _| a.review_manual_node(file),
+                                        )
+                                        .text_color(t.danger),
+                                    )
+                                },
+                            ),
                     );
                 }
                 if source.same_size > 0 {
@@ -487,13 +514,28 @@ impl SpaceCleanerApp {
                 }
                 item = item.child(tools);
             } else if empty {
-                item = item.child(note("独立文件 · 不按缓存处理。", t)).child(btn(
-                    format!("file-location-{id}"),
-                    "打开文件位置",
-                    t,
-                    cx,
-                    move |a, _| a.ctx_open_folder(id),
-                ));
+                item = item.child(note("独立文件 · 不按缓存处理。", t)).child(
+                    row()
+                        .child(ghost(
+                            format!("file-location-{id}"),
+                            "打开文件位置",
+                            t,
+                            cx,
+                            move |a, _| a.ctx_open_folder(id),
+                        ))
+                        .when(!self.scans.restored, |r| {
+                            r.child(
+                                btn(
+                                    format!("file-recycle-{id}"),
+                                    "移入回收站…",
+                                    t,
+                                    cx,
+                                    move |a, _| a.review_manual_node(id),
+                                )
+                                .text_color(t.danger),
+                            )
+                        }),
+                );
             }
             body = body.child(item);
         }

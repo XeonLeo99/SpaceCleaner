@@ -142,47 +142,94 @@ impl SpaceCleanerApp {
         .pt(px(2.))
         .gap(px(t.spacing + 4.));
         if state.history_open {
-            pane = pane.child(note("最近 30 条 · 本机加密保存", t));
+            pane = pane
+                .gap(px(t.spacing + 3.))
+                .child(note("最近 30 条 · 本机加密保存", t));
             if state.history.is_empty() {
                 pane = pane.child(note("完成一次 AI 分析后可在这里找回报告。", t));
             }
             for (idx, r) in state.history.iter().enumerate() {
-                let path = r.path.display().to_string();
+                let path_str = r.path.display().to_string();
+                let short_name = r
+                    .path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&path_str)
+                    .to_owned();
+                let question = r.question.clone();
                 pane = pane.child(
-                    column()
-                        .gap(px(2.))
-                        .pb(px(t.spacing))
-                        .border_b_1()
-                        .border_color(t.border)
+                    card(t)
+                        .gap(px(t.spacing - 1.))
+                        .p(px(t.spacing + 4.))
+                        .border_color(t.border_strong)
+                        .shadow(pill_shadow(t))
                         .child(
                             row()
                                 .flex_nowrap()
+                                .justify_between()
                                 .child(
-                                    btn(
-                                        format!("report-{idx}"),
-                                        path.clone(),
-                                        t,
-                                        cx,
-                                        move |a, _| a.open_report(idx),
-                                    )
-                                    .text_color(t.accent)
-                                    .flex_1()
-                                    .text_ellipsis_middle()
-                                    .tooltip(tooltip(path, t)),
+                                    heading(short_name, t)
+                                        .flex_1()
+                                        .truncate()
+                                        .text_color(t.text),
                                 )
-                                .child(btn(
-                                    format!("delete-{idx}"),
-                                    "删除",
-                                    t,
-                                    cx,
-                                    move |a, _| {
-                                        a.assistant.history.remove(idx);
-                                        a.save_reports();
-                                    },
-                                )),
+                                .child(
+                                    label(age(r.time), t)
+                                        .flex_shrink_0()
+                                        .text_color(t.text_tertiary),
+                                ),
                         )
-                        .child(label(r.question.clone(), t))
-                        .child(label(format!("{} · {}", age(r.time), r.meta), t)),
+                        .child(
+                            label(path_str.clone(), t)
+                                .text_ellipsis_middle()
+                                .text_color(t.text_tertiary)
+                                .id(SharedString::from(format!("hist-path-{idx}")))
+                                .tooltip(tooltip(path_str, t)),
+                        )
+                        .child(note(question, t).text_color(t.text_secondary))
+                        .child(
+                            row()
+                                .flex_nowrap()
+                                .justify_between()
+                                .pt(px(2.))
+                                .border_t_1()
+                                .border_color(t.border)
+                                .child(
+                                    label(r.meta.clone(), t)
+                                        .flex_1()
+                                        .text_color(t.text_tertiary),
+                                )
+                                .child(
+                                    row()
+                                        .flex_nowrap()
+                                        .gap(px(2.))
+                                        .child(
+                                            link_btn(
+                                                format!("report-{idx}"),
+                                                "查看报告 →",
+                                                t,
+                                                cx,
+                                                move |a, _| a.open_report(idx),
+                                            )
+                                            .px(px(5.)),
+                                        )
+                                        .child(
+                                            ghost(
+                                                format!("delete-{idx}"),
+                                                "删除",
+                                                t,
+                                                cx,
+                                                move |a, _| {
+                                                    a.assistant.history.remove(idx);
+                                                    a.save_reports();
+                                                },
+                                            )
+                                            .px(px(5.))
+                                            .text_color(t.danger),
+                                        ),
+                                ),
+                        ),
                 );
             }
         } else if local && self.active_scan.is_none() {
@@ -651,11 +698,35 @@ impl SpaceCleanerApp {
                 "预演",
                 t,
                 cx,
-                move |a, _| a.review(Some(idx)),
+                move |a, _| a.review_by_index(idx),
             ));
         }
-        let mut actions = row()
-            .gap(px(4.))
+        let direct_label = match item.action {
+            CleanupActionKind::PurgeBuildCache => "立即清除…",
+            CleanupActionKind::BackupAndClean => "转存清理…",
+            CleanupActionKind::Official(_) => "执行清理…",
+            CleanupActionKind::RecycleBin | CleanupActionKind::RecycleContents => "移入回收站…",
+        };
+        let mut actions = row().gap(px(4.));
+        if !self.scans.restored {
+            actions = actions.child(
+                btn(format!("clean-now-{idx}"), direct_label, t, cx, move |a, _| {
+                    a.review_by_index(idx)
+                })
+                .px(px(7.))
+                .bg(if item.tier == RiskTier::Tier0Safe {
+                    t.danger_soft
+                } else {
+                    t.button_bg
+                })
+                .text_color(if item.tier == RiskTier::Tier0Safe {
+                    t.danger
+                } else {
+                    t.text
+                }),
+            );
+        }
+        actions = actions
             .child(Self::pending_button(
                 format!("add-{idx}"),
                 item.selected,
@@ -823,17 +894,24 @@ impl SpaceCleanerApp {
             pane = pane
                 .child(render_markdown(&r.answer, t, self.inspector_width - 28.))
                 .child(note(r.meta.clone(), t));
+            if current {
+                pane = pane.child(self.quick_cleanup_actions(r, t, cx));
+            }
             let answer = r.answer.clone();
             pane = pane.child(
                 row()
-                    .child(btn("copy-chat", "复制回答", t, cx, move |a, cx| {
+                    .child(ghost("copy-chat", "复制回答", t, cx, move |a, cx| {
                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(answer.clone()));
                         a.set_notice("已复制回答");
                     }))
                     .when(current && r.goal == 0, |el| {
-                        el.child(btn("diagnose-chat", "生成清理建议", t, cx, |a, _| {
-                            a.suggest_from_chat()
-                        }))
+                        el.child(link_btn(
+                            "diagnose-chat",
+                            "✦ 生成结构化清理清单",
+                            t,
+                            cx,
+                            |a, _| a.suggest_from_chat(),
+                        ))
                     }),
             );
             if !r.context.is_empty() {
@@ -903,17 +981,22 @@ impl SpaceCleanerApp {
                 ));
             }
             if !r.answer.trim().is_empty() || !r.context.is_empty() {
-                pane = pane.child(btn(
-                    "expand-report",
-                    if s.expanded {
-                        "▾ AI 解读"
-                    } else {
-                        "▸ 查看 AI 解读"
-                    },
-                    t,
-                    cx,
-                    |a, _| a.assistant.expanded = !a.assistant.expanded,
-                ));
+                pane = pane.child(
+                    ghost(
+                        "expand-report",
+                        if s.expanded {
+                            "▾ AI 解读"
+                        } else {
+                            "▸ 查看 AI 解读"
+                        },
+                        t,
+                        cx,
+                        |a, _| a.assistant.expanded = !a.assistant.expanded,
+                    )
+                    .px(px(4.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(t.accent),
+                );
                 if s.expanded && !r.answer.trim().is_empty() {
                     pane = pane.child(render_markdown(&r.answer, t, self.inspector_width - 28.));
                     if current && !s.local_review.is_empty() {
@@ -933,6 +1016,9 @@ impl SpaceCleanerApp {
                         ));
                     }
                 }
+            }
+            if current && quick.is_empty() && s.local_review.is_empty() {
+                pane = pane.child(self.quick_cleanup_actions(r, t, cx));
             }
             if current {
                 if self.ai_blocked_redlines > 0 {
@@ -954,21 +1040,15 @@ impl SpaceCleanerApp {
             pane = pane
                 .child(note(r.meta.clone(), t))
                 .when(!text.is_empty(), |el| {
-                    el.child(btn(
-                        "copy-report",
-                        "复制分析结果",
-                        t,
-                        cx,
-                        move |a, cx| {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
-                            a.set_notice("已复制分析结果");
-                        },
-                    ))
+                    el.child(ghost("copy-report", "复制分析结果", t, cx, move |a, cx| {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
+                        a.set_notice("已复制分析结果");
+                    }))
                 });
         }
         let local_only = r.local_only;
         pane.when(current, |el| {
-            el.child(btn(
+            el.child(link_btn(
                 "retry",
                 if local_only {
                     "✦ 补充 AI 解读"
@@ -992,5 +1072,163 @@ impl SpaceCleanerApp {
                 },
             ))
         })
+    }
+
+    fn quick_cleanup_actions(
+        &self,
+        r: &crate::app::assistant::Report,
+        t: AppleTheme,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let Some(tree) = &self.tree else {
+            return column();
+        };
+        let Some(vals) = &self.full_values else {
+            return column();
+        };
+        let target_id = self
+            .analysis_target
+            .as_ref()
+            .and_then(|tgt| tgt.node)
+            .or_else(|| tree.find_node_by_path(&r.path));
+        let Some(scope_id) = target_id else {
+            return column();
+        };
+
+        let mut body = column().gap(px(t.spacing + 1.));
+        let scoped = self.scoped_candidates(&r.path);
+        if !scoped.is_empty() {
+            body = body.child(section_title(
+                format!("范围内的快捷清理（{} 项）", scoped.len()),
+                t,
+            ));
+            for &idx in scoped.iter().take(4) {
+                body = body.child(self.suggestion_row(idx, false, t, cx));
+            }
+            return body;
+        }
+
+        // Collect deletable individual files from AI hits, target file, or largest files under scope.
+        let mut files: Vec<u32> = Vec::new();
+        let mut push_file = |fid: u32| {
+            let n = &tree.nodes[fid as usize];
+            if fid == tree.root || n.is_dir() || n.is_pseudo() || vals.size[fid as usize] == 0 {
+                return;
+            }
+            let p = tree.path_of(fid);
+            if check_hard_redline(&p).is_some() || self.blocked(&p) {
+                return;
+            }
+            if !files.contains(&fid) {
+                files.push(fid);
+            }
+        };
+
+        if !tree.nodes[scope_id as usize].is_dir() {
+            push_file(scope_id);
+        }
+        for hit in &r.hits {
+            if let Some(fid) = tree.find_node_by_path(std::path::Path::new(&hit.path)) {
+                push_file(fid);
+            }
+        }
+        if let Some(ev) = &r.evidence {
+            for src in &ev.sources {
+                if let Some(fid) = src.largest {
+                    push_file(fid);
+                }
+            }
+        }
+        if files.is_empty() && tree.nodes[scope_id as usize].is_dir() {
+            for (fid, bytes) in
+                tree.top_largest_files(scope_id, space_core::model::SizeMode::OnDisk, 5)
+            {
+                if bytes >= (1 << 20) {
+                    push_file(fid);
+                }
+            }
+        }
+
+        if !files.is_empty() {
+            body = body.child(section_title("快捷删除（先核对后移入回收站）", t));
+            let mut list = group_list(t);
+            for (i, &fid) in files.iter().take(4).enumerate() {
+                let p = tree.path_of(fid);
+                let full = p.display().to_string();
+                let name = tree.nodes[fid as usize].name().to_string();
+                let bytes = vals.size[fid as usize];
+                list = list.child(
+                    column()
+                        .gap(px(3.))
+                        .px(px(10.))
+                        .py(px(8.))
+                        .when(i > 0, |el| el.border_t_1().border_color(t.border))
+                        .child(
+                            row()
+                                .flex_nowrap()
+                                .justify_between()
+                                .child(
+                                    label(name, t)
+                                        .flex_1()
+                                        .text_color(t.text)
+                                        .font_weight(gpui::FontWeight::SEMIBOLD),
+                                )
+                                .child(
+                                    label(format_bytes(bytes), t)
+                                        .flex_shrink_0()
+                                        .text_color(t.accent),
+                                ),
+                        )
+                        .child(
+                            label(full.clone(), t)
+                                .text_ellipsis_middle()
+                                .id(SharedString::from(format!("q-file-p-{fid}")))
+                                .tooltip(tooltip(full, t)),
+                        )
+                        .child(
+                            row()
+                                .gap(px(4.))
+                                .child(ghost(
+                                    format!("q-file-loc-{fid}"),
+                                    "定位",
+                                    t,
+                                    cx,
+                                    move |a, _| a.ctx_open_folder(fid),
+                                ))
+                                .when(!self.scans.restored, |r| {
+                                    r.child(
+                                        btn(
+                                            format!("q-file-del-{fid}"),
+                                            "移入回收站…",
+                                            t,
+                                            cx,
+                                            move |a, _| a.review_manual_node(fid),
+                                        )
+                                        .bg(t.danger_soft)
+                                        .text_color(t.danger),
+                                    )
+                                }),
+                        ),
+                );
+            }
+            body = body.child(list);
+        }
+
+        if tree.nodes[scope_id as usize].is_dir() && check_hard_redline(&r.path).is_none() {
+            body = body.child(
+                row()
+                    .gap(px(2.))
+                    .child(link_btn("q-big-files", "查看大文件 →", t, cx, move |a, _| {
+                        a.inspect_files(scope_id, false)
+                    }))
+                    .child(link_btn("q-dupes", "查找重复文件 →", t, cx, move |a, _| {
+                        a.inspect_files(scope_id, true)
+                    }))
+                    .child(ghost("q-open-dir", "打开目录", t, cx, move |a, _| {
+                        a.ctx_open_folder(scope_id)
+                    })),
+            );
+        }
+        body
     }
 }
