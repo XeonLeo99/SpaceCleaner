@@ -601,6 +601,8 @@ impl SpaceCleanerApp {
         self.persisted.recent_paths.truncate(5);
         let _ = save_config(&self.persisted);
         self.insights.inventory = Some(scan.inventory);
+        self.insights.show_unassigned = false;
+        self.insights.installed_limit = 12;
         drop(old_tree);
         if let Some(old) = previous {
             retire_scan(old);

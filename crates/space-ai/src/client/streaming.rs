@@ -50,17 +50,17 @@ pub fn stream_answer(
         usage.input_tokens = ((system.len() + prompt.len()) as u64).div_ceil(3);
         usage.output_tokens = (text.len() as u64).div_ceil(3);
     }
-    let (suggestions, blocked_redline_count) = parse_and_sanitize_suggestions(&text);
-    let summary_markdown = text
-        .split_once("```json")
-        .map(|(s, _)| s.trim_end().to_owned())
-        .unwrap_or(text);
-    Ok(AiAnalysisResult {
-        summary_markdown,
-        suggestions,
-        blocked_redline_count,
-        usage,
-    })
+    if system == CHAT_PROMPT {
+        return Ok(AiAnalysisResult {
+            summary_markdown: text,
+            suggestions: vec![],
+            blocked_redline_count: 0,
+            usage,
+            suggestion_status: SuggestionStatus::Unknown,
+            unmatched: 0,
+        });
+    }
+    Ok(decode_report(&text, usage))
 }
 
 async fn send(

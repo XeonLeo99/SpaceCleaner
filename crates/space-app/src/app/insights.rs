@@ -8,6 +8,7 @@ use space_ai::{
 use std::path::Path;
 
 pub(crate) struct Inventory {
+    pub locations: knowledge::locations::Locations,
     pub models: Vec<bool>,
     pub usage: Vec<knowledge::SoftwareUsage>,
     pub running: Vec<String>,
@@ -28,6 +29,8 @@ pub(crate) struct Insights {
     pub keep_models: bool,
     pub dialogue: super::dialogue::Dialogue,
     pub expanded: Option<usize>,
+    pub show_unassigned: bool,
+    pub installed_limit: usize,
     pub by_risk: bool,
     pub goal: String,
     pub strategy: usize,
@@ -78,8 +81,10 @@ fn latest_changes(tree: &Tree) -> Vec<i64> {
 
 impl Inventory {
     pub(super) fn build(tree: &Tree, vals: &Values) -> Self {
+        let usage = knowledge::summarize(tree, vals, tree.root);
         Self {
-            usage: knowledge::summarize(tree, vals, tree.root),
+            locations: knowledge::locations::summarize(tree, vals, &usage),
+            usage,
             newest: latest_changes(tree),
             models: knowledge::model_nodes(tree),
             running: space_ai::cleaner::detect_running_blockers(),

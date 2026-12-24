@@ -6,6 +6,7 @@ use serde::Deserialize;
 use space_core::model::{NONE, Tree, Values};
 use std::collections::{BTreeSet, HashMap};
 use std::{path::Path, sync::LazyLock};
+pub mod locations;
 
 const SOURCES: &[&str] = &[
     include_str!("../knowledge/windows.json"),

@@ -27,10 +27,24 @@ pub struct AiSuggestion {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AiAnalysisResult {
+    #[serde(default)]
+    pub suggestion_status: SuggestionStatus,
+    #[serde(default)]
+    pub unmatched: usize,
     pub summary_markdown: String,
     pub suggestions: Vec<AiSuggestion>,
     pub blocked_redline_count: usize,
     pub usage: TokenUsage,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SuggestionStatus {
+    #[default]
+    Unknown,
+    Missing,
+    Invalid,
+    Empty,
+    Provided,
 }
 
 #[derive(Clone, Debug)]
@@ -90,7 +104,7 @@ pub fn system_prompt(single: bool) -> String {
         "先总结占用和增长，再按风险给出建议。回收站和备份不保证释放空间。"
     };
     format!(
-        "{CHAT_PROMPT}{mode}只建议摘要中的明确可清项，不删整个目标目录。末尾附 ```json 代码块，无建议则数组为空：\n{{\"suggestions\":[{{\"path\":\"原值\",\"tier\":\"Tier0Safe|Tier1Caution|Tier2Confirm\",\"action\":\"recycle|backup_clean|pip_purge|npm_clean|manual\",\"side_effect\":\"影响\"}}]}}"
+        "{CHAT_PROMPT}首句直接说主要占用和结论，不写标题。{mode}无安全候选时说明原因和下一步。只建议摘要中的明确可清项，不删整个目标目录。path 原样复制，含编号和名称。末尾附 ```json 代码块，无建议则数组为空：\n{{\"suggestions\":[{{\"path\":\"原值\",\"tier\":\"Tier0Safe|Tier1Caution|Tier2Confirm\",\"action\":\"recycle|backup_clean|pip_purge|npm_clean|manual\",\"side_effect\":\"影响\"}}]}}"
     )
 }
 
@@ -495,16 +509,11 @@ pub fn query_remote_balance(
 
 /// Extracts fenced JSON suggestions from model output and forcibly strips any hard-redline path.
 pub fn parse_and_sanitize_suggestions(markdown: &str) -> (Vec<AiSuggestion>, usize) {
-    let Some(json_block) = extract_fenced_json(markdown) else {
-        return (Vec::new(), 0);
-    };
-    let Ok(v) = serde_json::from_str::<Value>(json_block) else {
-        return (Vec::new(), 0);
-    };
-    let Some(arr) = v["suggestions"].as_array() else {
-        return (Vec::new(), 0);
-    };
+    let result = decode_report(markdown, Default::default());
+    (result.suggestions, result.blocked_redline_count)
+}
 
+fn sanitize(arr: &[Value]) -> (Vec<AiSuggestion>, usize) {
     let mut clean = Vec::new();
     let mut blocked = 0usize;
     for item in arr {
@@ -541,17 +550,123 @@ pub fn parse_and_sanitize_suggestions(markdown: &str) -> (Vec<AiSuggestion>, usi
     (clean, blocked)
 }
 
-fn extract_fenced_json(text: &str) -> Option<&str> {
-    let start_marker = "```json";
-    let start = text.rfind(start_marker)? + start_marker.len();
-    let rest = &text[start..];
-    let end = rest.find("```")?;
-    Some(rest[..end].trim())
+// Parse the machine section and the prose together. Never truncate the answer
+// at the first JSON example or treat arbitrary text as a file operation.
+fn decode_report(text: &str, usage: TokenUsage) -> AiAnalysisResult {
+    let mut result = AiAnalysisResult {
+        summary_markdown: text.trim().to_owned(),
+        suggestions: vec![],
+        blocked_redline_count: 0,
+        usage,
+        suggestion_status: SuggestionStatus::Missing,
+        unmatched: 0,
+    };
+    let mut offset = 0;
+    let mut opening = None;
+    let mut section = None;
+    for line in text.split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        let Some(lang) = line.trim().strip_prefix("```").map(str::trim) else {
+            continue;
+        };
+        if let Some((begin, body, json)) = opening.take() {
+            if !lang.is_empty() {
+                opening = Some((begin, body, json));
+                continue;
+            }
+            let block: &str = &text[body..start];
+            if json && block.contains("\"suggestions\"") {
+                section = Some((begin, offset, block));
+            }
+        } else {
+            opening = Some((
+                start,
+                offset,
+                lang.is_empty() || lang.eq_ignore_ascii_case("json"),
+            ));
+        }
+    }
+    if let Some((begin, body, true)) = opening
+        && text[body..].contains("\"suggestions\"")
+    {
+        result.suggestion_status = SuggestionStatus::Invalid;
+        result.summary_markdown = text[..begin].trim().to_owned();
+        return result;
+    }
+    let (begin, end, block) = if let Some(section) = section {
+        section
+    } else if text.trim_start().starts_with('{') && text.contains("\"suggestions\"") {
+        (0, text.len(), text)
+    } else {
+        return result;
+    };
+    result.summary_markdown = format!(
+        "{}\n\n{}",
+        text[..begin].trim_end(),
+        text[end..].trim_start()
+    )
+    .trim()
+    .to_owned();
+    let parsed = serde_json::from_str::<Value>(block).ok();
+    let Some(items) = parsed.as_ref().and_then(|v| v["suggestions"].as_array()) else {
+        result.suggestion_status = SuggestionStatus::Invalid;
+        return result;
+    };
+    let (suggestions, blocked) = sanitize(items);
+    result.suggestion_status = if items.is_empty() {
+        SuggestionStatus::Empty
+    } else if suggestions.is_empty() && blocked == 0 {
+        SuggestionStatus::Invalid
+    } else {
+        SuggestionStatus::Provided
+    };
+    result.suggestions = suggestions;
+    result.blocked_redline_count = blocked;
+    if result.summary_markdown.is_empty()
+        && let Some(summary) = parsed
+            .as_ref()
+            .and_then(|v| v.get("summary_markdown").or_else(|| v.get("summary")))
+            .and_then(Value::as_str)
+    {
+        result.summary_markdown = summary.trim().to_owned();
+    }
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostic_preserves_prose_and_distinguishes_empty_invalid_and_missing() {
+        let parse = |text| decode_report(text, Default::default());
+        let reply = parse(
+            "## 一、空间占用诊断\n主体\n```json\n{\"size\":1}\n```\n后续\n``` JSON\r\n{\"suggestions\":[]}\r\n```\r\n最后说明",
+        );
+        assert_eq!(reply.suggestion_status, SuggestionStatus::Empty);
+        assert!(
+            reply.summary_markdown.contains("后续")
+                && reply.summary_markdown.contains("size")
+                && reply.summary_markdown.ends_with("最后说明")
+        );
+        assert!(!reply.summary_markdown.contains("suggestions"));
+        assert_eq!(
+            parse("仅有文字").suggestion_status,
+            SuggestionStatus::Missing
+        );
+        for broken in [
+            "```json\n{\"suggestions\":[",
+            "```json\n{\"suggestions\":null}\n```",
+            "{\"suggestions\":[{}]}",
+        ] {
+            let r = parse(broken);
+            assert_eq!(r.suggestion_status, SuggestionStatus::Invalid);
+            assert!(r.suggestions.is_empty());
+        }
+        let raw = parse(r#"{"suggestions":[{"path":"P001/cache"}]}"#);
+        assert_eq!(raw.suggestions[0].tier, RiskTier::Tier2Confirm);
+    }
 
     #[test]
     fn input_cache_and_reasoning_are_not_billed_twice() {

@@ -449,6 +449,7 @@ impl SpaceCleanerApp {
                                     cx,
                                     move |a, _| {
                                         a.insights.expanded = Some(idx);
+                                        a.insights.show_unassigned = false;
                                         a.tab = MainTab::Software;
                                     },
                                 ))

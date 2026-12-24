@@ -6,7 +6,6 @@
 //!   and Unicode block-bar charts (`████░░`)
 //! - Monospace (`Consolas`) fenced code blocks (preserving ASCII trees & aligned columns)
 //! - Inline `**bold**` and `` `code` ``
-//! - Stripping trailing machine-only `suggestions` JSON fences
 
 use crate::theme::AppleTheme;
 use gpui::{AnyElement, FontWeight, HighlightStyle, Hsla, StyledText, div, prelude::*, px, rgb};
@@ -43,9 +42,8 @@ struct ParsedTable {
 }
 
 pub fn render_markdown(raw: &str, theme: AppleTheme, content_width: f32) -> AnyElement {
-    let cleaned = strip_trailing_suggestions_json(raw);
     let mut blocks: Vec<AnyElement> = Vec::new();
-    let lines: Vec<&str> = cleaned.lines().collect();
+    let lines: Vec<&str> = raw.lines().collect();
     let mut i = 0usize;
     let bar_max_w = (content_width - 42.0).max(80.0);
 
@@ -854,17 +852,6 @@ fn parse_ordered_item(trimmed: &str) -> Option<(&str, &str)> {
     let after = &trimmed[digits..];
     let rest = after.strip_prefix(". ")?;
     Some((&trimmed[..digits], rest.trim()))
-}
-
-fn strip_trailing_suggestions_json(raw: &str) -> String {
-    if let Some(idx) = raw.rfind("```json") {
-        let tail = &raw[idx..];
-        if tail.contains("\"suggestions\"") {
-            let before = raw[..idx].trim_end();
-            return before.to_owned();
-        }
-    }
-    raw.to_string()
 }
 
 /// Parses inline `**bold**` and `` `code` `` into a single GPUI `StyledText` with byte highlights,

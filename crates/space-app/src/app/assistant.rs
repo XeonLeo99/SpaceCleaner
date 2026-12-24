@@ -12,6 +12,10 @@ const HISTORY: &str = "analysis.dat";
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Report {
     #[serde(default)]
+    pub suggestion_status: space_ai::client::SuggestionStatus,
+    #[serde(default)]
+    pub unmatched: usize,
+    #[serde(default)]
     pub chat: bool,
     pub path: PathBuf,
     pub single: bool,
@@ -534,6 +538,8 @@ impl SpaceCleanerApp {
                 r.answer = ans.summary_markdown;
                 r.time = now_unix_secs();
                 r.blocked = ans.blocked_redline_count;
+                r.suggestion_status = ans.suggestion_status;
+                r.unmatched = ans.unmatched;
                 if !r.chat {
                     r.hits = ans.suggestions;
                 }
@@ -567,6 +573,8 @@ impl SpaceCleanerApp {
                     self.set_notice("上次扫描的报告已完成 · 只读");
                 } else if self.assistant.current.as_ref().is_some_and(|r| r.chat) {
                     self.set_notice("AI 已回复");
+                } else if self.ai_matches.is_empty() {
+                    self.set_notice("分析完成 · 暂无通过核验的低风险项，已展开分析详情");
                 } else {
                     self.set_notice(format!(
                         "分析完成 · {} 项通过低风险核验",
@@ -629,6 +637,8 @@ impl SpaceCleanerApp {
             self.ai_blocked_redlines = report.blocked;
             self.accept_suggestions(id, report.hits.clone());
         }
+        self.assistant.expanded =
+            self.ai_matches.is_empty() && self.assistant.current.as_ref().is_some_and(|r| !r.chat);
     }
     pub(crate) fn open_report(&mut self, idx: usize) {
         if self.ai_progress.is_some() {

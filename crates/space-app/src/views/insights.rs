@@ -25,13 +25,19 @@ pub(super) fn forecast(plan: &Plan, t: AppleTheme) -> Div {
 
 impl SpaceCleanerApp {
     pub(super) fn software_view(&self, t: AppleTheme, cx: &mut Context<Self>) -> AnyElement {
-        let mut pane = scroll(format!("software-{:?}", self.insights.expanded));
+        let mut pane = scroll(format!(
+            "software-{:?}-{}",
+            self.insights.expanded, self.insights.show_unassigned
+        ));
         let (Some(inv), Some(tree), Some(vals)) =
             (&self.insights.inventory, &self.tree, &self.full_values)
         else {
             return pane.child(note("正在按软件归类…", t)).into_any_element();
         };
-        let total: u64 = inv.usage.iter().map(|s| s.bytes).sum();
+        let total = vals.size[tree.root as usize];
+        let locations = &inv.locations;
+        let classified = total.saturating_sub(locations.remaining);
+        let unknown = self.insights.show_unassigned || (classified == 0 && total > 0);
         let mut rows: Vec<_> = inv.usage.iter().enumerate().collect();
         let by_risk = self.insights.by_risk;
         rows.sort_by_key(|(_, entry)| {
@@ -52,30 +58,160 @@ impl SpaceCleanerApp {
                 row()
                     .justify_between()
                     .child(heading(
-                        format!("已识别 {} 项 · {}", rows.len(), format_bytes(total)),
+                        format!(
+                            "已扫描 {} · {} 个文件",
+                            format_bytes(total),
+                            format_count(vals.files[tree.root as usize].into())
+                        ),
                         t,
                     ))
-                    .child(btn(
-                        "sort-apps",
-                        if by_risk {
-                            "低风险 ↓"
-                        } else {
-                            "总占用 ↓"
-                        },
-                        t,
-                        cx,
-                        |a, _| a.insights.by_risk = !a.insights.by_risk,
-                    )),
+                    .when(!unknown && rows.len() > 1, |r| {
+                        r.child(btn(
+                            "sort-apps",
+                            if by_risk {
+                                "低风险 ↓"
+                            } else {
+                                "总占用 ↓"
+                            },
+                            t,
+                            cx,
+                            |a, _| a.insights.by_risk = !a.insights.by_risk,
+                        ))
+                    }),
             )
             .child(
                 label(tree.root_path.display().to_string(), t)
                     .text_ellipsis_middle()
                     .flex_shrink_0(),
             )
-            .child(note(
-                "仅统计本次扫描中匹配知识库的目录。低风险容量是规则估计，仍需逐项核对。",
-                t,
+            .child(meter(classified as f32 / total.max(1) as f32, t.accent, t))
+            .child(
+                row()
+                    .when(classified > 0, |r| {
+                        r.child(
+                            btn(
+                                "known-apps",
+                                format!("已归属 {}", format_bytes(classified)),
+                                t,
+                                cx,
+                                |a, _| a.insights.show_unassigned = false,
+                            )
+                            .when(!unknown, |el| primary(el, t)),
+                        )
+                    })
+                    .when(locations.remaining > 0, |r| {
+                        r.child(
+                            btn(
+                                "unassigned-apps",
+                                format!("未归属 {}", format_bytes(locations.remaining)),
+                                t,
+                                cx,
+                                |a, _| a.insights.show_unassigned = true,
+                            )
+                            .when(unknown, |el| primary(el, t)),
+                        )
+                    }),
+            );
+        if self.scan_errors.total > 0 {
+            pane = pane.child(
+                note(
+                    format!("扫描不完整：{}。仅统计已读取的内容。", self.scan_errors),
+                    t,
+                )
+                .text_color(t.warning),
+            );
+        }
+        if total == 0 {
+            return pane
+                .child(note("没有读到占用空间的文件，请核对扫描范围与权限。", t))
+                .into_any_element();
+        }
+        if unknown {
+            if classified == 0 {
+                pane = pane.child(heading("暂未匹配到软件安装目录或已知数据目录", t));
+            }
+            pane = pane.child(note(
+                "按未归属占用列出最多 12 个一级目录或文件，已扣除识别出的软件占用。请先查看内容，再判断用途。", t,
             ));
+            for &(id, bytes) in &locations.unassigned {
+                let n = &tree.nodes[id as usize];
+                let path = tree.path_of(id);
+                let full = path.display().to_string();
+                let selected = self.selected_node == Some(id);
+                let mut entry = card(t)
+                    .when(selected, |c| c.border_color(t.accent))
+                    .child(
+                        row()
+                            .flex_nowrap()
+                            .child(
+                                btn(
+                                    format!("unknown-{id}"),
+                                    n.name().to_owned(),
+                                    t,
+                                    cx,
+                                    move |a, _| {
+                                        a.select_node(id);
+                                        a.show_result = false;
+                                        a.insights.dialogue.open = false;
+                                        a.assistant.history_open = false;
+                                        a.show_inspector = true;
+                                    },
+                                )
+                                .flex_1()
+                                .text_color(t.accent)
+                                .tooltip(tooltip(full, t)),
+                            )
+                            .child(heading(format_bytes(bytes), t)),
+                    )
+                    .child(meter(
+                        bytes as f32 / locations.remaining.max(1) as f32,
+                        t.accent,
+                        t,
+                    ));
+                let mut actions = row()
+                    .child(note(
+                        if n.is_dir() {
+                            format!(
+                                "目录共 {} 个文件",
+                                format_count(vals.files[id as usize].into())
+                            )
+                        } else {
+                            "文件".into()
+                        },
+                        t,
+                    ))
+                    .child(btn(
+                        format!("inspect-{id}"),
+                        "查看内容",
+                        t,
+                        cx,
+                        move |a, _| a.locate_node(id),
+                    ));
+                if check_hard_redline(&path).is_none() && !self.blocked(&path) {
+                    actions = actions.child(
+                        btn(format!("explain-{id}"), "✦ 分析", t, cx, move |a, _| {
+                            a.analyze(id, true)
+                        })
+                        .text_color(t.accent),
+                    );
+                }
+                entry = entry.child(actions);
+                pane = pane.child(entry);
+            }
+            let root = tree.root;
+            return pane
+                .child(btn(
+                    "all-usage",
+                    "在空间分析中查看全部 →",
+                    t,
+                    cx,
+                    move |a, _| a.locate_node(root),
+                ))
+                .into_any_element();
+        }
+        if !rows.is_empty() {
+            pane = pane.child(heading(format!("知识库匹配 · {} 项", rows.len()), t));
+        }
         for (index, app) in rows {
             let open = self.insights.expanded == Some(index);
             let name = app.software.clone();
@@ -106,9 +242,13 @@ impl SpaceCleanerApp {
                         .justify_between()
                         .child(note(
                             format!(
-                                "{} 处 · 低风险 {}",
+                                "{} 处 · {}",
                                 app.roots.len(),
-                                format_bytes(app.low_risk_bytes)
+                                if app.low_risk_bytes == 0 {
+                                    "暂无低风险项".into()
+                                } else {
+                                    format!("低风险 {}", format_bytes(app.low_risk_bytes))
+                                }
                             ),
                             t,
                         ))
@@ -184,14 +324,60 @@ impl SpaceCleanerApp {
             }
             pane = pane.child(entry);
         }
-        pane.child(note(
-            "未识别的目录可在空间分析中逐个查看；不会仅凭文件夹名称判为缓存。",
-            t,
-        ))
-        .child(btn("plan-apps", "按容量规划 →", t, cx, |a, _| {
-            a.center(CleanupPage::Plan)
-        }))
-        .into_any_element()
+        if !locations.installed.is_empty() {
+            pane = pane
+                .child(heading(
+                    format!("Windows 登记的安装位置 · {} 处", locations.installed.len()),
+                    t,
+                ))
+                .child(note(
+                    "按安装目录估算，可能包含用户数据。请通过应用设置或系统卸载管理。",
+                    t,
+                ));
+            for (id, name) in locations
+                .installed
+                .iter()
+                .take(self.insights.installed_limit)
+            {
+                let id = *id;
+                let path = tree.path_of(id).display().to_string();
+                pane = pane.child(
+                    card(t)
+                        .child(
+                            row()
+                                .flex_nowrap()
+                                .child(heading(name.clone(), t).truncate().flex_1())
+                                .child(label(format_bytes(vals.size[id as usize]), t)),
+                        )
+                        .child(
+                            btn(
+                                format!("installed-{id}"),
+                                path.clone(),
+                                t,
+                                cx,
+                                move |a, _| a.locate_node(id),
+                            )
+                            .text_ellipsis_middle()
+                            .text_color(t.accent)
+                            .tooltip(tooltip(path, t)),
+                        ),
+                );
+            }
+            if locations.installed.len() > self.insights.installed_limit {
+                pane = pane.child(btn(
+                    "more-installs",
+                    "显示更多安装位置",
+                    t,
+                    cx,
+                    |a, _| a.insights.installed_limit += 20,
+                ));
+            }
+        }
+        pane.child(note("软件总占用不等于可清理容量。", t))
+            .child(btn("plan-apps", "按容量规划 →", t, cx, |a, _| {
+                a.center(CleanupPage::Plan)
+            }))
+            .into_any_element()
     }
 
     pub(super) fn plan_view(&self, t: AppleTheme, cx: &mut Context<Self>) -> Div {

@@ -318,6 +318,7 @@ pub(super) fn prepare(
 pub(super) fn remap(answer: &mut AiAnalysisResult, paths: &BTreeMap<String, String>) {
     answer.suggestions.retain_mut(|s| {
         let Some(path) = paths.get(&s.path) else {
+            answer.unmatched += 1;
             return false;
         };
         s.path = path.clone();
@@ -414,6 +415,8 @@ mod tests {
             json!({"suggestions":[{"path":data[0]["path"]},{"path":"D:\\Other\\CrashDumps"}]})
         );
         let mut result = AiAnalysisResult {
+            unmatched: 0,
+            suggestion_status: space_ai::client::SuggestionStatus::Provided,
             summary_markdown: String::new(),
             usage: Default::default(),
             suggestions: space_ai::client::parse_and_sanitize_suggestions(&raw).0,
@@ -421,6 +424,7 @@ mod tests {
         };
         remap(&mut result, &paths);
         assert_eq!(result.suggestions.len(), 1);
+        assert_eq!(result.unmatched, 1);
         assert_eq!(result.suggestions[0].path, r"D:\Private\CrashDumps");
     }
 }
