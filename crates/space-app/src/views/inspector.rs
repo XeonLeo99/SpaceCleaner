@@ -18,6 +18,7 @@ pub(super) fn age(time: i64) -> String {
 impl SpaceCleanerApp {
     pub(crate) fn render_inspector(&self, t: AppleTheme, cx: &mut Context<Self>) -> AnyElement {
         let state = &self.assistant;
+        let local = self.insights.dialogue.open;
         let mut panel = column()
             .flex_none()
             .w(px(self.inspector_width))
@@ -26,26 +27,42 @@ impl SpaceCleanerApp {
             .bg(t.sidebar_bg);
         let title = if self.ai_progress.is_some() {
             "✦ 分析中"
+        } else if self.inspector_width < 290. && self.analysis_target.is_some() {
+            "✦ AI"
         } else {
             "✦ AI 助手"
         };
         let mut tabs = row().flex_nowrap().p(px(t.spacing + 3.)).gap(px(3.)).child(
             btn("assistant-tab", title, t, cx, |a, _| {
+                a.insights.dialogue.open = false;
                 a.assistant.history_open = false;
                 a.show_result = a.analysis_target.is_some();
             })
             .when(
-                !state.history_open && (self.show_result || self.analysis_target.is_none()),
+                !local
+                    && !state.history_open
+                    && (self.show_result || self.analysis_target.is_none()),
                 |el| el.bg(t.card_bg).text_color(t.accent),
             ),
         );
+        if self.ai_progress.is_none() {
+            tabs = tabs.child(
+                btn("local-tab", "规划", t, cx, |a, _| a.show_local_plan())
+                    .px(px(4.))
+                    .when(local && !state.history_open, |b| {
+                        b.bg(t.card_bg).text_color(t.accent)
+                    }),
+            );
+        }
         if self.analysis_target.is_some() {
             tabs = tabs.child(
                 btn("details", "选中项", t, cx, |a, _| {
+                    a.insights.dialogue.open = false;
                     a.assistant.history_open = false;
                     a.show_result = false;
                 })
-                .when(!self.show_result && !state.history_open, |el| {
+                .px(px(4.))
+                .when(!local && !self.show_result && !state.history_open, |el| {
                     el.bg(t.card_bg).text_color(t.accent)
                 }),
             );
@@ -62,6 +79,8 @@ impl SpaceCleanerApp {
         let pinned = self.show_result && self.analysis_target.is_some();
         let mut pane = scroll(if state.history_open {
             "report-log".into()
+        } else if local {
+            format!("dialogue-{}", self.insights.dialogue.revision)
         } else if pinned {
             format!("analysis-{}", self.analysis_id)
         } else {
@@ -113,6 +132,8 @@ impl SpaceCleanerApp {
                         .child(label(format!("{} · {}", age(r.time), r.meta), t)),
                 );
             }
+        } else if local && self.active_scan.is_none() {
+            pane = pane.child(self.dialogue_view(t, cx));
         } else if pinned {
             pane = pane.child(self.report_view(t, cx));
         } else if let Some(scan) = &self.active_scan {
@@ -140,7 +161,7 @@ impl SpaceCleanerApp {
         let can_ask = !state.history_open
             && self.ai_progress.is_none()
             && self.active_scan.is_none()
-            && self.tree.is_some()
+            && (self.tree.is_some() || local)
             && (!pinned
                 || self
                     .analysis_target
@@ -158,20 +179,48 @@ impl SpaceCleanerApp {
                     .gap(px(3.))
                     .child(self.field(
                         ActiveField::Question,
-                        if pinned {
+                        if local && self.insights.plan.is_none() {
+                            "帮我腾出 10 GB…"
+                        } else if local {
+                            "改成 5 GB，保留最近 7 天…"
+                        } else if pinned {
                             "追问此报告…"
                         } else {
-                            "问选中项…"
+                            "提问或说：腾出 10 GB…"
                         },
                         t,
                         cx,
                     ))
-                    .child(btn("preview", "预览", t, cx, |a, _| a.ask(true)))
+                    .when(!local, |r| {
+                        r.child(btn("preview", "预览", t, cx, |a, _| a.ask(true)))
+                    })
                     .child(
-                        primary(btn("send", "↑", t, cx, |a, _| a.ask(false)), t)
-                            .tooltip(tooltip("发送 · Enter".into(), t)),
+                        primary(
+                            btn(
+                                "send",
+                                if local { "提交" } else { "↑" },
+                                t,
+                                cx,
+                                |a, _| a.ask(false),
+                            ),
+                            t,
+                        )
+                        .tooltip(tooltip(
+                            if local {
+                                "本地重算 · Enter"
+                            } else {
+                                "发送 · Enter"
+                            }
+                            .into(),
+                            t,
+                        )),
                     ),
             );
+        }
+        if local && !state.history_open {
+            return panel
+                .child(footer.child(note("本地规划 · 不发送给模型 · Enter 更新", t)))
+                .into_any_element();
         }
         let p = &self.persisted.provider;
         footer = footer.child(
@@ -329,10 +378,7 @@ impl SpaceCleanerApp {
             );
             let mut options = row()
                 .child(
-                    btn("plan", "离线规划", t, cx, |a, _| {
-                        a.center(CleanupPage::Plan)
-                    })
-                    .text_color(t.accent),
+                    btn("plan", "对话规划", t, cx, |a, _| a.show_local_plan()).text_color(t.accent),
                 )
                 .child(btn("usage", "软件占用", t, cx, |a, _| {
                     a.tab = MainTab::Software
@@ -487,7 +533,7 @@ impl SpaceCleanerApp {
         body
     }
 
-    fn suggestion_row(
+    pub(super) fn suggestion_row(
         &self,
         idx: usize,
         quick: bool,

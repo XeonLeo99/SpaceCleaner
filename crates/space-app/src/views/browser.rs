@@ -180,7 +180,7 @@ impl SpaceCleanerApp {
                 .p(px(18.))
                 .child(heading("磁盘概览", theme).text_lg())
                 .child(note(
-                    "扫描后可按软件查看占用、离线规划清理，或让 AI 解释增长原因。",
+                    "扫描后查看增长趋势，或直接告诉助手：帮我腾出 10 GB，保留开发环境。",
                     theme,
                 ));
             if !self.interrupted.is_empty() {
@@ -223,6 +223,8 @@ impl SpaceCleanerApp {
                             },
                             theme,
                         ))
+                        .child(self.drive_trend(d.letter, d.used, theme))
+                        .child(self.alert_view(d.letter, d.avail, theme, cx))
                         .child(
                             row()
                                 .child(btn(
@@ -252,14 +254,11 @@ impl SpaceCleanerApp {
                 cx,
                 |a, cx| a.choose_folder(cx),
             ));
-            if let Some(last) = self.cleanup_history.first() {
+            if self.impact.last.is_some() {
+                home = home.child(self.impact_summary(theme));
                 home = home.child(btn(
                     "last-clean",
-                    format!(
-                        "上次清理 · {} · 净释放 {} →",
-                        super::inspector::age(last.time),
-                        format_bytes(last.total_freed_bytes)
-                    ),
+                    "查看清理记录与分盘统计 →",
                     theme,
                     cx,
                     |a, _| a.center(CleanupPage::History),
@@ -472,7 +471,25 @@ impl SpaceCleanerApp {
         .into_any_element()
     }
     fn changes_view(&self, t: AppleTheme, cx: &mut Context<Self>) -> AnyElement {
-        let mut pane = scroll("changes").child(heading("与最近可比扫描相比 · 按目录增长量排序", t));
+        let (baseline, excluded, changes) = self.period_data();
+        let mut pane = scroll(format!(
+            "changes-{}-{}",
+            self.trends.days, self.trends.software
+        ))
+        .child(self.trend_view(t, cx));
+        if self.trends.software {
+            return pane
+                .child(self.software_changes_view(t, cx))
+                .into_any_element();
+        }
+        if self.trends.loading {
+            return pane.child(note("正在比对目录快照…", t)).into_any_element();
+        }
+        if let Some(e) = &self.trends.period_error {
+            return pane
+                .child(note(format!("无法读取基准：{e}"), t).text_color(t.warning))
+                .into_any_element();
+        }
         if let Some(tree) = &self.tree
             && tree.nodes[tree.root as usize].flags
                 & (space_core::scan::F_INCOMPLETE | space_core::model::F_DENIED)
@@ -488,22 +505,19 @@ impl SpaceCleanerApp {
                 )
                 .into_any_element();
         }
-        if self.comparison_exclusions > 0 {
+        if excluded > 0 {
             pane = pane.child(
                 note(
-                    format!(
-                        "已排除 {} 个读取不完整的范围及受影响的汇总。",
-                        self.comparison_exclusions
-                    ),
+                    format!("已排除 {} 个读取不完整的范围及受影响的汇总。", excluded),
                     t,
                 )
                 .text_color(t.warning),
             );
         }
-        if let Some(previous) = self.prev_snapshot_time {
+        if let Some(previous) = baseline {
             // Only top-level folders: summing parent and child deltas double counts growth.
             let (mut gain, mut loss) = (0u64, 0u64);
-            for change in self.changes.iter().filter(|ch| !ch.rel_path.contains('/')) {
+            for change in changes.iter().filter(|ch| !ch.rel_path.contains('/')) {
                 if change.delta_bytes > 0 {
                     gain += change.delta_bytes as u64;
                 } else {
@@ -520,7 +534,7 @@ impl SpaceCleanerApp {
                 ),
                 t,
             ));
-            if self.changes.iter().any(|c| c.delta_bytes > 0) {
+            if changes.iter().any(|c| c.delta_bytes > 0) {
                 pane = pane.child(
                     row()
                         .child(primary(
@@ -536,9 +550,9 @@ impl SpaceCleanerApp {
                 );
             }
         }
-        if self.changes.is_empty() {
+        if changes.is_empty() {
             pane = pane.child(note(
-                if self.prev_snapshot_time.is_none() {
+                if baseline.is_none() {
                     "暂无可比较的基准。按 F5 以相同权限重新扫描此范围即可比较。"
                 } else {
                     "暂无明显变化"
@@ -546,7 +560,7 @@ impl SpaceCleanerApp {
                 t,
             ));
         }
-        for ch in self.changes.iter().take(self.changes_limit) {
+        for ch in changes.iter().take(self.changes_limit) {
             let delta = format!(
                 "{}{}",
                 if ch.delta_bytes > 0 { "+" } else { "−" },
@@ -569,7 +583,7 @@ impl SpaceCleanerApp {
                 pane = pane.child(note(format!("已移除 · {} · {delta}", ch.rel_path), t));
             }
         }
-        pane.when(self.changes.len() > self.changes_limit, |el| {
+        pane.when(changes.len() > self.changes_limit, |el| {
             el.child(btn("more-changes", "显示更多", t, cx, |a, _| {
                 a.changes_limit += 40
             }))

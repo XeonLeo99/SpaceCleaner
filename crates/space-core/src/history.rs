@@ -5,17 +5,18 @@ use crate::model::{F_DENIED, Tree, Values};
 use crate::scan::F_INCOMPLETE;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use xxhash_rust::xxh3::xxh3_64;
 
 const LEGACY_MAGIC: &[u8; 6] = b"SCHIS1";
 const MAGIC: &[u8; 6] = b"SCHIS2";
-const KEEP_LIMIT: usize = 10;
 const MIN_STORED_SIZE: u64 = 1 << 20; // 1 MiB
 const ALWAYS_DEPTH: usize = 2;
 const NOISE_THRESHOLD: i64 = 64 * 1024; // 64 KiB
+
+mod storage;
+pub use storage::{list_snapshots, load_snapshot, period_baseline, save_snapshot};
 
 #[derive(Clone, Debug)]
 pub struct HistoryEntry {
@@ -31,6 +32,12 @@ pub struct HistorySnapshot {
     /// Unreliable subtrees, relative to the scan root, with `/` separators.
     /// An empty path means the entire scan is unusable for comparison.
     pub incomplete: Vec<String>,
+}
+
+impl HistorySnapshot {
+    fn readable_root(&self) -> bool {
+        self.sizes.contains_key("") && !self.incomplete.iter().any(String::is_empty)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -145,7 +152,7 @@ impl Exclusions {
     fn for_comparison(tree: &Tree, previous: &HistorySnapshot) -> Self {
         // A change of privilege can change both visibility and the scanner
         // (MFT vs directory enumeration), even without explicit read errors.
-        if previous.elevated != is_elevated() || !previous.sizes.contains_key("") {
+        if previous.elevated != is_elevated() || !previous.readable_root() {
             return Self {
                 roots: HashSet::from([String::new()]),
                 ancestors: HashSet::new(),
@@ -183,57 +190,6 @@ pub fn comparison_exclusions(tree: &Tree, previous: &HistorySnapshot) -> usize {
     Exclusions::for_comparison(tree, previous).roots.len()
 }
 
-pub fn save_snapshot(root: &Path, snap: &HistorySnapshot) -> io::Result<PathBuf> {
-    let dir = history_dir();
-    fs::create_dir_all(&dir)?;
-    let key = root_key(root);
-    let final_path = dir.join(format!("{key}-{}.bin", snap.time));
-    let tmp_path = dir.join(format!("{key}-{}.tmp", snap.time));
-
-    let mut buf = Vec::with_capacity(snap.sizes.len() * 40 + 64);
-    write_snapshot(&mut buf, root, snap)?;
-    fs::write(&tmp_path, &buf)?;
-    let _ = fs::remove_file(&final_path);
-    fs::rename(&tmp_path, &final_path)?;
-
-    // Prune older snapshots beyond KEEP_LIMIT.
-    let mut entries = list_snapshots(root);
-    if entries.len() > KEEP_LIMIT {
-        for old in entries.drain(KEEP_LIMIT..) {
-            let _ = fs::remove_file(old.file);
-        }
-    }
-    Ok(final_path)
-}
-
-pub fn list_snapshots(root: &Path) -> Vec<HistoryEntry> {
-    let prefix = format!("{}-", root_key(root));
-    let mut list: Vec<HistoryEntry> = fs::read_dir(history_dir())
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let ts: i64 = name
-                .strip_prefix(&prefix)?
-                .strip_suffix(".bin")?
-                .parse()
-                .ok()?;
-            Some(HistoryEntry {
-                file: e.path(),
-                time: ts,
-            })
-        })
-        .collect();
-    list.sort_by_key(|e| std::cmp::Reverse(e.time));
-    list
-}
-
-pub fn load_snapshot(file: &Path) -> io::Result<HistorySnapshot> {
-    let data = fs::read(file)?;
-    read_snapshot(&data)
-}
-
 fn write_snapshot(w: &mut impl Write, root: &Path, s: &HistorySnapshot) -> io::Result<()> {
     w.write_all(MAGIC)?;
     w.write_all(&s.time.to_le_bytes())?;
@@ -257,7 +213,7 @@ fn write_snapshot(w: &mut impl Write, root: &Path, s: &HistorySnapshot) -> io::R
     Ok(())
 }
 
-fn read_snapshot(mut data: &[u8]) -> io::Result<HistorySnapshot> {
+fn read_snapshot(mut data: &[u8], root: Option<&Path>) -> io::Result<HistorySnapshot> {
     fn take<const N: usize>(r: &mut &[u8]) -> io::Result<[u8; N]> {
         let mut b = [0u8; N];
         r.read_exact(&mut b)?;
@@ -284,7 +240,10 @@ fn read_snapshot(mut data: &[u8]) -> io::Result<HistorySnapshot> {
         1 => true,
         _ => return Err(bad()),
     };
-    let _root = path(&mut data)?;
+    let stored_root = path(&mut data)?;
+    if root.is_some_and(|r| r.to_string_lossy().to_lowercase() != stored_root.to_lowercase()) {
+        return Err(bad());
+    }
     let count = u32::from_le_bytes(take(&mut data)?) as usize;
     let mut sizes = HashMap::with_capacity(count.min(data.len() / 12));
     for _ in 0..count {
@@ -436,19 +395,19 @@ mod tests {
         };
         let mut buf = Vec::new();
         write_snapshot(&mut buf, Path::new(r"C:\"), &snap).unwrap();
-        let restored = read_snapshot(&buf).unwrap();
+        let restored = read_snapshot(&buf, None).unwrap();
         assert_eq!(restored.time, snap.time);
         assert!(restored.elevated);
         assert_eq!(restored.sizes, snap.sizes);
         assert_eq!(restored.incomplete, snap.incomplete);
-        assert!(read_snapshot(&buf[..buf.len() - 1]).is_err());
+        assert!(read_snapshot(&buf[..buf.len() - 1], None).is_err());
     }
 
     #[test]
     fn legacy_snapshot_has_no_exclusions() {
         let bytes =
             b"SCHIS1\x01\0\0\0\0\0\0\0\x00\x03\0\0\0C:\\\x01\0\0\0\0\0\0\0\x2a\0\0\0\0\0\0\0";
-        let old = read_snapshot(bytes).unwrap();
+        let old = read_snapshot(bytes, None).unwrap();
         assert_eq!(old.sizes[""], 42);
         assert!(old.incomplete.is_empty());
     }

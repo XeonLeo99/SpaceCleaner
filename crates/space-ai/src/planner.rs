@@ -1,6 +1,7 @@
 //! Pure planning over scan results. No filesystem lookups, commands or wall clock.
 
 use crate::cleaner::{CleanupActionKind, OfficialCmd};
+use crate::knowledge;
 use crate::rules::{RiskTier, check_hard_redline};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
@@ -43,6 +44,8 @@ pub struct Constraints {
     pub keep_software: Vec<String>,
     pub keep_days: u32,
     pub keep_development: bool,
+    /// Include enclosing candidates from `knowledge::model_nodes` in `excluded`.
+    pub keep_models: bool,
     /// Unix seconds, like `Candidate::modified`.
     pub now: i64,
 }
@@ -124,7 +127,8 @@ fn development(item: &Candidate, path: &Path) -> bool {
         "unreal engine",
         "开发",
     ];
-    software == "go"
+    knowledge::development_tool(&software, path)
+        || software == "go"
         || TOOLS.iter().any(|name| software.contains(name))
         || path.iter().any(|part| {
             let name = part.to_str().unwrap_or_default().trim_start_matches('.');
@@ -159,6 +163,7 @@ fn eligible(item: &Candidate, path: &Path, options: &Constraints) -> bool {
             .iter()
             .any(|s| !s.trim().is_empty() && s.trim().eq_ignore_ascii_case(item.software.trim()))
         && !(options.keep_development && development(item, path))
+        && !(options.keep_models && knowledge::model_target(path, &item.software))
 }
 
 /// Excluding a child must also prevent cleaning its whole parent directory.
@@ -195,18 +200,36 @@ fn priority(item: &Candidate) -> (usize, u8, Reverse<u64>, usize) {
 /// With a net target, exhaust direct savings before suggesting deferred actions.
 /// Within each group prefer lower risk, fewer side effects and larger savings.
 pub fn plan(candidates: &[Candidate], options: &Constraints) -> Plan {
+    alternative(candidates, options, &[])
+}
+
+/// Use the same constraints and ranking, but avoid repeating any previous
+/// cleanup scope (including ancestors and descendants) or official command.
+/// `previous` holds Candidate indices, not offsets into this slice.
+pub fn alternative(candidates: &[Candidate], options: &Constraints, previous: &[usize]) -> Plan {
+    let previous: BTreeSet<_> = previous.iter().copied().collect();
     let mut blocked: BTreeSet<_> = options
         .excluded
         .iter()
         .filter(|p| !p.as_os_str().is_empty())
         .map(|p| key(p))
         .collect();
+    // A command acts on one configured cache even if the scan found several.
+    let mut commands = Vec::new();
     let mut ranked = Vec::new();
     for item in candidates {
         let path = key(&item.path);
-        if eligible(item, &path, options) {
+        if previous.contains(&item.index) {
+            if let CleanupActionKind::Official(cmd) = item.action
+                && !commands.contains(&cmd)
+            {
+                commands.push(cmd);
+            }
+        } else if eligible(item, &path, options) {
             ranked.push((item, path));
-        } else if !path.as_os_str().is_empty() {
+            continue;
+        }
+        if !path.as_os_str().is_empty() {
             // A protected candidate may be nested inside another candidate.
             blocked.insert(path);
         }
@@ -231,6 +254,12 @@ pub fn plan(candidates: &[Candidate], options: &Constraints) -> Plan {
         }
         if overlaps(&selected, &path) {
             continue;
+        }
+        if let CleanupActionKind::Official(cmd) = item.action {
+            if commands.contains(&cmd) {
+                continue;
+            }
+            commands.push(cmd);
         }
         selected.insert(path);
         result.indices.push(item.index);
@@ -435,6 +464,99 @@ mod tests {
         let result = plan(&items, &options);
         assert_eq!(result.indices, [2]);
         assert_eq!(result.excluded_count, 6);
+    }
+
+    #[test]
+    fn model_retention_covers_products_weights_and_nested_cache_candidates() {
+        let options = Constraints {
+            keep_models: true,
+            excluded: vec!["D:/opaque-cache".into()], // model_nodes hit outside candidates
+            ..Constraints::default()
+        };
+        for path in [
+            "C:/Temp/download/llama.GGUF",
+            "C:/cache/part.Safetensors",
+            "C:/cache/pytorch_model-00001-of-00002.bin",
+            "C:/cache/net.onnx",
+            "C:/cache/net.pth",
+            "C:/cache/net.pt",
+            "C:/cache/net.ckpt",
+            "C:/cache/AI-Models/data",
+            "C:/cache/Weights/001",
+            "C:/cache/模型权重/001",
+            "C:/cache/.ollama/blobs",
+            "C:/cache/.lmstudio/blobs",
+            "C:/cache/HuggingFace/hub",
+            "C:/cache/OptGuideOnDeviceModel/1.0",
+        ] {
+            let candidate = item(0, path, 1, Tier0Safe, RecycleBin);
+            assert!(!allows(&candidate, &options), "{path}");
+            assert!(allows(&candidate, &Constraints::default()), "{path}");
+        }
+        let mut items = [
+            "C:/Temp",
+            "C:/Temp/model.gguf",
+            "C:/Temp/data.bin",
+            "D:/Temp",
+            "D:/opaque-cache/new",
+            "D:/redirected",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, path)| item(i, path, 1, Tier0Safe, RecycleBin))
+        .collect::<Vec<_>>();
+        items[5].software = "Hugging Face".into();
+        assert_eq!(plan(&items, &options).indices, [2, 3]);
+    }
+
+    #[test]
+    fn alternative_respects_previous_scopes_nested_preferences_and_risk_ceiling() {
+        let mut items = [
+            item(40, "C:/Cache", 500, Tier0Safe, RecycleContents),
+            item(15, "c:/CACHE/part", 300, Tier0Safe, RecycleBin),
+            item(23, "C:/App", 200, Tier0Safe, RecycleContents),
+            item(62, "C:/App/keep", 100, Tier0Safe, RecycleContents),
+            item(81, "C:/App/keep/data", 80, Tier0Safe, RecycleBin),
+            item(54, "C:/App/other", 30, Tier0Safe, RecycleBin),
+            item(64, "C:/large", 700, Tier1Caution, BackupAndClean),
+            item(
+                11,
+                "C:/Users/A/AppData/Roaming/Code/GPUCache",
+                200,
+                Tier0Safe,
+                RecycleContents,
+            ),
+        ];
+        items[3].software = "Browser".into();
+        let options = Constraints {
+            goal: 100,
+            keep_software: vec!["browser".into()],
+            keep_development: true,
+            ..Constraints::default()
+        };
+        let first = plan(&items, &options);
+        assert_eq!(first.indices, [40]);
+        let next = alternative(&items, &options, &first.indices);
+        assert_eq!(next.indices, [54]);
+        assert_eq!((next.recyclable, next.shortfall), (30, 100));
+        let empty = alternative(&items, &options, &[15, 54]);
+        assert!(empty.indices.is_empty());
+        assert_eq!(empty.shortfall, 100);
+    }
+
+    #[test]
+    fn a_configured_cache_command_counts_once_even_across_profiles() {
+        let items = [
+            item(9, "C:/a/npm-cache", 40, Tier0Safe, Official(NpmCacheClean)),
+            item(7, "C:/b/npm-cache", 60, Tier0Safe, Official(NpmCacheClean)),
+            item(4, "C:/pip/cache", 20, Tier0Safe, Official(PipCachePurge)),
+        ];
+        let result = preview(&items);
+        assert_eq!(result.indices, [7, 4]);
+        assert_eq!(result.immediate, 80);
+        let other = alternative(&items, &Constraints::default(), &[7]);
+        assert_eq!(other.indices, [4]);
+        assert_eq!(other.immediate, 20);
     }
 
     #[test]

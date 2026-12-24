@@ -189,13 +189,8 @@ impl SpaceCleanerApp {
                 "点击扫描".to_owned()
             };
             let ratio = d.used as f32 / d.total.max(1) as f32;
-            let color = if ratio > 0.88 {
-                t.danger
-            } else if ratio > 0.72 {
-                t.warning
-            } else {
-                t.accent
-            };
+            let low = self.space_low(d.letter, d.avail);
+            let color = if low { t.danger } else { t.accent };
             let name = if d.label.is_empty() {
                 "本地磁盘"
             } else {
@@ -237,25 +232,36 @@ impl SpaceCleanerApp {
                 card(t)
                     .gap(px(t.spacing))
                     .p(px(t.spacing + 2.))
-                    .border_color(if current { t.accent } else { t.border })
-                    .id(SharedString::from(format!("drive-{i}")))
-                    .cursor_pointer()
-                    .tooltip(tooltip(
-                        format!(
-                            "{name} ({}:) · {} · 共 {}\n{state}",
-                            d.letter,
-                            d.fs_name,
-                            format_bytes(d.total)
-                        ),
-                        t,
-                    ))
-                    .on_click(cx.listener(move |a, _, _, cx| {
-                        a.open_scope(root.clone(), false);
-                        cx.notify();
-                    }))
-                    .child(title)
-                    .child(meter(ratio, color, t))
-                    .child(usage),
+                    .border_color(if current {
+                        t.accent
+                    } else if low {
+                        t.danger
+                    } else {
+                        t.border
+                    })
+                    .child(
+                        column()
+                            .gap(px(t.spacing))
+                            .id(SharedString::from(format!("drive-{i}")))
+                            .cursor_pointer()
+                            .tooltip(tooltip(
+                                format!(
+                                    "{name} ({}:) · {} · 共 {}\n{state}",
+                                    d.letter,
+                                    d.fs_name,
+                                    format_bytes(d.total)
+                                ),
+                                t,
+                            ))
+                            .on_click(cx.listener(move |a, _, _, cx| {
+                                a.open_scope(root.clone(), false);
+                                cx.notify();
+                            }))
+                            .child(title)
+                            .child(meter(ratio, color, t))
+                            .child(usage),
+                    )
+                    .child(self.alert_control(d.letter, d.avail, true, t, cx)),
             );
         }
         pane = pane.child(heading("快捷位置", t));

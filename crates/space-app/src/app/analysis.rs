@@ -34,10 +34,10 @@ impl SpaceCleanerApp {
     }
     pub(super) fn handle_async_ai_msg(&mut self, msg: AsyncAiMsg, cx: &mut Context<Self>) {
         match msg {
-            AsyncAiMsg::Software(epoch, inventory) => {
-                if self.insights.epoch == epoch {
-                    self.insights.inventory = Some(inventory);
-                }
+            AsyncAiMsg::Timeline(tree, result) => self.update_timeline(tree, result),
+            AsyncAiMsg::Period(epoch, result) => self.finish_period(epoch, result),
+            AsyncAiMsg::DriveHistory(letter, rows) => {
+                self.trends.home.entry(letter).or_insert(rows);
             }
             AsyncAiMsg::CleanupRejected(err) => {
                 self.cleanup_busy = false;
@@ -114,6 +114,7 @@ impl SpaceCleanerApp {
                 self.set_notice(result.unwrap_or_else(|e| format!("备份操作失败：{e}")));
             }
             AsyncAiMsg::CleanupDone(report, drives, backups) => {
+                let impact = self.impact.record(&report, &drives);
                 let mut ok = 0;
                 for outcome in &report.outcomes {
                     if outcome.ok {
@@ -121,18 +122,22 @@ impl SpaceCleanerApp {
                         self.cleanup_items.retain(|i| i.path != outcome.path);
                     }
                 }
-                let msg = format!(
-                    "完成 {ok}/{} 项 · 实测释放 {}",
-                    report.outcomes.len(),
-                    format_bytes(report.total_freed_bytes)
-                );
+                let measurement = match Self::measured_net(&report) {
+                    Some(n) => format!(
+                        "可用空间 {}{}",
+                        if n >= 0 { "+" } else { "−" },
+                        format_bytes(n.unsigned_abs().min(u64::MAX as u128) as u64)
+                    ),
+                    None => "未测得可用空间变化".into(),
+                };
+                let msg = format!("完成 {ok}/{} 项 · {measurement}", report.outcomes.len());
                 self.cleanup_history.insert(0, report);
                 self.cleanup_history.truncate(20);
                 let save = write_private("cleanup.dat", &self.cleanup_history);
                 self.center(CleanupPage::History);
                 self.after_cleanup(drives, backups);
                 self.set_notice(msg);
-                if let Err(e) = save {
+                if let Err(e) = save.and(impact) {
                     self.set_notice(format!("清理记录保存失败：{e}"));
                 }
             }

@@ -1,10 +1,13 @@
 mod browser;
 mod chrome;
 mod cleanup;
+mod dialogue;
 mod explorer;
+mod impact;
 mod insights;
 mod inspector;
 mod settings;
+mod trends;
 use crate::app::{
     ActiveField, CleanupPage, Confirmation, ContextMenuState, DUP_MIN_PRESETS, DetailPreset,
     MainTab, SpaceCleanerApp, SplitterKind,

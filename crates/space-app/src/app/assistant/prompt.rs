@@ -266,8 +266,16 @@ pub(super) fn prepare(
     if report.partial {
         data["覆盖"] = json!("扫描或对比不完整，不能推断缺失范围");
     }
-    if focus == Focus::Growth && changes.is_empty() {
-        data["对比"] = json!("无可核实的增长记录");
+    if focus == Focus::Growth {
+        if let Some(seconds) = report.growth_span {
+            data["实际间隔秒"] = json!(seconds);
+        }
+        if data["项目"]
+            .as_array()
+            .is_none_or(|rows| rows.iter().all(|row| row.get("变化B").is_none()))
+        {
+            data["对比"] = json!("无可核实的增长记录");
+        }
     }
     if report.allowed.is_some() && focus != Focus::Plan {
         data["限制"] = json!("仅推荐列出的候选，其他项目只解释");

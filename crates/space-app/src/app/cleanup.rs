@@ -355,6 +355,10 @@ impl SpaceCleanerApp {
             self.set_notice("该路径被保护或已忽略");
             return;
         }
+        if adding && !self.retention_allows(idx) {
+            self.set_notice("已按保留条件排除。如需调整，请打开「规划」。");
+            return;
+        }
         if adding
             && self
                 .cleanup_items
@@ -443,6 +447,12 @@ impl SpaceCleanerApp {
             return;
         }
         let Some(tree) = &self.tree else { return };
+        if self.cleanup_items.iter().enumerate().any(|(idx, item)| {
+            quick.map_or(item.selected, |i| i == idx) && !self.retention_allows(idx)
+        }) {
+            self.set_notice("选项与当前保留条件冲突，请移除对应项目或重新规划。");
+            return;
+        }
         let jobs: Vec<_> = self
             .cleanup_items
             .iter()
@@ -558,6 +568,7 @@ impl SpaceCleanerApp {
             }
             Confirmation::Command(cmd) => {
                 if !self.persisted.prefs.protected.is_empty()
+                    || self.has_retention()
                     || !self.persisted.prefs.ignored.is_empty()
                     || !self.duplicate_guards.is_empty()
                 {
@@ -584,6 +595,11 @@ impl SpaceCleanerApp {
                 }
                 for job in &jobs {
                     if self.blocked(&job.path)
+                        || !self
+                            .cleanup_items
+                            .iter()
+                            .position(|i| Path::new(&i.path) == job.path)
+                            .is_some_and(|idx| self.retention_allows(idx))
                         || !tree
                             .find_node_by_path(&job.path)
                             .and_then(|id| candidate(tree, vals, id, true))

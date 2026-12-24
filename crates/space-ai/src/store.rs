@@ -22,6 +22,8 @@ pub enum Density {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
+    pub drive_alerts: BTreeMap<String, u64>,
+    pub planning: Option<PlanningDefaults>,
     pub density: Density,
     pub dark: bool,
     pub share_paths: bool,
@@ -30,6 +32,18 @@ pub struct Preferences {
     pub ignored: Vec<PathBuf>,
     pub budgets: BTreeMap<String, (f64, f64)>,
     pub tariffs: BTreeMap<String, crate::provider::ModelPricing>,
+}
+
+/// Only user-approved structured defaults, never the question or a list of files.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlanningDefaults {
+    pub goal: String,
+    pub strategy: usize,
+    pub keep_days: u32,
+    pub keep_development: bool,
+    pub keep_models: bool,
+    pub keep_software: Vec<String>,
 }
 
 pub fn account(p: &ProviderConfig) -> String {

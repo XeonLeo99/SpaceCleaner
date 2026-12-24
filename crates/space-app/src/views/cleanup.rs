@@ -1,3 +1,4 @@
+use super::impact::{net_label, signed_bytes};
 use super::*;
 
 pub(super) fn action_label(action: CleanupActionKind) -> &'static str {
@@ -87,11 +88,44 @@ impl SpaceCleanerApp {
                             ),
                     );
                 }
-                if self.cleanup_history.is_empty() {
-                    pane = pane.child(note("暂无清理记录。", t));
+                pane = pane.child(self.impact_summary(t));
+                if !self.impact.drives.is_empty() {
+                    pane = pane.child(self.drive_impact(t));
                 }
-                for report in &self.cleanup_history {
+                if !self.cleanup_history.is_empty() {
+                    pane = pane.child(heading("清理明细 · 最近 20 次", t));
+                }
+                for (idx, report) in self.cleanup_history.iter().enumerate() {
                     let ok = report.outcomes.iter().filter(|o| o.ok).count();
+                    let count = report.outcomes.len();
+                    let open = self.impact.expanded_batch == Some(idx);
+                    let mut summary = card(t).child(
+                        row()
+                            .child(note(super::inspector::age(report.time), t))
+                            .child(heading(net_label(Self::measured_net(report)), t))
+                            .child(
+                                note(format!("成功 {ok}/{count} 项"), t)
+                                    .when(ok < count, |el| el.text_color(t.danger)),
+                            )
+                            .child(btn(
+                                format!("cleanup-report-{idx}"),
+                                if open { "收起 ▴" } else { "明细 ▾" },
+                                t,
+                                cx,
+                                move |a, _| a.impact.expanded_batch = (!open).then_some(idx),
+                            )),
+                    );
+                    if !open {
+                        pane = pane.child(summary);
+                        continue;
+                    }
+                    if !report.drive_deltas.is_empty() {
+                        summary = summary.child(row().children(report.drive_deltas.iter().map(
+                            |&(letter, delta)| {
+                                note(format!("{letter}: {}", signed_bytes(delta.into())), t)
+                            },
+                        )));
+                    }
                     let recycled = report
                         .outcomes
                         .iter()
@@ -101,41 +135,16 @@ impl SpaceCleanerApp {
                                 CleanupActionKind::RecycleBin | CleanupActionKind::RecycleContents
                             )
                         })
-                        .map(|o| o.estimated_bytes)
-                        .sum();
-                    let mut summary = card(t)
-                        .child(heading(
-                            format!(
-                                "成功 {ok}/{} 项 · 实测释放 {}",
-                                report.outcomes.len(),
-                                format_bytes(report.total_freed_bytes)
-                            ),
-                            t,
-                        ))
-                        .child(note(
+                        .fold(0_u64, |sum, o| sum.saturating_add(o.estimated_bytes));
+                    if recycled > 0 {
+                        summary = summary.child(note(
                             format!(
                                 "移入回收站约 {} · 不一定立即释放空间",
                                 format_bytes(recycled)
                             ),
                             t,
                         ));
-                    summary = summary.child(note(
-                        format!(
-                            "{} · {}",
-                            super::inspector::age(report.time),
-                            report
-                                .drive_deltas
-                                .iter()
-                                .map(|(l, d)| format!(
-                                    "{l}: {}{}",
-                                    if *d >= 0 { "+" } else { "−" },
-                                    format_bytes(d.unsigned_abs())
-                                ))
-                                .collect::<Vec<_>>()
-                                .join("  ")
-                        ),
-                        t,
-                    ));
+                    }
                     if let Some(id) = &report.backup_id {
                         summary = summary.child(note(format!("已备份 · {id}"), t));
                     }
@@ -417,6 +426,7 @@ impl SpaceCleanerApp {
                     && !locked
                     && !self.low_only
                     && self.persisted.prefs.protected.is_empty()
+                    && !self.has_retention()
                     && self.persisted.prefs.ignored.is_empty()
                     && self.duplicate_guards.is_empty()
                 {

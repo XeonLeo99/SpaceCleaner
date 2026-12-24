@@ -248,6 +248,8 @@ impl SpaceCleanerApp {
                 self.show_filters = false;
             } else if self.assistant.history_open {
                 self.assistant.history_open = false;
+            } else if self.insights.dialogue.open {
+                self.insights.dialogue.open = false;
             } else if !self.explorer.multi.is_empty() {
                 self.explorer.multi.clear();
             } else {

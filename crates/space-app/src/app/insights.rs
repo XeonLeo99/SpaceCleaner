@@ -8,6 +8,7 @@ use space_ai::{
 use std::path::Path;
 
 pub(crate) struct Inventory {
+    pub models: Vec<bool>,
     pub usage: Vec<knowledge::SoftwareUsage>,
     pub running: Vec<String>,
     // Maximum descendant mtime prevents an old directory hiding a recent file.
@@ -23,8 +24,9 @@ pub(crate) struct LocalPlan {
 
 #[derive(Default)]
 pub(crate) struct Insights {
-    pub epoch: u64,
-    pub inventory: Option<Inventory>,
+    pub inventory: Option<Arc<Inventory>>,
+    pub keep_models: bool,
+    pub dialogue: super::dialogue::Dialogue,
     pub expanded: Option<usize>,
     pub by_risk: bool,
     pub goal: String,
@@ -38,7 +40,11 @@ pub(crate) struct Insights {
 }
 
 impl SelectableCleanupItem {
-    pub(crate) fn as_candidate(&self, index: usize, inventory: Option<&Inventory>) -> Candidate {
+    pub(crate) fn as_candidate(
+        &self,
+        index: usize,
+        inventory: Option<&Arc<Inventory>>,
+    ) -> Candidate {
         Candidate {
             index,
             path: self.path.clone().into(),
@@ -70,95 +76,34 @@ fn latest_changes(tree: &Tree) -> Vec<i64> {
     newest
 }
 
-pub(crate) fn keep_terms(text: &str, names: impl Iterator<Item = String>) -> Vec<String> {
-    let text = text.to_lowercase();
-    let mut terms = vec![];
-    for part in text.split(['。', '，', ',', '；', ';', '\n', '！', '?', '？']) {
-        if let Some(rest) = [
-            "不要动",
-            "别动",
-            "不要清理",
-            "不要删",
-            "不清理",
-            "不删除",
-            "保留",
-            "跳过",
-            "排除",
-            "不要影响",
-            "不影响",
-            "别删",
-            "仍在用",
-            "还在使用",
-            "keep ",
-            "exclude ",
-        ]
-        .iter()
-        .find_map(|s| part.split_once(s).map(|(_, r)| r))
-        {
-            for name in rest.split(['、', '和', '及', '与']) {
-                let name = name.trim().trim_end_matches(['的', '。']).trim();
-                if !name.is_empty() {
-                    terms.push(name.to_owned());
-                }
-            }
+impl Inventory {
+    pub(super) fn build(tree: &Tree, vals: &Values) -> Self {
+        Self {
+            usage: knowledge::summarize(tree, vals, tree.root),
+            newest: latest_changes(tree),
+            models: knowledge::model_nodes(tree),
+            running: space_ai::cleaner::detect_running_blockers(),
         }
     }
-    let mut matched = vec![];
-    for name in names {
-        let lower = name.to_lowercase();
-        if !lower.is_empty()
-            && terms.iter().any(|term| {
-                lower.contains(term)
-                    || term.contains(&lower)
-                    || lower
-                        .split_whitespace()
-                        .any(|s| s.len() >= 3 && term.contains(s))
-            })
-            && !matched.contains(&name)
-        {
-            matched.push(name);
-        }
-    }
-    matched
 }
 
 impl SpaceCleanerApp {
-    pub(super) fn refresh_software_usage(&mut self) {
-        self.insights.epoch += 1;
-        self.insights.inventory = None;
-        self.insights.expanded = None;
-        self.insights.plan = None;
-        let (Some(tree), Some(values)) = (&self.tree, &self.full_values) else {
-            return;
-        };
-        let weak = Arc::downgrade(tree);
-        let vals = values.clone();
-        let epoch = self.insights.epoch;
-        let tx = self.async_tx.clone();
-        std::thread::spawn(move || {
-            let Some(tree) = weak.upgrade() else {
-                return;
-            };
-            let usage = knowledge::summarize(&tree, &vals, tree.root);
-            let newest = latest_changes(&tree);
-            let running = space_ai::cleaner::detect_running_blockers();
-            let _ = tx.send(AsyncAiMsg::Software(
-                epoch,
-                Inventory {
-                    usage,
-                    newest,
-                    running,
-                },
-            ));
-        });
+    pub(crate) fn has_retention(&self) -> bool {
+        let state = &self.insights;
+        state.keep_models
+            || state.keep_development
+            || state.keep_days != 0
+            || !state.keep_software.is_empty()
     }
-
     pub(crate) fn analyze_growth(&mut self) {
         if let Some(tree) = &self.tree {
             self.request(
                 tree.root,
                 false,
-                "哪些目录增长最快？按增量解释可能原因和核实方法，区分已知事实与推测。".into(),
+                format!(
+                    "{}，哪些目录增长最快？按增量解释可能原因和核实方法，区分已知事实与推测。",
+                    self.period_label()
+                ),
                 assistant::Intent::Ask {
                     follow: false,
                     preview: false,
@@ -201,6 +146,25 @@ impl SpaceCleanerApp {
         }
         self.insights.plan = None;
     }
+    pub(super) fn retention_allows(&self, index: usize) -> bool {
+        let state = &self.insights;
+        if !self.has_retention() {
+            return true;
+        }
+        let Some(item) = self.cleanup_items.get(index) else {
+            return false;
+        };
+        let Some(inv) = &state.inventory else {
+            return false;
+        };
+        if state.keep_models && inv.models.get(item.node as usize).copied().unwrap_or(true) {
+            return false;
+        }
+        planner::allows(
+            &item.as_candidate(index, Some(inv)),
+            &self.constraints("", 0, 2),
+        )
+    }
 
     pub(crate) fn constraints(&self, question: &str, goal: u64, strategy: usize) -> Constraints {
         let mut options = Constraints {
@@ -208,6 +172,7 @@ impl SpaceCleanerApp {
             strategy,
             keep_days: self.insights.keep_days,
             keep_development: self.insights.keep_development,
+            keep_models: self.insights.keep_models,
             keep_software: self.insights.keep_software.clone(),
             now: now_unix_secs(),
             excluded: self
@@ -219,54 +184,46 @@ impl SpaceCleanerApp {
                 .cloned()
                 .collect(),
         };
-        let software = self
-            .insights
-            .inventory
-            .iter()
-            .flat_map(|inv| inv.usage.iter().map(|s| s.software.clone()))
-            .chain(self.cleanup_items.iter().map(|i| i.software.clone()));
-        for name in keep_terms(question, software) {
-            if !options.keep_software.contains(&name) {
-                options.keep_software.push(name);
+        if !question.is_empty() {
+            let edit = space_ai::conversation::protections(question, &knowledge::software_names());
+            options.keep_days = options.keep_days.max(edit.keep_days.unwrap_or_default());
+            options.keep_models |= edit.keep_models.unwrap_or(false);
+            options.keep_development |= edit.keep_development.unwrap_or(false);
+            options.keep_software.extend(edit.keep_software);
+            if !edit.warnings.is_empty()
+                && let Some(tree) = &self.tree
+            {
+                options.excluded.push(tree.root_path.clone());
             }
         }
-        if [
-            "保留开发环境",
-            "不要动开发环境",
-            "不影响开发环境",
-            "跳过开发缓存",
-        ]
-        .iter()
-        .any(|s| question.contains(s))
+        if options.keep_models
+            && let Some(inv) = &self.insights.inventory
         {
-            options.keep_development = true;
-        }
-        for (phrase, days) in [
-            ("最近一周", 7),
-            ("最近一个月", 30),
-            ("近一个月", 30),
-            ("近三个月", 90),
-        ] {
-            if question.contains(phrase)
-                && ["保留", "跳过", "排除", "不要动"]
+            options.excluded.extend(
+                self.cleanup_items
                     .iter()
-                    .any(|s| question.contains(s))
-            {
-                options.keep_days = options.keep_days.max(days);
-            }
-        }
-        for verb in ["保留最近", "保留近", "跳过最近", "排除最近", "不要动最近"]
-        {
-            if let Some((_, rest)) = question.split_once(verb)
-                && let Some((n, _)) = rest.split_once('天')
-                && let Ok(days) = n.trim().parse::<u32>()
-            {
-                options.keep_days = options.keep_days.max(days.min(36500));
-            }
+                    .filter(|c| inv.models.get(c.node as usize).copied().unwrap_or(true))
+                    .map(|c| PathBuf::from(&c.path)),
+            );
         }
         options
     }
     pub(crate) fn plan(&mut self) {
+        let request = self.insights.request.trim().to_owned();
+        if !request.is_empty() {
+            self.insights.dialogue.scope = Some(self.view_root);
+            self.local_message(&request, true);
+            return;
+        }
+        self.insights.dialogue.undo = None;
+        self.insights.dialogue.turns.clear();
+        self.trends.query = None;
+        self.build_plan(self.view_root, false, String::new());
+        if self.insights.plan.is_some() {
+            self.center(CleanupPage::Plan);
+        }
+    }
+    pub(super) fn build_plan(&mut self, root: u32, alternate: bool, request: String) {
         if self.cleanup_busy || self.active_scan.is_some() || self.stale_tree {
             return;
         }
@@ -284,14 +241,8 @@ impl SpaceCleanerApp {
             self.set_notice("请输入有效的目标容量（GB）");
             return;
         };
-        let root = self.view_root;
         let scope = tree.path_of(root);
-        let request = self.insights.request.trim().to_owned();
-        let policy = self.constraints(
-            &request,
-            (gb * 1073741824.).ceil() as u64,
-            self.insights.strategy,
-        );
+        let policy = self.constraints("", (gb * 1073741824.).ceil() as u64, self.insights.strategy);
         if policy.keep_days > 0 && self.insights.inventory.is_none() {
             self.set_notice("正在核对目录内文件的修改时间，请稍后再试");
             return;
@@ -305,21 +256,50 @@ impl SpaceCleanerApp {
             })
             .map(|(i, c)| c.as_candidate(i, self.insights.inventory.as_ref()))
             .collect::<Vec<_>>();
-        let result = planner::plan(&candidates, &policy);
+        let result = if alternate
+            && let Some(previous) = self.insights.plan.as_ref().filter(|p| p.root == root)
+        {
+            planner::alternative(&candidates, &policy, &previous.result.indices)
+        } else {
+            planner::plan(&candidates, &policy)
+        };
+        // A new retention request must also retire previously selected conflicts.
+        // Scope changes alone do not silently discard unrelated manual work.
+        let mut protection = policy.clone();
+        protection.strategy = 2;
+        let mut retired = 0;
+        for (index, item) in self.cleanup_items.iter_mut().enumerate() {
+            if item.selected
+                && !planner::allows(
+                    &item.as_candidate(index, self.insights.inventory.as_ref()),
+                    &protection,
+                )
+            {
+                item.selected = false;
+                item.identity = None;
+                retired += 1;
+            }
+        }
+        self.insights.dialogue.retired = retired;
+        self.insights.dialogue.scan = None;
+        self.insights.dialogue.error = None;
+        self.insights.dialogue.alternate = alternate;
+        self.insights.dialogue.revision += 1;
+        self.insights.dialogue.scope = Some(root);
         self.insights.plan = Some(LocalPlan {
             root,
             policy,
             result,
             request,
         });
-        self.center(CleanupPage::Plan);
     }
     pub(crate) fn explain_plan(&mut self) {
         if let Some(plan) = &self.insights.plan {
             let r = &plan.result;
             let goal = plan.policy.goal;
             let q = format!(
-                "目标 {}，本地估计直接释放 {}，可移入回收站 {}，需备份 {}。共 {} 项，列出前 20 项以内。解释方案的取舍与影响，不能承诺释放或添加其他项目。",
+                "{}方案，目标 {}，本地估计直接释放 {}，可移入回收站 {}，需备份 {}。共 {} 项，最多列 20 项。解释取舍与影响，不能承诺释放或添加其他项目。",
+                ["保守", "均衡", "深度"][plan.policy.strategy],
                 format_bytes(goal),
                 format_bytes(r.immediate),
                 format_bytes(r.recyclable),
@@ -375,15 +355,13 @@ mod tests {
     }
     #[test]
     fn explicit_software_exclusions_leave_unrelated_apps_eligible() {
-        let names = || {
-            ["Docker Desktop", "Google Chrome", "Steam"]
-                .into_iter()
-                .map(String::from)
+        let keep_terms = |text| {
+            space_ai::conversation::protections(text, &knowledge::software_names()).keep_software
         };
         assert_eq!(
-            keep_terms("清理 Chrome 缓存，不要动 Docker 和 Steam", names()),
+            keep_terms("清理 Chrome 缓存，不要动 Docker 和 Steam"),
             ["Docker Desktop", "Steam"]
         );
-        assert!(keep_terms("这些 Docker 缓存占了多少？", names()).is_empty());
+        assert!(keep_terms("这些 Docker 缓存占了多少？").is_empty());
     }
 }

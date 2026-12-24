@@ -31,6 +31,8 @@ pub(crate) struct Report {
     allowed: Option<HashSet<PathBuf>>,
     #[serde(skip)]
     partial: bool,
+    #[serde(skip)]
+    growth_span: Option<i64>,
     #[serde(default)]
     pub shared: bool,
     #[serde(default)]
@@ -131,6 +133,10 @@ impl SpaceCleanerApp {
     }
     pub(crate) fn ask(&mut self, preview: bool) {
         let question = self.assistant.question.trim().to_owned();
+        if self.insights.dialogue.open && question.is_empty() {
+            self.set_notice("请先输入目标或保留条件");
+            return;
+        }
         let pinned = self.show_result && self.analysis_target.is_some();
         let (id, single) = if let Some(target) = self.analysis_target.as_ref().filter(|_| pinned) {
             let Some(id) = target.node else {
@@ -142,6 +148,9 @@ impl SpaceCleanerApp {
             let id = self.selected_node.unwrap_or(self.view_root);
             (id, id != self.view_root)
         };
+        if !question.is_empty() && self.local_message(&question, false) {
+            return;
+        }
         let question = if question.is_empty() && preview {
             "分析空间占用和可清理项目".into()
         } else {
@@ -252,8 +261,11 @@ impl SpaceCleanerApp {
             || self.assistant.preview_first
             || prev.is_some_and(|r| r.provider != profile);
         let policy = self.constraints(&question, 0, 2);
-        let constrained =
-            policy.keep_days > 0 || policy.keep_development || !policy.keep_software.is_empty();
+        let constrained = policy.keep_days > 0
+            || !policy.excluded.is_empty()
+            || policy.keep_development
+            || policy.keep_models
+            || !policy.keep_software.is_empty();
         if matches!(intent, Intent::Diagnose)
             && !constrained
             && let Some(idx) = self.assistant.history.iter().position(|r| {
@@ -326,7 +338,7 @@ impl SpaceCleanerApp {
         }
         let report = Report {
             allowed,
-            partial: self.comparison_exclusions > 0 || self.scan_errors.total > 0,
+            partial: self.period_data().1 > 0 || self.scan_errors.total > 0,
             chat: goal > 0
                 || matches!(intent, Intent::Ask { .. })
                 || (matches!(intent, Intent::Retry) && prev.is_some_and(|r| r.chat)),
@@ -343,6 +355,7 @@ impl SpaceCleanerApp {
             ..Default::default()
         };
         self.invalidate_analysis();
+        self.insights.dialogue.open = false;
         self.active_field = ActiveField::None;
         self.assistant.current = Some(report.clone());
         self.analysis_target = Some(AnalysisTarget {
@@ -359,12 +372,41 @@ impl SpaceCleanerApp {
         let tx = self.async_tx.clone();
         let seq = self.analysis_id;
         let prefs = self.persisted.prefs.clone();
-        let changes = if Focus::from(&report) == Focus::Growth && selection.is_empty() {
-            focus::select_growth(&self.changes, &tree.root_path, &report.path)
+        let growth = Focus::from(&report) == Focus::Growth && selection.is_empty();
+        let days = trends::LocalQuery::window(&report.question)
+            .filter(|&days| days != 0)
+            .unwrap_or(self.trends.days);
+        let load_period =
+            growth && days != 0 && (self.trends.days != days || self.trends.comparison.is_none());
+        let time = self.trends.time;
+        let elevated = self.elevated;
+        let mut report = report;
+        let changes = if growth && !load_period {
+            report.growth_span = self.period_data().0.map(|t| time.saturating_sub(t));
+            focus::select_growth(self.period_data().2, &tree.root_path, &report.path)
         } else {
             Vec::new()
         };
         std::thread::spawn(move || {
+            let changes = if load_period {
+                match space_core::history::period_baseline(&tree.root_path, elevated, time, days) {
+                    Ok(Some(prev)) => {
+                        report.growth_span = Some(time.saturating_sub(prev.time));
+                        report.partial |= !prev.incomplete.is_empty();
+                        focus::select_growth(
+                            &compute_changes(&tree, &vals, &prev),
+                            &tree.root_path,
+                            &report.path,
+                        )
+                    }
+                    _ => Vec::new(),
+                }
+            } else {
+                changes
+            };
+            if cancel.stopped() {
+                return;
+            }
             let prompt = prepare(&tree, &vals, id, &report, changes, &prefs, &selection);
             if !cancel.stopped() {
                 let _ = tx.send(AsyncAiMsg::Analysis(Box::new(Event::Ready(
@@ -597,6 +639,7 @@ impl SpaceCleanerApp {
             return;
         };
         self.invalidate_analysis();
+        self.insights.dialogue.open = false;
         let node = self
             .tree
             .as_ref()

@@ -3,6 +3,9 @@ use std::{collections::VecDeque, mem::swap, path::Path};
 
 #[derive(Clone)]
 pub(crate) struct PreparedScan {
+    inventory: Arc<insights::Inventory>,
+    timeline: Arc<Vec<space_ai::timeline::Sample>>,
+    history_error: Option<String>,
     tree: Arc<Tree>,
     full: Arc<Values>,
     visible: Arc<Values>,
@@ -23,6 +26,9 @@ impl PreparedScan {
         };
         let report = quick_scan_tree(&tree, &full, 10 * 1024 * 1024);
         Self {
+            inventory: Arc::new(insights::Inventory::build(&tree, &full)),
+            timeline: Default::default(),
+            history_error: None,
             tree,
             full,
             visible,
@@ -193,24 +199,47 @@ impl SavedView {
 
     // Snapshot a completed scan once, even if it finished while parked. A cache
     // hit already has the original comparison, including its excluded ranges.
-    fn update_history_snapshots(&mut self, scan: &PreparedScan, elevated: bool) {
+    fn update_history_snapshots(
+        &mut self,
+        scan: &mut PreparedScan,
+        elevated: bool,
+        tx: Sender<AsyncAiMsg>,
+    ) {
         let target = &scan.tree.root_path;
-        if let Some(prev_snap) = list_snapshots(target)
-            .iter()
-            .filter_map(|entry| load_snapshot(&entry.file).ok())
-            .find(|s| s.elevated == elevated && !s.incomplete.iter().any(String::is_empty))
-        {
-            self.compare_snapshot(scan, &prev_snap);
+        match space_core::history::period_baseline(target, elevated, scan.finished, 0) {
+            Ok(Some(previous)) => self.compare_snapshot(scan, &previous),
+            Ok(None) => {}
+            Err(e) => scan.history_error = Some(format!("历史读取失败：{e}")),
         }
         let now_snap = capture_snapshot(&scan.tree, &scan.full, scan.finished, elevated);
-        let _ = save_snapshot(target, &now_snap);
+        if let Err(e) = save_snapshot(target, &now_snap) {
+            scan.history_error = Some(format!("目录快照未保存：{e}"));
+        }
+        let sample = trends::sample(
+            &scan.tree,
+            &scan.full,
+            &scan.inventory,
+            scan.finished,
+            scan.errors.total > 0 || !now_snap.incomplete.is_empty(),
+            &now_snap.incomplete,
+        );
+        scan.timeline = Arc::new(vec![sample.clone()]);
+        let target = target.clone();
+        let tree = Arc::downgrade(&scan.tree);
+        // The private store takes an interprocess lock and uses DPAPI. Don't
+        // block the UI while another instance is updating the same archive.
+        std::thread::spawn(move || {
+            let result = space_ai::timeline::record(&target, elevated, sample)
+                .map_err(|e| format!("时间线未保存：{e}"));
+            let _ = tx.send(AsyncAiMsg::Timeline(tree, result));
+        });
     }
 }
 
 impl CachedScope {
-    fn finished(scan: PreparedScan, elevated: bool) -> Self {
+    fn finished(mut scan: PreparedScan, elevated: bool, tx: Sender<AsyncAiMsg>) -> Self {
         let mut view = SavedView::new(&scan);
-        view.update_history_snapshots(&scan, elevated);
+        view.update_history_snapshots(&mut scan, elevated, tx);
         Self { scan, view }
     }
 }
@@ -224,11 +253,11 @@ pub(crate) fn same_scope(a: &Path, b: &Path) -> bool {
 }
 
 impl ScanCache {
-    fn finish_background(&mut self, scan: PreparedScan, elevated: bool) {
+    fn finish_background(&mut self, scan: PreparedScan, elevated: bool, tx: Sender<AsyncAiMsg>) {
         if self.timestamp(&scan.tree.root_path).is_some() {
             return;
         }
-        self.remember(CachedScope::finished(scan, elevated));
+        self.remember(CachedScope::finished(scan, elevated, tx));
     }
 
     fn take(&mut self, path: &Path) -> Option<CachedScope> {
@@ -274,6 +303,42 @@ pub(crate) struct Ranking {
 }
 
 impl SpaceCleanerApp {
+    pub(super) fn update_timeline(
+        &mut self,
+        tree: std::sync::Weak<Tree>,
+        result: Result<Vec<space_ai::timeline::Sample>, String>,
+    ) {
+        let Some(tree) = tree.upgrade() else {
+            return;
+        };
+        let Some(scan) = self
+            .scans
+            .current
+            .iter_mut()
+            .chain(self.scans.recent.iter_mut().map(|s| &mut s.scan))
+            .find(|s| Arc::ptr_eq(&s.tree, &tree))
+        else {
+            return;
+        };
+        match result {
+            Ok(mut rows) => {
+                // Multiple scans can finish within the same second. The
+                // visible point always represents the actual installed scan.
+                rows.retain(|s| s.time < scan.finished);
+                rows.extend(scan.timeline.last().cloned());
+                scan.timeline = Arc::new(rows);
+            }
+            Err(e) => scan.history_error = Some(e),
+        }
+        if self
+            .tree
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &tree))
+        {
+            self.trends.rows = scan.timeline.clone();
+            self.trends.history_error = scan.history_error.clone();
+        }
+    }
     pub(super) fn poll_background_tasks(&mut self, cx: &mut Context<Self>) -> bool {
         let mut changed = self.cleanup_busy;
         if self
@@ -290,7 +355,11 @@ impl SpaceCleanerApp {
                     let cancelled = scan.progress.cancel.load(Relaxed);
                     self.background_scan = None;
                     if !cancelled {
-                        self.scans.finish_background(prepared, self.elevated);
+                        self.scans.finish_background(
+                            prepared,
+                            self.elevated,
+                            self.async_tx.clone(),
+                        );
                     }
                     changed = true;
                 }
@@ -307,6 +376,7 @@ impl SpaceCleanerApp {
                     let elapsed = scan.started.elapsed().as_secs_f32();
                     let target = scan.target.clone();
                     let analyze = scan.analyze;
+                    let plan_question = scan.plan_question.clone();
                     let cancelled = scan.progress.cancel.load(Relaxed);
                     self.active_scan = None;
                     if cancelled {
@@ -314,7 +384,10 @@ impl SpaceCleanerApp {
                     } else if let Err(err) = result {
                         self.set_notice(err);
                     } else if let Ok(prepared) = result {
-                        self.install_tree(CachedScope::finished(prepared, self.elevated), false);
+                        self.install_tree(
+                            CachedScope::finished(prepared, self.elevated, self.async_tx.clone()),
+                            false,
+                        );
                         let mode_tag = if self.last_used_mft {
                             "NTFS MFT"
                         } else {
@@ -333,7 +406,9 @@ impl SpaceCleanerApp {
                             }
                         ));
                         self.toast_until = None;
-                        if analyze {
+                        if let Some(question) = plan_question {
+                            self.local_message(&question, true);
+                        } else if analyze {
                             self.analyze(self.tree.as_ref().unwrap().root, false);
                         }
                     }
@@ -468,10 +543,22 @@ impl SpaceCleanerApp {
         }
         self.install_candidates(scan.report);
         self.persisted.recent_paths.retain(|p| *p != target);
-        self.persisted.recent_paths.insert(0, target);
+        self.persisted.recent_paths.insert(0, target.clone());
         self.persisted.recent_paths.truncate(5);
         let _ = save_config(&self.persisted);
-        self.refresh_software_usage();
+        self.insights.inventory = Some(scan.inventory);
+        self.insights.expanded = None;
+        self.insights.dialogue = Default::default();
+        self.trends
+            .install(scan.timeline, scan.history_error, scan.finished);
+        if !restored
+            && let Some(space) = scan.tree.space
+            && let Some(drive) = self.drives.iter_mut().find(|d| target.starts_with(&d.root))
+        {
+            drive.used = space.used;
+            drive.total = space.total;
+            drive.avail = space.avail;
+        }
     }
 
     pub(crate) fn choose_folder(&self, cx: &mut Context<Self>) {
@@ -568,6 +655,7 @@ impl SpaceCleanerApp {
                 return;
             }
             scan.analyze = false;
+            scan.plan_question = None;
             if let Some(prev) = self.background_scan.replace(scan) {
                 prev.progress.cancel.store(true, Relaxed);
             }
@@ -629,6 +717,7 @@ impl SpaceCleanerApp {
             return;
         }
         self.active_scan = Some(ActiveScan {
+            plan_question: None,
             analyze: false,
             started: std::time::Instant::now(),
             target: target.clone(),
@@ -1141,11 +1230,11 @@ mod tests {
         browse(&mut active.view);
         let original = active.scan.tree.clone();
         cache.current = Some(active.scan.clone());
-        cache.finish_background(entry(r"D:\sample").scan, false);
+        cache.finish_background(entry(r"D:\sample").scan, false, mpsc::channel().0);
         assert!(cache.recent.is_empty());
         cache.current = None;
         cache.remember(active);
-        cache.finish_background(entry(r"D:\sample").scan, false);
+        cache.finish_background(entry(r"D:\sample").scan, false, mpsc::channel().0);
         let hit = cache.take(Path::new(r"D:\sample")).unwrap();
         assert!(Arc::ptr_eq(&original, &hit.scan.tree));
         assert_eq!(hit.view.history_forward, [2]);

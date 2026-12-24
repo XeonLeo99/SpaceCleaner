@@ -3,8 +3,9 @@
 
 use crate::rules::{RiskTier, RuleMatch, checked_target};
 use serde::Deserialize;
-use space_core::model::{Tree, Values};
-use std::{collections::HashMap, path::Path, sync::LazyLock};
+use space_core::model::{NONE, Tree, Values};
+use std::collections::{BTreeSet, HashMap};
+use std::{path::Path, sync::LazyLock};
 
 const SOURCES: &[&str] = &[
     include_str!("../knowledge/windows.json"),
@@ -279,6 +280,110 @@ pub(crate) fn cursor(path: &Path) -> Option<Cursor<'static>> {
 /// Returns the most specific owner, including protected and read-only scopes.
 pub fn identify(path: &Path) -> Option<&'static Entry> {
     cursor(path)?.entry
+}
+
+/// Stable, distinct names, including software with no cleanup rules or scan hits.
+pub fn software_names() -> Vec<String> {
+    CATALOG
+        .entries
+        .iter()
+        .map(|entry| entry.software.as_str())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+pub(crate) fn development_tool(software: &str, path: &Path) -> bool {
+    CATALOG
+        .entries
+        .iter()
+        .any(|entry| entry.category == "开发工具" && entry.software.eq_ignore_ascii_case(software))
+        || identify(path).is_some_and(|entry| entry.category == "开发工具")
+}
+
+// Both the arena and planner supply lowercase names. Match whole components or
+// delimited words (e.g. models--owner--repo), not ordinary cache names.
+fn model_directory(name: &str) -> bool {
+    let name = name.trim_start_matches('.');
+    matches!(
+        name,
+        "optguideondevicemodel"
+            | "hugging face"
+            | "hugging-face"
+            | "huggingface"
+            | "ollama"
+            | "lm studio"
+            | "lm-studio"
+            | "lmstudio"
+            | "modelscope"
+            | "comfyui"
+            | "stable diffusion"
+            | "gpt4all"
+            | "llama.cpp"
+            | "whisper"
+            | "diffusers"
+            | "transformers"
+    ) || name.starts_with("stable-diffusion")
+        || name.starts_with("comfyui_")
+        || name.contains("模型")
+        || name.contains("权重")
+        || name.split([' ', '-', '_', '.']).any(|word| {
+            matches!(
+                word,
+                "model" | "models" | "weight" | "weights" | "checkpoint" | "checkpoints"
+            )
+        })
+}
+
+fn model_file(name: &str) -> bool {
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    match ext {
+        "gguf" | "ggml" | "safetensors" | "ckpt" | "pt" | "pth" | "onnx" | "onnx_data"
+        | "tflite" | "keras" | "h5" | "mlmodel" | "caffemodel" | "pdparams" | "weights"
+        | "model" | "ort" | "rknn" => true,
+        // Generic binary caches are common. Require a model-specific basename.
+        "bin" | "pb" => model_directory(stem) || stem.starts_with("ggml"),
+        _ => false,
+    }
+}
+
+pub(crate) fn model_target(path: &Path, software: &str) -> bool {
+    model_directory(&software.trim().to_lowercase())
+        || path
+            .iter()
+            .filter_map(|part| part.to_str())
+            .any(model_directory)
+        || path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(model_file)
+}
+
+/// Mark model files/directories and their enclosing cleanup scopes, even when
+/// the model itself is too small or otherwise ineligible to be a candidate.
+pub fn model_nodes(tree: &Tree) -> Vec<bool> {
+    let mut marked = vec![false; tree.nodes.len()];
+    // Parents precede children in the arena. Propagate once per edge without
+    // constructing a full path or walking up the tree for each model file.
+    for (id, node) in tree.nodes.iter().enumerate().rev() {
+        if node.is_pseudo() {
+            continue;
+        }
+        if !marked[id] {
+            marked[id] = if node.is_dir() {
+                model_directory(&node.lname)
+            } else {
+                model_file(&node.lname)
+            };
+        }
+        if marked[id] && node.parent != NONE {
+            marked[node.parent as usize] = true;
+        }
+    }
+    marked
 }
 
 pub(crate) fn related_processes() -> impl Iterator<Item = &'static str> {
@@ -563,6 +668,48 @@ mod tests {
         } else {
             node(path, 0, children)
         }
+    }
+
+    #[test]
+    fn planner_software_names_include_all_catalog_tools_once() {
+        let names = software_names();
+        assert!(names.windows(2).all(|pair| pair[0] < pair[1]));
+        for entry in &CATALOG.entries {
+            assert!(names.contains(&entry.software));
+            if entry.category == "开发工具" {
+                assert!(development_tool(&entry.software, Path::new("D:/cache")));
+            }
+        }
+    }
+
+    #[test]
+    fn planner_model_nodes_reach_bulk_targets_but_not_unrelated_siblings() {
+        let raw = dir(
+            "Local",
+            vec![
+                dir(
+                    "Temp/downloads",
+                    vec![
+                        node("part.SAFETENSORS", 1, vec![]),
+                        node("data.bin", 1, vec![]),
+                    ],
+                ),
+                dir("Other/Temp", vec![node("ordinary.tmp", 1, vec![])]),
+                dir(".ollama", vec![node("config", 1, vec![])]),
+            ],
+        );
+        let tree = Tree::from_scan(raw, r"E:\Local".into());
+        let marked = model_nodes(&tree);
+        let names: Vec<_> = tree
+            .nodes
+            .iter()
+            .zip(marked)
+            .filter_map(|(node, marked)| marked.then_some(node.name.as_ref()))
+            .collect();
+        assert_eq!(
+            names,
+            ["Local", "Temp", "downloads", "part.SAFETENSORS", ".ollama"]
+        );
     }
 
     #[test]

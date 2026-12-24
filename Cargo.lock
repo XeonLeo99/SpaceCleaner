@@ -4524,7 +4524,7 @@ dependencies = [
 
 [[package]]
 name = "space-ai"
-version = "0.3.0-beta.1"
+version = "0.4.0-beta.1"
 dependencies = [
  "anyhow",
  "reqwest",
@@ -4540,7 +4540,7 @@ dependencies = [
 
 [[package]]
 name = "space-app"
-version = "0.3.0-beta.1"
+version = "0.4.0-beta.1"
 dependencies = [
  "anyhow",
  "gpui",
@@ -4555,7 +4555,7 @@ dependencies = [
 
 [[package]]
 name = "space-core"
-version = "0.3.0-beta.1"
+version = "0.4.0-beta.1"
 dependencies = [
  "ntfs-reader",
  "rayon",

@@ -25,7 +25,7 @@ pub(super) fn forecast(plan: &Plan, t: AppleTheme) -> Div {
 
 impl SpaceCleanerApp {
     pub(super) fn software_view(&self, t: AppleTheme, cx: &mut Context<Self>) -> AnyElement {
-        let mut pane = scroll("software");
+        let mut pane = scroll(format!("software-{:?}", self.insights.expanded));
         let (Some(inv), Some(tree), Some(vals)) =
             (&self.insights.inventory, &self.tree, &self.full_values)
         else {
@@ -41,6 +41,12 @@ impl SpaceCleanerApp {
                 entry.bytes
             })
         });
+        if let Some(idx) = self.insights.expanded
+            && let Some(at) = rows.iter().position(|(id, _)| *id == idx)
+        {
+            let expanded = rows.remove(at);
+            rows.insert(0, expanded);
+        }
         pane = pane
             .child(
                 row()
@@ -274,6 +280,23 @@ impl SpaceCleanerApp {
                         )
                         .when(state.keep_development, |b| b.text_color(t.success)),
                     )
+                    .child(
+                        btn(
+                            "keep-models",
+                            if state.keep_models {
+                                "✓ 保留 AI 模型"
+                            } else {
+                                "保留 AI 模型"
+                            },
+                            t,
+                            cx,
+                            |a, _| {
+                                a.insights.keep_models = !a.insights.keep_models;
+                                a.insights.plan = None;
+                            },
+                        )
+                        .when(state.keep_models, |b| b.text_color(t.success)),
+                    )
                     .child(btn(
                         "plan-software",
                         "选择保留的软件 →",
@@ -311,6 +334,9 @@ impl SpaceCleanerApp {
                         btn("make-plan", "生成方案", t, cx, |a, _| a.plan()),
                         t,
                     ))
+                    .child(btn("edit-chat", "对话调整", t, cx, |a, _| {
+                        a.show_local_plan()
+                    }))
                     .child(note("不调用 AI，不自动勾选。", t)),
             );
         if self.scans.restored {
@@ -322,12 +348,21 @@ impl SpaceCleanerApp {
         };
         let p = &plan.policy;
         let result = &plan.result;
-        let mut kept = p.keep_software.clone();
-        if p.keep_days > 0 {
-            kept.push(format!("最近 {} 天", p.keep_days));
+        let kept = state.retained();
+        if !state.dialogue.open {
+            pane = pane.child(self.plan_memory("form", t, cx));
         }
-        if p.keep_development {
-            kept.push("开发环境".into());
+        if state.dialogue.retired > 0 {
+            pane = pane.child(
+                note(
+                    format!(
+                        "已移除 {} 个与保留条件冲突的勾选项。",
+                        state.dialogue.retired
+                    ),
+                    t,
+                )
+                .text_color(t.warning),
+            );
         }
         if !plan.request.is_empty() || !kept.is_empty() {
             pane = pane.child(

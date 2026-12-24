@@ -1,10 +1,13 @@
 mod analysis;
 pub(crate) mod assistant;
 mod cleanup;
+pub(crate) mod dialogue;
 pub(crate) mod explorer;
+pub(crate) mod impact;
 mod input;
 pub(crate) mod insights;
 mod settings;
+pub(crate) mod trends;
 pub(crate) mod workspace;
 use crate::theme::{AppleTheme, ThemeMode};
 use crate::treemap::TreemapState;
@@ -32,9 +35,7 @@ use space_ai::store::{
 use space_core::dupes::{DupProgress, DuplicateGroup, collect_candidates, find_duplicates};
 use space_core::elevation::{is_elevated, relaunch_as_admin};
 use space_core::filter::{Filter, PRESET_FILTERS};
-use space_core::history::{
-    FolderChange, capture_snapshot, compute_changes, list_snapshots, load_snapshot, save_snapshot,
-};
+use space_core::history::{FolderChange, capture_snapshot, compute_changes, save_snapshot};
 use space_core::layout::hit_test;
 use space_core::model::{
     DriveInfo, SizeMode, Tree, Values, format_bytes, list_windows_drives, now_unix_secs,
@@ -128,6 +129,7 @@ pub(crate) struct SelectableCleanupItem {
 }
 
 pub(crate) struct ActiveScan {
+    pub(crate) plan_question: Option<String>,
     pub(crate) started: std::time::Instant,
     pub(crate) analyze: bool,
     pub(crate) target: PathBuf,
@@ -174,7 +176,12 @@ pub(crate) struct AnalysisTarget {
 }
 
 pub(crate) enum AsyncAiMsg {
-    Software(u64, insights::Inventory),
+    Period(u64, Result<trends::Comparison, String>),
+    DriveHistory(char, Vec<space_ai::timeline::Sample>),
+    Timeline(
+        std::sync::Weak<Tree>,
+        Result<Vec<space_ai::timeline::Sample>, String>,
+    ),
     CleanupRejected(String),
     Analysis(Box<assistant::Event>),
     Models(u64, Result<Vec<String>, String>),
@@ -189,6 +196,8 @@ pub(crate) enum AsyncAiMsg {
 }
 
 pub struct SpaceCleanerApp {
+    pub(crate) impact: impact::Impact,
+    pub(crate) trends: trends::Trends,
     pub(crate) insights: insights::Insights,
     pub(crate) comparison_exclusions: usize,
     pub(crate) assistant: assistant::Assistant,
@@ -365,11 +374,12 @@ impl SpaceCleanerApp {
         let interrupted = space_core::elevation::app_data_dir()
             .join("operation.pending")
             .exists();
+        let cleanup_history: Vec<CleanupBatchReport> =
+            read_private("cleanup.dat").unwrap_or_default();
         let mut app = Self {
-            insights: insights::Insights {
-                goal: "10".into(),
-                ..Default::default()
-            },
+            impact: impact::Impact::load(&cleanup_history),
+            trends: Default::default(),
+            insights: insights::Insights::from_defaults(persisted.prefs.planning.as_ref()),
             comparison_exclusions: 0,
             assistant: assistant::Assistant {
                 preview_first: persisted.prefs.preview_first,
@@ -481,7 +491,7 @@ impl SpaceCleanerApp {
             ai_only: false,
             confirmation: None,
             cleanup_progress: Default::default(),
-            cleanup_history: read_private("cleanup.dat").unwrap_or_default(),
+            cleanup_history,
             parked: Default::default(),
             duplicate_guards: Default::default(),
             conflict: Default::default(),
@@ -509,6 +519,7 @@ impl SpaceCleanerApp {
         })
         .detach();
 
+        app.load_drive_history();
         // Also accept a folder dropped onto the executable in Explorer.
         if let Some(path) = std::env::args_os()
             .nth(1)

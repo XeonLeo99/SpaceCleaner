@@ -1,6 +1,7 @@
 pub mod cleaner;
 pub mod client;
 pub mod context;
+pub mod conversation;
 pub mod discovery;
 pub mod knowledge;
 pub mod planner;
@@ -9,3 +10,4 @@ pub mod quota;
 pub mod rules;
 pub mod secrets;
 pub mod store;
+pub mod timeline;
