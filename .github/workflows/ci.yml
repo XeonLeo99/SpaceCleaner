@@ -42,14 +42,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           '### ✅ core & AI tests passed' >> $env:GITHUB_STEP_SUMMARY
 
-      - name: Verify Windows Recycle Bin with a disposable empty file
+      - name: Verify Windows recycle, list, restore and purge with a disposable file
         id: recycle
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Continue'
           cargo test --locked -p space-ai --lib cleaner::tests::recycle_isolated_empty_file -- --exact --ignored --nocapture 2>&1 | Tee-Object -FilePath recycle.log
           if ($LASTEXITCODE -eq 0 -and (Select-String -Path recycle.log -SimpleMatch '1 passed')) {
-            '### ✅ Windows Shell recycled the isolated file' >> $env:GITHUB_STEP_SUMMARY
+            '### ✅ Windows Shell recycled, restored and purged the isolated test file' >> $env:GITHUB_STEP_SUMMARY
           } elseif (Select-String -Path recycle.log -SimpleMatch 'source retained:') {
             'unavailable=true' >> $env:GITHUB_OUTPUT
             Write-Output '::warning::Recycle Bin unavailable on this runner. Verified that the source was retained.'
