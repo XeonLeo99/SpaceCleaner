@@ -6,13 +6,34 @@ pub struct PresetFilter {
 }
 
 pub const PRESET_FILTERS: &[PresetFilter] = &[
-    PresetFilter { label: "大文件 (>500MB)", query: ">500mb" },
-    PresetFilter { label: "近7天新增", query: "added<7d;>10mb" },
-    PresetFilter { label: "崩溃转储", query: "*.dmp;*.mdmp" },
-    PresetFilter { label: "缓存目录", query: "/cache/;/caches/;/temp/;/tmp/" },
-    PresetFilter { label: "日志文件", query: "*.log;*.etl" },
-    PresetFilter { label: "安装包", query: "*.exe;*.msi;*.msix;*.zip;*.iso" },
-    PresetFilter { label: "影音媒体", query: "*.mp4;*.mkv;*.mov;*.avi;*.flac;*.wav" },
+    PresetFilter {
+        label: "大文件 (>500MB)",
+        query: ">500mb",
+    },
+    PresetFilter {
+        label: "近7天新增",
+        query: "added<7d;>10mb",
+    },
+    PresetFilter {
+        label: "崩溃转储",
+        query: "*.dmp;*.mdmp",
+    },
+    PresetFilter {
+        label: "缓存目录",
+        query: "/cache/;/caches/;/temp/;/tmp/",
+    },
+    PresetFilter {
+        label: "日志文件",
+        query: "*.log;*.etl",
+    },
+    PresetFilter {
+        label: "安装包",
+        query: "*.exe;*.msi;*.msix;*.zip;*.iso",
+    },
+    PresetFilter {
+        label: "影音媒体",
+        query: "*.mp4;*.mkv;*.mov;*.avi;*.flac;*.wav",
+    },
 ];
 
 enum PatKind {
@@ -292,34 +313,52 @@ fn try_parse_age(lower: &str, now_secs: i64) -> Option<AgeCond> {
 }
 
 fn glob_match(p: &[char], s: &str) -> bool {
-    let t: Vec<char> = s.chars().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let (mut star, mut mark) = (usize::MAX, 0usize);
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star = pi;
-            mark = ti;
-            pi += 1;
-        } else if star != usize::MAX {
-            pi = star + 1;
-            mark += 1;
-            ti = mark;
-        } else {
-            return false;
+    let mut pattern = p;
+    let mut text = s;
+    let mut retry = None;
+    while let Some(c) = text.chars().next() {
+        match pattern.split_first() {
+            Some(('*', rest)) => {
+                pattern = rest;
+                retry = Some((rest, text));
+            }
+            Some((&token, rest)) if token == '?' || token == c => {
+                pattern = rest;
+                text = &text[c.len_utf8()..];
+            }
+            _ => {
+                let Some((rest, mark)) = retry else {
+                    return false;
+                };
+                let Some(skipped) = mark.chars().next() else {
+                    return false;
+                };
+                text = &mark[skipped.len_utf8()..];
+                pattern = rest;
+                retry = Some((rest, text));
+            }
         }
     }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
+    pattern.iter().all(|&token| token == '*')
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wildcard_backtracking_respects_utf8_character_boundaries() {
+        for (pattern, text, ok) in [
+            ("*缓存/?片.*", "/项目/缓存/图片.png", true),
+            ("*缓存/?片.*", "/缓存/大照片.png", false),
+            ("a*b*c", "aaabbbbc", true),
+            ("a**b", "a🧪b", true),
+            ("?", "🧪", true),
+            ("??", "🧪", false),
+        ] {
+            assert_eq!(glob_match(&pattern.chars().collect::<Vec<_>>(), text), ok);
+        }
+    }
 
     #[test]
     fn filter_dsl_handles_size_age_path_and_exclude() {

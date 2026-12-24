@@ -31,10 +31,28 @@ pub(crate) struct Explorer {
     pub growth: Arc<HashMap<u32, i64>>,
     pub logical: bool,
     pub list_key: Option<ListKey>,
+    sorted: usize,
     pub rows: Vec<u32>,
     pub anchor: Option<u32>,
     pub split_drag: Option<(f32, f32)>,
     pub split_height: Option<f32>,
+}
+
+impl Explorer {
+    fn sort_through(&mut self, limit: usize, vals: &Values) {
+        let end = limit.min(self.rows.len());
+        if self.sorted >= end {
+            return;
+        }
+        let key = |&id: &u32| (std::cmp::Reverse(vals.size[id as usize]), id);
+        let rest = &mut self.rows[self.sorted..];
+        let take = end - self.sorted;
+        if take < rest.len() {
+            rest.select_nth_unstable_by_key(take, key);
+        }
+        rest[..take].sort_unstable_by_key(key);
+        self.sorted = end;
+    }
 }
 
 impl SpaceCleanerApp {
@@ -110,6 +128,7 @@ impl SpaceCleanerApp {
         };
         let key = (self.view_root, self.vals_ver, self.explorer.group);
         if self.explorer.list_key == Some(key) {
+            self.explorer.sort_through(self.explorer.limit, vals);
             return;
         }
         let parent = self.explorer.group.map_or(self.view_root, |g| g.0);
@@ -124,16 +143,27 @@ impl SpaceCleanerApp {
                         || self.filter_idx.is_none() && self.applied_query.is_empty())
             })
             .collect();
-        rows.sort_unstable_by_key(|&id| (std::cmp::Reverse(vals.size[id as usize]), id));
         if let Some((_, count)) = self.explorer.group {
             rows.retain(|&id| vals.size[id as usize] > 0);
-            rows.drain(..rows.len().saturating_sub(count));
+            let cut = rows.len().saturating_sub(count);
+            if cut > 0 && cut < rows.len() {
+                rows.select_nth_unstable_by_key(cut, |&id| {
+                    (std::cmp::Reverse(vals.size[id as usize]), id)
+                });
+            }
+            rows.drain(..cut);
         }
         self.explorer.rows = rows;
         self.explorer.list_key = Some(key);
         self.explorer.limit = 80;
+        self.explorer.sorted = 0;
+        self.explorer.sort_through(80, vals);
     }
     pub(crate) fn pick(&mut self, id: u32, ctrl: bool, shift: bool) {
+        // A selection can originate on the map outside the current list page.
+        if shift && let Some(vals) = &self.vals {
+            self.explorer.sort_through(usize::MAX, vals);
+        }
         if ctrl || shift {
             if self.explorer.multi.is_empty()
                 && let Some(prev) = self.selected_node
@@ -258,5 +288,27 @@ impl SpaceCleanerApp {
         self.refresh_candidates();
         self.save_preferences();
         self.set_notice("已更新保护与忽略规则");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn incremental_pages_and_shift_ranges_match_full_sort() {
+        let vals = Values {
+            size: (0..600).map(|i| i * 73 % 19).collect(),
+            files: Default::default(),
+        };
+        let mut explorer = Explorer {
+            rows: (0..600).rev().collect(),
+            ..Default::default()
+        };
+        let mut expected = explorer.rows.clone();
+        expected.sort_by_key(|&i| (std::cmp::Reverse(vals.size[i as usize]), i));
+        for end in [80, 180, 280, 600] {
+            explorer.sort_through(end, &vals);
+            assert_eq!(explorer.rows[..end], expected[..end]);
+        }
     }
 }

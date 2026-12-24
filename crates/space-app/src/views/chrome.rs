@@ -300,6 +300,24 @@ impl SpaceCleanerApp {
                 .text_ellipsis_middle(),
             );
         }
+        if self.scans.inactive_count() > 0 {
+            pane = pane.child(
+                btn(
+                    "release-caches",
+                    format!("释放闲置缓存 · {} 个", self.scans.inactive_count()),
+                    t,
+                    cx,
+                    |a, _| {
+                        a.scans.clear_inactive();
+                        a.set_notice("已移除闲置扫描缓存，切回时将重新扫描");
+                    },
+                )
+                .tooltip(tooltip(
+                    "释放其他扫描范围的内存，保留当前视图、待清理清单和历史记录。".into(),
+                    t,
+                )),
+            );
+        }
         let mut modes = row();
         for preset in [
             DetailPreset::Coarse,
@@ -344,7 +362,7 @@ impl SpaceCleanerApp {
         let mut crumbs = vec![];
         loop {
             let n = &tree.nodes[id as usize];
-            crumbs.push((id, n.name.to_string()));
+            crumbs.push((id, n.name().to_string()));
             if id == tree.root {
                 break;
             }

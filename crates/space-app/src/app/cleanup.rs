@@ -38,7 +38,12 @@ fn local_action(path: &Path, tier: RiskTier, is_dir: bool) -> CleanupActionKind 
     }
 }
 
-fn candidate(tree: &Tree, vals: &Values, id: u32, manual: bool) -> Option<SelectableCleanupItem> {
+pub(super) fn candidate(
+    tree: &Tree,
+    vals: &Values,
+    id: u32,
+    manual: bool,
+) -> Option<SelectableCleanupItem> {
     let node = tree.nodes.get(id as usize)?;
     let path = tree.path_of(id);
     if vals.size[id as usize] == 0 || !space_ai::rules::eligible_node(tree, id) {
@@ -55,7 +60,7 @@ fn candidate(tree: &Tree, vals: &Values, id: u32, manual: bool) -> Option<Select
     } else if manual && !node.is_dir() {
         (
             RiskTier::Tier2Confirm,
-            node.name.to_string(),
+            node.name().to_string(),
             "手动选择的文件，请确认无需保留",
             CleanupActionKind::RecycleBin,
             "手动选择",
@@ -202,32 +207,20 @@ impl SpaceCleanerApp {
         let (Some(tree), Some(vals)) = (&self.tree, &self.full_values) else {
             return;
         };
-        let report = quick_scan_tree(tree, vals, 10 * 1024 * 1024);
-        self.install_candidates(report);
-    }
-    pub(super) fn install_candidates(&mut self, report: space_ai::rules::QuickScanReport) {
-        let (Some(tree), Some(vals)) = (&self.tree, &self.full_values) else {
+        let Some((protected_count, items)) = self.scans.candidates(tree) else {
             return;
         };
-        self.protected_count = report.protected_redline_count;
+        self.protected_count = protected_count;
         self.insights.plan = None;
         self.insights.invalidated.clear();
         let previous = std::mem::take(&mut self.cleanup_items);
-        for c in report
-            .tier0
-            .into_iter()
-            .chain(report.tier1)
-            .chain(report.tier2)
-        {
-            if self.blocked(Path::new(&c.path)) {
-                continue;
-            }
-            if let Some(id) = tree.find_node_by_path(Path::new(&c.path))
-                && let Some(item) = candidate(tree, vals, id, false)
-            {
-                self.cleanup_items.push(item);
-            }
-        }
+        // The immutable scan owns validated templates. Always reapply live
+        // exclusions and never carry selections/identities in the template.
+        self.cleanup_items = items
+            .iter()
+            .filter(|c| !self.blocked(Path::new(&c.path)))
+            .cloned()
+            .collect();
         for old in previous.into_iter().filter(|i| i.selected) {
             if self.blocked(Path::new(&old.path)) {
                 self.insights.invalidated.push(old.path);
@@ -642,6 +635,7 @@ impl SpaceCleanerApp {
         self.close_pending = false;
         let _ =
             std::fs::remove_file(space_core::elevation::app_data_dir().join("operation.pending"));
+        self.scans.clear_inactive();
         self.scans = Default::default();
         if let Some(scan) = self.background_scan.take() {
             scan.progress.cancel.store(true, Relaxed);

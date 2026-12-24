@@ -224,43 +224,62 @@ impl Layouter<'_> {
             return;
         }
 
-        let mut kids: Vec<(u32, u64)> = node
-            .children
-            .iter()
-            .map(|&c| (c, self.vals.size[c as usize]))
-            .filter(|&(_, v)| v > 0)
-            .collect();
+        // Only sort boxes that can actually appear. The old sorted-tail rule
+        // always showed the largest child and never grouped a single item.
+        let total = self.vals.size[id as usize];
+        let scale = inner.area() as f64 / total.max(1) as f64;
+        let min_area = (p.min_box * p.min_box) as f64;
+        let mut kids = Vec::new();
+        let mut tiny_count = 0u32;
+        let mut tiny_bytes = 0u64;
+        let mut biggest = None;
+        let mut second = None;
+        let key = |(id, bytes): (u32, u64)| (std::cmp::Reverse(bytes), id);
+        for &child in &node.children {
+            let bytes = self.vals.size[child as usize];
+            if bytes == 0 {
+                continue;
+            }
+            let entry = (child, bytes);
+            if bytes as f64 * scale >= min_area {
+                kids.push(entry);
+                continue;
+            }
+            tiny_count += 1;
+            tiny_bytes = tiny_bytes.saturating_add(bytes);
+            if biggest.is_none_or(|old| key(entry) < key(old)) {
+                second = biggest;
+                biggest = Some(entry);
+            } else if tiny_count == 2 {
+                second = Some(entry);
+            }
+        }
+        if (kids.is_empty() || tiny_count == 1)
+            && let Some(largest) = biggest
+        {
+            kids.push(largest);
+            tiny_count -= 1;
+            tiny_bytes -= largest.1;
+            if tiny_count == 1
+                && let Some(last) = second
+            {
+                kids.push(last);
+                tiny_count = 0;
+            }
+        }
         if kids.is_empty() {
             self.out[idx].kind = ItemKind::DirClosed;
             self.out[idx].has_header = false;
             return;
         }
-        kids.sort_unstable_by_key(|&(id, size)| (std::cmp::Reverse(size), id));
-
-        let total: u64 = kids.iter().map(|k| k.1).sum();
-        if total == 0 {
-            return;
-        }
-        let scale = (inner.area() as f64) / (total as f64);
-        let min_area = (p.min_box * p.min_box) as f64;
-
-        let mut entries: Vec<(Entry, f64)> = Vec::with_capacity(kids.len().min(2048));
-        let mut cut = kids.len();
-        for (i, &(c, v)) in kids.iter().enumerate() {
-            let a = v as f64 * scale;
-            if a < min_area && i > 0 && kids.len() - i >= 2 {
-                cut = i;
-                break;
-            }
-            entries.push((Entry::Node(c), a));
-        }
-        if cut < kids.len() {
-            let rest_count = (kids.len() - cut) as u32;
-            let rest_bytes: u64 = kids[cut..].iter().map(|k| k.1).sum();
-            let rest_area = rest_bytes as f64 * scale;
-            if rest_area >= 4.0 {
-                entries.push((Entry::Group(rest_count, rest_bytes), rest_area));
-            }
+        kids.sort_unstable_by_key(|&pair| key(pair));
+        let mut entries: Vec<_> = kids
+            .into_iter()
+            .map(|(id, bytes)| (Entry::Node(id), bytes as f64 * scale))
+            .collect();
+        let rest_area = tiny_bytes as f64 * scale;
+        if tiny_count > 0 && rest_area >= 4.0 {
+            entries.push((Entry::Group(tiny_count, tiny_bytes), rest_area));
         }
 
         let rects = squarify(&entries, inner);
@@ -390,6 +409,56 @@ mod tests {
     use crate::model::{NodeKind, SizeMode, Tree};
     use crate::scan::RawNode;
     use std::path::PathBuf;
+
+    #[test]
+    fn tiny_tail_preserves_largest_ties_and_does_not_group_one_item() {
+        let leaf = |bytes| RawNode {
+            name: "leaf".into(),
+            kind: NodeKind::File,
+            alloc: bytes,
+            apparent: bytes,
+            mtime: 0,
+            ctime: 0,
+            atime: 0,
+            flags: 0,
+            children: vec![],
+        };
+        let params = LayoutParams {
+            max_depth: 1,
+            expanded: &HashSet::new(),
+            collapsed: &HashSet::new(),
+            min_box: 20.,
+            header_h: 12.,
+            pad: 0.,
+            gap: 0.,
+        };
+        for (sizes, group) in [
+            (vec![3, 4], None),
+            (vec![3, 4, 4], Some((2, 7))),
+            (vec![6, 2, 1, 1], Some((3, 4))),
+        ] {
+            let raw = RawNode {
+                kind: NodeKind::Dir,
+                children: sizes.iter().copied().map(leaf).collect(),
+                ..leaf(0)
+            };
+            let tree = Tree::from_scan(raw, r"D:\test_layout".into());
+            let vals = tree.compute_values(SizeMode::OnDisk, &Filter::default(), false, false);
+            let items = compute_treemap(&tree, &vals, 0, RectF::new(0., 0., 20., 20.), &params);
+            assert_eq!(items[1].node, if sizes[0] == 6 { 1 } else { 2 });
+            assert_eq!(
+                items
+                    .iter()
+                    .find(|i| i.kind == ItemKind::Group)
+                    .map(|i| (i.count, i.value)),
+                group
+            );
+            assert_eq!(
+                items.iter().skip(1).map(|item| item.value).sum::<u64>(),
+                vals.size[0]
+            );
+        }
+    }
 
     #[test]
     fn treemap_squarify_and_chain_collapse() {

@@ -284,7 +284,7 @@ impl SpaceCleanerApp {
         body = body
             .child(
                 heading(
-                    path.file_name().map_or(n.name.to_string(), |name| {
+                    path.file_name().map_or(n.name().to_string(), |name| {
                         name.to_string_lossy().into_owned()
                     }),
                     t,
@@ -296,7 +296,7 @@ impl SpaceCleanerApp {
                 row()
                     .child(heading(format_bytes(size), t).text_lg())
                     .child(label(
-                        format!("{} 个文件", format_count(vals.files[id as usize])),
+                        format!("{} 个文件", format_count(vals.files[id as usize].into())),
                         t,
                     )),
             );

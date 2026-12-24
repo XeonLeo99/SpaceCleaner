@@ -1,5 +1,7 @@
+mod view_jobs;
 use super::*;
 use std::{collections::VecDeque, mem::swap, path::Path};
+pub(crate) use view_jobs::{Ranking, ViewJobs};
 
 #[derive(Clone)]
 pub(crate) struct PreparedScan {
@@ -9,7 +11,8 @@ pub(crate) struct PreparedScan {
     tree: Arc<Tree>,
     full: Arc<Values>,
     visible: Arc<Values>,
-    report: space_ai::rules::QuickScanReport,
+    candidates: Arc<Vec<SelectableCleanupItem>>,
+    protected_count: usize,
     errors: ReadErrors,
     mft: bool,
     finished: i64,
@@ -19,12 +22,30 @@ impl PreparedScan {
     fn build(tree: Arc<Tree>, errors: ReadErrors, mft: bool) -> Self {
         let full =
             Arc::new(tree.compute_values(SizeMode::OnDisk, &Filter::default(), false, false));
-        let visible = if tree.is_drive_root {
-            Arc::new(tree.compute_values(SizeMode::OnDisk, &Filter::default(), false, true))
+        let visible = if tree.unknown_id != space_core::model::NONE
+            && tree.nodes[tree.unknown_id as usize].alloc > 0
+        {
+            let mut size = full.size.clone();
+            let unknown = tree.unknown_id as usize;
+            size[unknown] = tree.nodes[unknown].alloc;
+            size[tree.root as usize] = size[tree.root as usize].saturating_add(size[unknown]);
+            Arc::new(Values {
+                size,
+                files: full.files.clone(),
+            })
         } else {
             full.clone()
         };
         let report = quick_scan_tree(&tree, &full, 10 * 1024 * 1024);
+        let protected_count = report.protected_redline_count;
+        let candidates = report
+            .tier0
+            .into_iter()
+            .chain(report.tier1)
+            .chain(report.tier2)
+            .filter_map(|c| tree.find_node_by_path(Path::new(&c.path)))
+            .filter_map(|id| cleanup::candidate(&tree, &full, id, false))
+            .collect();
         Self {
             inventory: Arc::new(insights::Inventory::build(&tree, &full)),
             timeline: Default::default(),
@@ -32,11 +53,20 @@ impl PreparedScan {
             tree,
             full,
             visible,
-            report,
+            candidates: Arc::new(candidates),
+            protected_count,
             errors,
             mft,
             finished: now_unix_secs(),
         }
+    }
+}
+
+// Dropping millions of boxed names on the window thread stalls the first
+// frame of a refresh, even though the replacement scan is already ready.
+fn retire_scan(scan: PreparedScan) {
+    if scan.tree.nodes.len() >= 50_000 {
+        std::thread::spawn(move || drop(scan));
     }
 }
 
@@ -52,6 +82,13 @@ pub(crate) struct ScanCache {
 struct CachedScope {
     scan: PreparedScan,
     view: SavedView,
+}
+
+// Produced entirely on the scan thread. Only an accepted result may write
+// history: cancellation and obsolete background results stay side-effect free.
+pub(super) struct CompletedScan {
+    entry: CachedScope,
+    snapshot: space_core::history::HistorySnapshot,
 }
 
 // Node IDs, filtered values and list rows belong to this exact scan. Move them
@@ -186,8 +223,8 @@ impl SavedView {
         prev_snap: &space_core::history::HistorySnapshot,
     ) {
         let tree = &scan.tree;
-        self.comparison_exclusions = space_core::history::comparison_exclusions(tree, prev_snap);
-        self.changes = compute_changes(tree, &scan.full, prev_snap);
+        (self.comparison_exclusions, self.changes) =
+            space_core::history::compare(tree, &scan.full, prev_snap);
         self.prev_snapshot_time = Some(prev_snap.time);
         self.explorer.growth = Arc::new(
             self.changes
@@ -196,25 +233,17 @@ impl SavedView {
                 .collect(),
         );
     }
-
-    // Snapshot a completed scan once, even if it finished while parked. A cache
-    // hit already has the original comparison, including its excluded ranges.
-    fn update_history_snapshots(
-        &mut self,
-        scan: &mut PreparedScan,
-        elevated: bool,
-        tx: Sender<AsyncAiMsg>,
-    ) {
+}
+impl CompletedScan {
+    fn prepare(mut scan: PreparedScan, elevated: bool) -> Self {
+        let mut view = SavedView::new(&scan);
         let target = &scan.tree.root_path;
         match space_core::history::period_baseline(target, elevated, scan.finished, 0) {
-            Ok(Some(previous)) => self.compare_snapshot(scan, &previous),
+            Ok(Some(previous)) => view.compare_snapshot(&scan, &previous),
             Ok(None) => {}
             Err(e) => scan.history_error = Some(format!("历史读取失败：{e}")),
         }
         let now_snap = capture_snapshot(&scan.tree, &scan.full, scan.finished, elevated);
-        if let Err(e) = save_snapshot(target, &now_snap) {
-            scan.history_error = Some(format!("目录快照未保存：{e}"));
-        }
         let sample = trends::sample(
             &scan.tree,
             &scan.full,
@@ -223,24 +252,28 @@ impl SavedView {
             scan.errors.total > 0 || !now_snap.incomplete.is_empty(),
             &now_snap.incomplete,
         );
-        scan.timeline = Arc::new(vec![sample.clone()]);
-        let target = target.clone();
+        scan.timeline = Arc::new(vec![sample]);
+        Self {
+            entry: CachedScope { scan, view },
+            snapshot: now_snap,
+        }
+    }
+    fn accept(self, tx: Sender<AsyncAiMsg>) -> CachedScope {
+        let Self { entry, snapshot } = self;
+        let scan = &entry.scan;
+        let target = scan.tree.root_path.clone();
+        let sample = scan.timeline[0].clone();
         let tree = Arc::downgrade(&scan.tree);
         // The private store takes an interprocess lock and uses DPAPI. Don't
         // block the UI while another instance is updating the same archive.
         std::thread::spawn(move || {
-            let result = space_ai::timeline::record(&target, elevated, sample)
+            let saved =
+                save_snapshot(&target, &snapshot).map_err(|e| format!("目录快照未保存：{e}"));
+            let result = space_ai::timeline::record(&target, snapshot.elevated, sample)
                 .map_err(|e| format!("时间线未保存：{e}"));
-            let _ = tx.send(AsyncAiMsg::Timeline(tree, result));
+            let _ = tx.send(AsyncAiMsg::Timeline(tree, saved.and(result)));
         });
-    }
-}
-
-impl CachedScope {
-    fn finished(mut scan: PreparedScan, elevated: bool, tx: Sender<AsyncAiMsg>) -> Self {
-        let mut view = SavedView::new(&scan);
-        view.update_history_snapshots(&mut scan, elevated, tx);
-        Self { scan, view }
+        entry
     }
 }
 
@@ -253,11 +286,30 @@ pub(crate) fn same_scope(a: &Path, b: &Path) -> bool {
 }
 
 impl ScanCache {
-    fn finish_background(&mut self, scan: PreparedScan, elevated: bool, tx: Sender<AsyncAiMsg>) {
-        if self.timestamp(&scan.tree.root_path).is_some() {
+    pub(crate) fn inactive_count(&self) -> usize {
+        self.recent.len()
+    }
+    pub(crate) fn clear_inactive(&mut self) {
+        let entries = std::mem::take(&mut self.recent);
+        if !entries.is_empty() {
+            std::thread::spawn(move || drop(entries));
+        }
+    }
+    pub(super) fn candidates(
+        &self,
+        tree: &Arc<Tree>,
+    ) -> Option<(usize, Arc<Vec<SelectableCleanupItem>>)> {
+        let scan = self
+            .current
+            .as_ref()
+            .filter(|s| Arc::ptr_eq(&s.tree, tree))?;
+        Some((scan.protected_count, scan.candidates.clone()))
+    }
+    fn finish_background(&mut self, scan: CompletedScan, tx: Sender<AsyncAiMsg>) {
+        if self.timestamp(&scan.entry.scan.tree.root_path).is_some() {
             return;
         }
-        self.remember(CachedScope::finished(scan, elevated, tx));
+        self.remember(scan.accept(tx));
     }
 
     fn take(&mut self, path: &Path) -> Option<CachedScope> {
@@ -273,7 +325,10 @@ impl ScanCache {
         // A large system drive must still survive a round trip. Trim older
         // inactive scans first; never evict the one we just left.
         let keep = Self::remaining_slots(self.recent.iter().map(|s| s.scan.tree.nodes.len()));
-        self.recent.truncate(keep);
+        if self.recent.len() > keep {
+            let retired = self.recent.split_off(keep);
+            std::thread::spawn(move || drop(retired));
+        }
     }
     pub(crate) fn timestamp(&self, path: &Path) -> Option<i64> {
         self.current
@@ -294,12 +349,6 @@ impl ScanCache {
             .count()
             .max(1)
     }
-}
-
-pub(crate) struct Ranking {
-    key: (u64, u32, usize, bool),
-    pub(crate) count: usize,
-    pub(crate) rows: Vec<(u32, u64)>,
 }
 
 impl SpaceCleanerApp {
@@ -355,11 +404,8 @@ impl SpaceCleanerApp {
                     let cancelled = scan.progress.cancel.load(Relaxed);
                     self.background_scan = None;
                     if !cancelled {
-                        self.scans.finish_background(
-                            prepared,
-                            self.elevated,
-                            self.async_tx.clone(),
-                        );
+                        self.scans
+                            .finish_background(prepared, self.async_tx.clone());
                     }
                     changed = true;
                 }
@@ -384,10 +430,7 @@ impl SpaceCleanerApp {
                     } else if let Err(err) = result {
                         self.set_notice(err);
                     } else if let Ok(prepared) = result {
-                        self.install_tree(
-                            CachedScope::finished(prepared, self.elevated, self.async_tx.clone()),
-                            false,
-                        );
+                        self.install_tree(prepared.accept(self.async_tx.clone()), false);
                         let mode_tag = if self.last_used_mft {
                             "NTFS MFT"
                         } else {
@@ -398,6 +441,7 @@ impl SpaceCleanerApp {
                             target.display(),
                             space_core::model::format_count(
                                 self.full_values.as_ref().unwrap().files[self.view_root as usize]
+                                    .into()
                             ),
                             if self.scan_errors.total == 0 {
                                 String::new()
@@ -474,7 +518,7 @@ impl SpaceCleanerApp {
     fn install_tree(&mut self, entry: CachedScope, restored: bool) {
         let CachedScope { scan, mut view } = entry;
         let target = scan.tree.root_path.clone();
-        let previous = self.scans.current.replace(scan.clone());
+        let mut previous = self.scans.current.replace(scan.clone());
         let replaced = self.scans.take(&target);
         self.scans.restored = restored;
         self.detach_analysis();
@@ -489,6 +533,11 @@ impl SpaceCleanerApp {
         // The layout and ranking keys are local to a view, as is vals_ver.
         self.treemap_state = Default::default();
         self.ranking_cache = Default::default();
+        // An interrupted view never gets cached under a query it didn't finish.
+        if self.view_jobs.filtering() {
+            self.vals = None;
+        }
+        self.view_jobs.invalidate();
         self.expanded_ver = self.expanded_ver.wrapping_add(1);
 
         let old_tree = self.tree.replace(scan.tree.clone());
@@ -518,10 +567,11 @@ impl SpaceCleanerApp {
             // The sidebar can also explicitly rescan an inactive drive.
             if let Some(old) = replaced {
                 view.inherit_preferences(old.view, &old.scan.tree, &scan.tree);
+                retire_scan(old.scan);
             }
             view.swap_with(self);
             if !self.stale_tree
-                && let Some(scan) = previous
+                && let Some(scan) = previous.take()
                 && old_tree
                     .as_ref()
                     .is_some_and(|old| Arc::ptr_eq(old, &scan.tree))
@@ -534,19 +584,27 @@ impl SpaceCleanerApp {
         self.scan_errors = scan.errors;
         self.last_used_mft = scan.mft;
         self.full_values = Some(scan.full);
-        if !self.scans.restored
+        let unfinished = self.vals.is_none();
+        if unfinished {
+            self.vals = Some(scan.visible.clone());
+        }
+        if (!self.scans.restored || unfinished)
             && (self.explorer.logical
                 || self.filter_idx.is_some()
                 || !self.applied_query.is_empty())
         {
             self.recompute_values();
         }
-        self.install_candidates(scan.report);
+        self.refresh_candidates();
         self.persisted.recent_paths.retain(|p| *p != target);
         self.persisted.recent_paths.insert(0, target.clone());
         self.persisted.recent_paths.truncate(5);
         let _ = save_config(&self.persisted);
         self.insights.inventory = Some(scan.inventory);
+        drop(old_tree);
+        if let Some(old) = previous {
+            retire_scan(old);
+        }
         self.insights.expanded = None;
         self.insights.dialogue = Default::default();
         self.trends
@@ -693,6 +751,7 @@ impl SpaceCleanerApp {
         let p_clone = progress.clone();
         let path_clone = target.clone();
         let prefer_mft = self.prefer_mft;
+        let elevated = self.elevated;
         let (tx, rx) = mpsc::channel();
         let spawn_res = std::thread::Builder::new()
             .name("spacecleaner-scan".into())
@@ -702,11 +761,20 @@ impl SpaceCleanerApp {
                 let result = if res.cancelled || p_clone.cancel.load(Relaxed) {
                     Err("已停止扫描".into())
                 } else if let Some(raw) = res.root {
-                    Ok(PreparedScan::build(
-                        Arc::new(Tree::from_scan(raw, path_clone)),
+                    let prepared = PreparedScan::build(
+                        Arc::new(Tree::from_scan_with_hint(
+                            raw,
+                            path_clone,
+                            (p_clone.files.load(Relaxed) + p_clone.dirs.load(Relaxed)) as usize,
+                        )),
                         p_clone.read_errors(),
                         res.used_mft,
-                    ))
+                    );
+                    if p_clone.cancel.load(Relaxed) {
+                        Err("已停止扫描".into())
+                    } else {
+                        Ok(CompletedScan::prepare(prepared, elevated))
+                    }
                 } else {
                     Err(res.error.unwrap_or_else(|| "未获取到扫描结果".into()))
                 };
@@ -903,88 +971,6 @@ impl SpaceCleanerApp {
         self.set_notice("正在比较文件内容…");
     }
 
-    pub(crate) fn apply_filter(&mut self, preset: Option<usize>) {
-        if preset.is_some() {
-            self.filter_input.clear();
-        }
-        if let Some(e) = Filter::parse(&self.filter_input, now_unix_secs()).error {
-            self.set_notice(e);
-            return;
-        }
-        self.filter_idx = preset;
-        self.applied_query = self.filter_input.clone();
-        self.recompute_values();
-    }
-    pub(crate) fn recompute_values(&mut self) {
-        let active_query = if !self.applied_query.trim().is_empty() {
-            self.applied_query.as_str()
-        } else if let Some(i) = self.filter_idx {
-            PRESET_FILTERS[i].query
-        } else {
-            ""
-        };
-        let filter = if active_query.is_empty() {
-            Filter::default()
-        } else {
-            Filter::parse(active_query, now_unix_secs())
-        };
-        let Some(tree) = &self.tree else { return };
-        // Free space is shown on the drive card, never as a weighted map tile.
-        let mode = if self.explorer.logical {
-            SizeMode::Apparent
-        } else {
-            SizeMode::OnDisk
-        };
-        let vals = Arc::new(tree.compute_values(mode, &filter, false, !self.explorer.logical));
-        self.explorer.group = None;
-        self.explorer.multi.clear();
-        self.rank_limit = 50;
-        self.vals = Some(vals);
-        self.vals_ver = self.vals_ver.wrapping_add(1);
-    }
-    pub(crate) fn ranked_files(&self) -> std::cell::Ref<'_, Ranking> {
-        let key = (
-            self.vals_ver,
-            self.view_root,
-            self.rank_limit,
-            self.rank_desc,
-        );
-        if self
-            .ranking_cache
-            .borrow()
-            .as_ref()
-            .is_none_or(|r| r.key != key)
-        {
-            let tree = self.tree.as_ref().unwrap();
-            let vals = self.vals.as_ref().unwrap();
-            let mut rows = Vec::new();
-            let mut stack = vec![self.view_root];
-            while let Some(id) = stack.pop() {
-                let node = &tree.nodes[id as usize];
-                let bytes = vals.size[id as usize];
-                if bytes == 0 || node.is_pseudo() {
-                    continue;
-                }
-                if node.is_dir() {
-                    stack.extend_from_slice(&node.children);
-                } else {
-                    rows.push((id, bytes));
-                }
-            }
-            let count = rows.len();
-            let sort_key =
-                |(id, n): &(u32, u64)| (if self.rank_desc { u64::MAX - *n } else { *n }, *id);
-            if count > self.rank_limit {
-                rows.select_nth_unstable_by_key(self.rank_limit, sort_key);
-                rows.truncate(self.rank_limit);
-            }
-            rows.sort_unstable_by_key(sort_key);
-            rows.shrink_to_fit();
-            self.ranking_cache
-                .replace(Some(Ranking { key, count, rows }));
-        }
-        std::cell::Ref::map(self.ranking_cache.borrow(), |r| r.as_ref().unwrap())
-    }
     pub(crate) fn select_node(&mut self, id: u32) {
         self.explorer.multi.clear();
         self.explorer.anchor = Some(id);
@@ -1230,11 +1216,16 @@ mod tests {
         browse(&mut active.view);
         let original = active.scan.tree.clone();
         cache.current = Some(active.scan.clone());
-        cache.finish_background(entry(r"D:\sample").scan, false, mpsc::channel().0);
+        let late = || {
+            let entry = entry(r"D:\sample");
+            let snapshot = capture_snapshot(&entry.scan.tree, &entry.scan.full, 1, false);
+            CompletedScan { entry, snapshot }
+        };
+        cache.finish_background(late(), mpsc::channel().0);
         assert!(cache.recent.is_empty());
         cache.current = None;
         cache.remember(active);
-        cache.finish_background(entry(r"D:\sample").scan, false, mpsc::channel().0);
+        cache.finish_background(late(), mpsc::channel().0);
         let hit = cache.take(Path::new(r"D:\sample")).unwrap();
         assert!(Arc::ptr_eq(&original, &hit.scan.tree));
         assert_eq!(hit.view.history_forward, [2]);

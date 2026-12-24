@@ -70,18 +70,19 @@ fn incomplete_paths(tree: &Tree) -> Vec<String> {
         return vec![String::new()];
     }
     let mut paths = Vec::new();
-    'node: for node in &tree.nodes {
+    'node: for &id in &tree.directories {
+        let node = &tree.nodes[id as usize];
         if node.flags & FAILED == 0 || !node.is_dir() {
             continue;
         }
-        let mut parts = vec![node.name.as_ref()];
+        let mut parts = vec![node.name()];
         let mut parent = node.parent;
         while parent != tree.root {
             let ancestor = &tree.nodes[parent as usize];
             if ancestor.flags & FAILED != 0 {
                 continue 'node;
             }
-            parts.push(&ancestor.name);
+            parts.push(ancestor.name());
             parent = ancestor.parent;
         }
         parts.reverse();
@@ -94,28 +95,34 @@ fn incomplete_paths(tree: &Tree) -> Vec<String> {
 // Returning false prunes a subtree, including all its files.
 fn walk_dirs(tree: &Tree, mut visit: impl FnMut(u32, &str, usize) -> bool) {
     let mut rel = String::new();
-    let mut stack = vec![(tree.root, 0, 0)];
-    while let Some((id, parent_len, depth)) = stack.pop() {
+    let mut stack = Vec::<(u32, usize)>::new();
+    let mut dirs = tree.directories.as_slice();
+    while let Some((&id, tail)) = dirs.split_first() {
+        dirs = tail;
+        while stack.last().is_some_and(|&(end, _)| id >= end) {
+            stack.pop();
+        }
+        let parent_len = stack.last().map_or(0, |&(_, len)| len);
+        let depth = stack.len();
         let node = &tree.nodes[id as usize];
         rel.truncate(parent_len);
         if depth > 0 {
             if parent_len > 0 {
                 rel.push('/');
             }
-            rel.push_str(&node.name);
+            rel.push_str(node.name());
         }
+        let end = tree.subtree(id).end;
         if visit(id, &rel, depth) {
-            for &child in &node.children {
-                if tree.nodes[child as usize].is_dir() {
-                    stack.push((child, rel.len(), depth + 1));
-                }
-            }
+            stack.push((end, rel.len()));
+        } else if dirs.first().is_some_and(|&next| next < end) {
+            dirs = &dirs[dirs.partition_point(|&next| next < end)..];
         }
     }
 }
 
 pub fn capture_snapshot(tree: &Tree, vals: &Values, time: i64, elevated: bool) -> HistorySnapshot {
-    let mut sizes = HashMap::new();
+    let mut sizes = HashMap::with_capacity(tree.directories.len().min(16384));
     let incomplete = if vals.size.len() == tree.nodes.len() {
         incomplete_paths(tree)
     } else {
@@ -272,9 +279,14 @@ fn read_snapshot(mut data: &[u8], root: Option<&Path>) -> io::Result<HistorySnap
 }
 
 pub fn compute_changes(tree: &Tree, vals: &Values, before: &HistorySnapshot) -> Vec<FolderChange> {
+    compare(tree, vals, before).1
+}
+
+/// Derive both results from one coverage walk, especially on full drives.
+pub fn compare(tree: &Tree, vals: &Values, before: &HistorySnapshot) -> (usize, Vec<FolderChange>) {
     let excluded = Exclusions::for_comparison(tree, before);
     if excluded.roots.contains("") || vals.size.len() != tree.nodes.len() {
-        return Vec::new();
+        return (excluded.roots.len(), Vec::new());
     }
 
     // Only index the bounded snapshot, not every directory on the drive. Use
@@ -338,7 +350,7 @@ pub fn compute_changes(tree: &Tree, vals: &Values, before: &HistorySnapshot) -> 
     }
 
     out.sort_by(|a, b| b.delta_bytes.cmp(&a.delta_bytes));
-    out
+    (excluded.roots.len(), out)
 }
 
 #[cfg(test)]

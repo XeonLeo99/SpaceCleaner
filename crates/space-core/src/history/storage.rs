@@ -1,9 +1,66 @@
 use super::{HistoryEntry, HistorySnapshot, history_dir, read_snapshot, root_key, write_snapshot};
+use flate2::{Compression, read::GzDecoder, write::GzEncoder};
 use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+
+const PACKED: &[u8; 6] = b"SCHIS3";
+const MAX_PAYLOAD: u64 = 256 * 1024 * 1024;
+
+// Retain a fixed-size prefix so a wrong timestamp or privilege can be
+// rejected without inflating the snapshot. Gzip verifies integrity at EOF.
+fn write_stored(w: &mut impl Write, root: &Path, snap: &HistorySnapshot) -> io::Result<()> {
+    if snap.sizes.len() + snap.incomplete.len() < 64 {
+        return write_snapshot(w, root, snap);
+    }
+    // Preserve the legacy uncompressed form above the bounded inflate limit.
+    let bytes = 27
+        + root.to_string_lossy().len() as u64
+        + snap.sizes.keys().map(|s| 12 + s.len() as u64).sum::<u64>()
+        + snap
+            .incomplete
+            .iter()
+            .map(|s| 4 + s.len() as u64)
+            .sum::<u64>();
+    if bytes > MAX_PAYLOAD {
+        return write_snapshot(w, root, snap);
+    }
+    w.write_all(PACKED)?;
+    w.write_all(&snap.time.to_le_bytes())?;
+    w.write_all(&[snap.elevated as u8])?;
+    let mut encoder = GzEncoder::new(w, Compression::fast());
+    let mut buffer = BufWriter::with_capacity(32768, &mut encoder);
+    write_snapshot(&mut buffer, root, snap)?;
+    buffer.flush()?;
+    drop(buffer);
+    encoder.finish()?;
+    Ok(())
+}
+
+fn decode(
+    header: [u8; 15],
+    mut source: impl Read,
+    root: Option<&Path>,
+) -> io::Result<HistorySnapshot> {
+    let mut data = Vec::new();
+    if &header[..6] == PACKED {
+        GzDecoder::new(source)
+            .take(MAX_PAYLOAD + 1)
+            .read_to_end(&mut data)?;
+        if data.len() as u64 > MAX_PAYLOAD || data.get(6..15) != Some(&header[6..]) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid packed snapshot",
+            ));
+        }
+    } else {
+        data.extend_from_slice(&header);
+        source.read_to_end(&mut data)?;
+    }
+    read_snapshot(&data, root)
+}
 
 const RECENT: usize = 10;
 const DAILY: i64 = 60;
@@ -64,7 +121,10 @@ pub fn list_snapshots(root: &Path) -> Vec<HistoryEntry> {
 }
 
 pub fn load_snapshot(file: &Path) -> io::Result<HistorySnapshot> {
-    read_snapshot(&fs::read(file)?, None)
+    let mut f = File::open(file)?;
+    let mut header = [0; 15];
+    f.read_exact(&mut header)?;
+    decode(header, f, None)
 }
 
 pub fn save_snapshot(root: &Path, snap: &HistorySnapshot) -> io::Result<PathBuf> {
@@ -98,7 +158,7 @@ fn save_in(dir: &Path, root: &Path, snap: &HistorySnapshot) -> io::Result<PathBu
                 return Ok(false);
             }
             let mut out = BufWriter::new(file);
-            write_snapshot(&mut out, root, snap)?;
+            write_stored(&mut out, root, snap)?;
             out.flush()?;
             drop(out);
             fs::rename(&tmp, path)?;
@@ -186,15 +246,15 @@ fn read_candidate(
     // before allocating or reading a potentially large directory map.
     let mut header = [0; 15];
     file.read_exact(&mut header)?;
-    if (&header[..6] != super::MAGIC && &header[..6] != super::LEGACY_MAGIC)
+    if (&header[..6] != super::MAGIC
+        && &header[..6] != super::LEGACY_MAGIC
+        && &header[..6] != PACKED)
         || header[6..14] != time.to_le_bytes()
         || header[14] != u8::from(elevated)
     {
         return Ok(None);
     }
-    let mut data = header.to_vec();
-    file.read_to_end(&mut data)?;
-    let snapshot = read_snapshot(&data, Some(root))?;
+    let snapshot = decode(header, file, Some(root))?;
     Ok(snapshot.readable_root().then_some(snapshot))
 }
 

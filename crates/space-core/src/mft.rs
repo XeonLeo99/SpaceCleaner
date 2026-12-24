@@ -42,31 +42,22 @@ fn scan_ntfs_mft_inner(drive_root: &Path, progress: &Arc<ScanProgress>) -> Optio
 
     let cluster = crate::scan::cluster_bytes(drive_root);
 
-    struct FlatBuilderNode {
-        name: Box<str>,
-        kind: NodeKind,
-        alloc: u64,
-        apparent: u64,
-        mtime: i64,
-        ctime: i64,
-        atime: i64,
-        flags: u8,
-        children: Vec<usize>,
-    }
-
     let root_label = format!("{letter}:\\");
-    let mut nodes: Vec<FlatBuilderNode> = Vec::with_capacity(65_536);
-    nodes.push(FlatBuilderNode {
-        name: root_label.clone().into_boxed_str(),
-        kind: NodeKind::Dir,
-        alloc: 0,
-        apparent: 0,
-        mtime: 0,
-        ctime: 0,
-        atime: 0,
-        flags: 0,
-        children: Vec::new(),
-    });
+    let mut nodes: Vec<(usize, RawNode)> = Vec::with_capacity(65_536);
+    nodes.push((
+        0,
+        RawNode {
+            name: root_label.clone().into_boxed_str(),
+            kind: NodeKind::Dir,
+            alloc: 0,
+            apparent: 0,
+            mtime: 0,
+            ctime: 0,
+            atime: 0,
+            flags: 0,
+            children: Vec::new(),
+        },
+    ));
     let mut child_lookup: HashMap<(usize, String), usize> = HashMap::with_capacity(65_536);
 
     let prefix_with_slash = format!(r"\\.\{letter}:\");
@@ -117,7 +108,14 @@ fn scan_ntfs_mft_inner(drive_root: &Path, progress: &Arc<ScanProgress>) -> Optio
             let alloc = if info.is_directory || cloud || apparent == 0 {
                 0
             } else {
-                crate::scan::allocation(&full_path, attrs, apparent, cluster, progress, &mut flags)
+                crate::scan::allocation(
+                    || full_path.as_path(),
+                    attrs,
+                    apparent,
+                    cluster,
+                    progress,
+                    &mut flags,
+                )
             };
 
             let mut parent_idx = 0usize;
@@ -125,12 +123,12 @@ fn scan_ntfs_mft_inner(drive_root: &Path, progress: &Arc<ScanProgress>) -> Optio
             while let Some(seg) = seg_iter.next() {
                 let is_last = seg_iter.peek().is_none();
                 if is_last {
-                    nodes[parent_idx].flags |= flags & crate::scan::F_INCOMPLETE;
+                    nodes[parent_idx].1.flags |= flags & crate::scan::F_INCOMPLETE;
                 }
                 let key = (parent_idx, seg.to_lowercase());
                 if let Some(&existing) = child_lookup.get(&key) {
                     if is_last {
-                        let node = &mut nodes[existing];
+                        let node = &mut nodes[existing].1;
                         if !info.is_directory {
                             node.kind = NodeKind::File;
                             node.alloc = alloc;
@@ -149,18 +147,20 @@ fn scan_ntfs_mft_inner(drive_root: &Path, progress: &Arc<ScanProgress>) -> Optio
                     } else {
                         NodeKind::File
                     };
-                    nodes.push(FlatBuilderNode {
-                        name: seg.into(),
-                        kind,
-                        alloc: if is_last { alloc } else { 0 },
-                        apparent: if is_last { apparent } else { 0 },
-                        mtime: if is_last { mtime } else { 0 },
-                        ctime: if is_last { ctime } else { 0 },
-                        atime: if is_last { atime } else { 0 },
-                        flags: if is_last { flags } else { 0 },
-                        children: Vec::new(),
-                    });
-                    nodes[parent_idx].children.push(idx);
+                    nodes.push((
+                        parent_idx,
+                        RawNode {
+                            name: seg.into(),
+                            kind,
+                            alloc: if is_last { alloc } else { 0 },
+                            apparent: if is_last { apparent } else { 0 },
+                            mtime: if is_last { mtime } else { 0 },
+                            ctime: if is_last { ctime } else { 0 },
+                            atime: if is_last { atime } else { 0 },
+                            flags: if is_last { flags } else { 0 },
+                            children: Vec::new(),
+                        },
+                    ));
                     if kind == NodeKind::Dir || !is_last {
                         child_lookup.insert(key, idx);
                     }
@@ -182,46 +182,59 @@ fn scan_ntfs_mft_inner(drive_root: &Path, progress: &Arc<ScanProgress>) -> Optio
         }
     }
 
-    // Iterative post-order materialization into RawNode (zero recursion, stack-safe).
-    let n = nodes.len();
-    let mut order = Vec::with_capacity(n);
-    let mut stack = vec![0usize];
-    while let Some(idx) = stack.pop() {
-        order.push(idx);
-        for &c in &nodes[idx].children {
-            stack.push(c);
-        }
-    }
+    drop(child_lookup);
+    drop(cache);
+    assemble(nodes)
+}
 
-    let mut built: Vec<Option<RawNode>> = (0..n).map(|_| None).collect();
-    let mut slots: Vec<Option<FlatBuilderNode>> = nodes.into_iter().map(Some).collect();
-    for idx in order.into_iter().rev() {
-        let Some(node) = slots[idx].take() else {
-            continue;
-        };
-        let mut children = Vec::with_capacity(node.children.len());
-        for c in node.children {
-            if let Some(child_raw) = built[c].take() {
-                children.push(child_raw);
-            }
+// Every prefix is inserted before its children, including placeholder dirs.
+// Move completed subtrees straight into the parent without two extra arenas.
+#[cfg(any(windows, test))]
+fn assemble(mut nodes: Vec<(usize, RawNode)>) -> Option<RawNode> {
+    while let Some((parent, mut node)) = nodes.pop() {
+        node.children.reverse();
+        if nodes.is_empty() {
+            return Some(node);
         }
-        built[idx] = Some(RawNode {
-            name: node.name,
-            kind: node.kind,
-            alloc: node.alloc,
-            apparent: node.apparent,
-            mtime: node.mtime,
-            ctime: node.ctime,
-            atime: node.atime,
-            flags: node.flags,
-            children,
-        });
+        nodes.get_mut(parent)?.1.children.push(node);
     }
-
-    built[0].take()
+    None
 }
 
 #[cfg(not(windows))]
 pub fn try_scan_ntfs_mft(_drive_root: &Path, _progress: &Arc<ScanProgress>) -> Option<RawNode> {
     None
+}
+
+#[test]
+fn interleaved_mft_records_keep_original_sibling_order() {
+    let record = |parent, name: &str| {
+        (
+            parent,
+            RawNode {
+                name: name.into(),
+                kind: NodeKind::Dir,
+                alloc: 0,
+                apparent: 0,
+                mtime: 0,
+                ctime: 0,
+                atime: 0,
+                flags: 0,
+                children: vec![],
+            },
+        )
+    };
+    let root = assemble(vec![
+        record(0, "root"),
+        record(0, "first"),
+        record(0, "second"),
+        record(1, "a"),
+        record(2, "b"),
+        record(1, "c"),
+    ])
+    .unwrap();
+    assert_eq!(&*root.children[0].name, "first");
+    assert_eq!(&*root.children[0].children[0].name, "a");
+    assert_eq!(&*root.children[0].children[1].name, "c");
+    assert_eq!(&*root.children[1].children[0].name, "b");
 }

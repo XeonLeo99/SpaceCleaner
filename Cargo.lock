@@ -4524,7 +4524,7 @@ dependencies = [
 
 [[package]]
 name = "space-ai"
-version = "0.4.0-beta.1"
+version = "0.4.0-beta.2"
 dependencies = [
  "anyhow",
  "reqwest",
@@ -4540,7 +4540,7 @@ dependencies = [
 
 [[package]]
 name = "space-app"
-version = "0.4.0-beta.1"
+version = "0.4.0-beta.2"
 dependencies = [
  "anyhow",
  "gpui",
@@ -4555,11 +4555,13 @@ dependencies = [
 
 [[package]]
 name = "space-core"
-version = "0.4.0-beta.1"
+version = "0.4.0-beta.2"
 dependencies = [
+ "flate2",
  "ntfs-reader",
  "rayon",
  "serde",
+ "tempfile",
  "windows-sys 0.59.0",
  "xxhash-rust",
 ]

@@ -134,7 +134,7 @@ pub(crate) struct ActiveScan {
     pub(crate) analyze: bool,
     pub(crate) target: PathBuf,
     pub(crate) progress: Arc<ScanProgress>,
-    rx: Receiver<Result<workspace::PreparedScan, String>>,
+    rx: Receiver<Result<workspace::CompletedScan, String>>,
 }
 
 pub(crate) struct ActiveDupes {
@@ -196,6 +196,7 @@ pub(crate) enum AsyncAiMsg {
 }
 
 pub struct SpaceCleanerApp {
+    pub(crate) view_jobs: workspace::ViewJobs,
     pub(crate) impact: impact::Impact,
     pub(crate) trends: trends::Trends,
     pub(crate) insights: insights::Insights,
@@ -226,7 +227,7 @@ pub struct SpaceCleanerApp {
     pub(crate) background_scan: Option<ActiveScan>,
     pub(crate) rank_limit: usize,
     pub(crate) rank_desc: bool,
-    pub(crate) ranking_cache: RefCell<Option<workspace::Ranking>>,
+    pub(crate) ranking_cache: Option<workspace::Ranking>,
     pub(crate) dup_scope: Option<u32>,
     pub(crate) dup_limit: usize,
     pub(crate) changes_limit: usize,
@@ -377,6 +378,7 @@ impl SpaceCleanerApp {
         let cleanup_history: Vec<CleanupBatchReport> =
             read_private("cleanup.dat").unwrap_or_default();
         let mut app = Self {
+            view_jobs: Default::default(),
             impact: impact::Impact::load(&cleanup_history),
             trends: Default::default(),
             insights: insights::Insights::from_defaults(persisted.prefs.planning.as_ref()),
@@ -554,7 +556,12 @@ impl Render for SpaceCleanerApp {
         let size = window.viewport_size();
         self.viewport = (size.width.into(), size.height.into());
         self.fit_panels();
-        self.list_rows();
+        if self.active_scan.is_none() {
+            self.prepare_view(cx);
+            if !self.view_jobs.filtering() {
+                self.list_rows();
+            }
+        }
         let mut theme = AppleTheme::from_mode(self.theme_mode);
         theme.spacing = match self.persisted.prefs.density {
             space_ai::store::Density::Compact => 3.,

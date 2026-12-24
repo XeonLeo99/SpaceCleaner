@@ -270,7 +270,7 @@ fn scan_dir(
     md: &fs::Metadata,
     cluster: u64,
 ) -> RawNode {
-    let meta = extract_meta(path, md, cluster, progress);
+    let meta = extract_meta(|| path, md, cluster, progress);
     let mut node = RawNode {
         name,
         kind: NodeKind::Dir,
@@ -321,8 +321,9 @@ fn scan_dir(
                 continue;
             }
         };
-        let child_path = entry.path();
-        let cmeta = extract_meta(&child_path, &emd, cluster, progress);
+        // Most files only need the metadata returned by enumeration. Build a
+        // full Windows path only for directory descent or sparse allocation.
+        let cmeta = extract_meta(|| entry.path(), &emd, cluster, progress);
         let ft = emd.file_type();
 
         if ft.is_symlink() || (cmeta.flags & F_REPARSE != 0 && ft.is_dir()) {
@@ -341,7 +342,7 @@ fn scan_dir(
         }
 
         if ft.is_dir() {
-            subdirs.push((child_path, child_name, emd));
+            subdirs.push((entry.path(), child_name, emd));
             continue;
         }
 
@@ -394,8 +395,8 @@ struct EntryMeta {
 }
 
 #[cfg(windows)]
-pub(crate) fn allocation(
-    path: &Path,
+pub(crate) fn allocation<P: AsRef<Path>>(
+    path: impl FnOnce() -> P,
     attrs: u32,
     apparent: u64,
     cluster: u64,
@@ -408,7 +409,12 @@ pub(crate) fn allocation(
         INVALID_FILE_SIZE,
     };
     if attrs & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE) != 0 {
-        let wide: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let wide: Vec<_> = path()
+            .as_ref()
+            .as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect();
         let mut high = 0;
         let low = unsafe {
             windows_sys::Win32::Foundation::SetLastError(0);
@@ -426,8 +432,8 @@ pub(crate) fn allocation(
 }
 
 #[cfg(windows)]
-fn extract_meta(
-    path: &Path,
+fn extract_meta<P: AsRef<Path>>(
+    path: impl FnOnce() -> P,
     md: &fs::Metadata,
     cluster: u64,
     progress: &ScanProgress,
@@ -479,8 +485,8 @@ fn extract_meta(
 }
 
 #[cfg(not(windows))]
-fn extract_meta(
-    _path: &Path,
+fn extract_meta<P: AsRef<Path>>(
+    _path: impl FnOnce() -> P,
     md: &fs::Metadata,
     _cluster: u64,
     _progress: &ScanProgress,

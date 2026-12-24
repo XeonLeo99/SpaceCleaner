@@ -185,7 +185,7 @@ fn available_path(tree: &Tree, mut id: u32) -> bool {
         if id == tree.root {
             return true;
         }
-        if !knowledge::valid_component(&node.name) {
+        if !knowledge::valid_component(node.name()) {
             return false;
         }
         id = node.parent;
@@ -205,11 +205,11 @@ fn subtree_blocked(tree: &Tree, root: u32) -> bool {
         let node = &tree.nodes[id as usize];
         if !ordinary(node)
             || node.flags & F_INCOMPLETE != 0
-            || !knowledge::valid_component(&node.name)
+            || !knowledge::valid_component(node.name())
         {
             return true;
         }
-        let Ok(state) = parent.descend(&node.lname) else {
+        let Ok(state) = parent.descend(node.lname()) else {
             return true;
         };
         stack.extend(node.children.iter().map(|&child| (child, state)));
@@ -314,14 +314,14 @@ pub fn quick_scan_subtree(
                 if vals.size[child as usize] < min_bytes || n.is_pseudo() {
                     continue;
                 }
-                let Ok(next) = state.descend(&n.lname) else {
+                let Ok(next) = state.descend(n.lname()) else {
                     report.protected_redline_count += 1;
                     continue;
                 };
                 // Catalog paths name directories. A file can inherit a cache
                 // scope (when focused inside one), but never start such a scope.
                 if n.is_dir() || hit.is_some_and(|h| h.actionable()) {
-                    stack.push((child, next, hit.map(|h| h.child(&n.lname))));
+                    stack.push((child, next, hit.map(|h| h.child(n.lname()))));
                 }
             }
         }

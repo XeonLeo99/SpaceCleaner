@@ -267,6 +267,12 @@ impl SpaceCleanerApp {
             return home.into_any_element();
         };
 
+        if self.view_jobs.filtering() && matches!(self.tab, MainTab::Treemap | MainTab::Ranking) {
+            return column()
+                .p(px(12.))
+                .child(note("正在更新筛选结果…", theme))
+                .into_any_element();
+        }
         match self.tab {
             MainTab::Treemap => {
                 use crate::app::explorer::Mode;
@@ -285,7 +291,7 @@ impl SpaceCleanerApp {
                         .cleanup_items
                         .iter()
                         .filter(|i| i.selected)
-                        .filter_map(|i| tree.find_node_by_path(std::path::Path::new(&i.path)))
+                        .map(|i| i.node)
                         .collect(),
                     protected: self.persisted.prefs.protected.clone(),
                     tree: tree.clone(),
@@ -400,7 +406,7 @@ impl SpaceCleanerApp {
             .child(
                 row()
                     .flex_nowrap()
-                    .child(heading(node.name.to_string(), t).flex_1().truncate())
+                    .child(heading(node.name().to_string(), t).flex_1().truncate())
                     .child(label(tag, t).flex_shrink_0().text_color(t.accent)),
             )
             .child(label(subtitle, t).text_ellipsis_middle())
@@ -429,7 +435,12 @@ impl SpaceCleanerApp {
     fn ranking(&self, t: AppleTheme, cx: &mut Context<Self>) -> AnyElement {
         let tree = self.tree.as_ref().unwrap();
         let vals = self.vals.as_ref().unwrap();
-        let ranking = self.ranked_files();
+        let Some(ranking) = &self.ranking_cache else {
+            return column()
+                .p(px(12.))
+                .child(note("正在整理大文件…", t))
+                .into_any_element();
+        };
         let count = ranking.count;
         let mut pane = scroll("ranking").child(
             row()
@@ -737,7 +748,7 @@ impl SpaceCleanerApp {
                 a.close_context_menu();
                 cx.notify();
             }))
-            .child(heading(n.name.to_string(), t).truncate());
+            .child(heading(n.name().to_string(), t).truncate());
         if n.is_dir() {
             popup = popup
                 .child(btn("enter-dir", "进入目录", t, cx, move |a, _| {

@@ -53,10 +53,13 @@ pub struct DriveInfo {
 
 #[derive(Clone)]
 pub struct Node {
-    pub name: Box<str>,
-    pub lname: Box<str>,
+    // Original UTF-8 followed by the folded spelling only when it differs.
+    // Windows component lengths (and even extended paths) fit in u32.
+    names: Box<str>,
+    original_len: u32,
     pub parent: u32,
-    pub children: Vec<u32>,
+    pub children: Box<[u32]>,
+    end: u32,
     pub kind: NodeKind,
     pub flags: u8,
     pub alloc: u64,
@@ -67,6 +70,31 @@ pub struct Node {
 }
 
 impl Node {
+    pub fn name(&self) -> &str {
+        &self.names[..self.original_len as usize]
+    }
+    pub fn lname(&self) -> &str {
+        let tail = &self.names[self.original_len as usize..];
+        if tail.is_empty() { &self.names } else { tail }
+    }
+    fn pack_name(name: Box<str>) -> Box<str> {
+        if name.is_ascii() {
+            if !name.bytes().any(|b| b.is_ascii_uppercase()) {
+                return name;
+            }
+            let mut both = String::with_capacity(name.len() * 2);
+            both.push_str(&name);
+            both.push_str(&name);
+            both[name.len()..].make_ascii_lowercase();
+            return both.into_boxed_str();
+        }
+        let lower = name.to_lowercase();
+        if lower == name.as_ref() {
+            name
+        } else {
+            format!("{name}{lower}").into()
+        }
+    }
     pub fn is_dir(&self) -> bool {
         self.kind == NodeKind::Dir
     }
@@ -101,12 +129,14 @@ impl Node {
 
 pub struct Values {
     pub size: Vec<u64>,
-    pub files: Vec<u64>,
+    // There cannot be more files than addressable arena nodes.
+    pub files: std::sync::Arc<Vec<u32>>,
 }
 
 #[derive(Clone)]
 pub struct Tree {
     pub nodes: Vec<Node>,
+    pub(crate) directories: Vec<u32>,
     pub root: u32,
     pub root_path: PathBuf,
     pub free_id: u32,
@@ -117,10 +147,15 @@ pub struct Tree {
 
 impl Tree {
     pub fn from_scan(raw: RawNode, root_path: PathBuf) -> Self {
+        Self::from_scan_with_hint(raw, root_path, 4096)
+    }
+
+    pub fn from_scan_with_hint(raw: RawNode, root_path: PathBuf, estimated_nodes: usize) -> Self {
         let is_drive_root = is_windows_drive_root(&root_path);
         let space = query_fs_space(&root_path);
         let mut tree = Self {
-            nodes: Vec::with_capacity(4096),
+            nodes: Vec::with_capacity(estimated_nodes.saturating_add(2)),
+            directories: Vec::new(),
             root: 0,
             root_path,
             free_id: NONE,
@@ -128,22 +163,40 @@ impl Tree {
             space,
             is_drive_root,
         };
-        tree.root = tree.insert_raw(raw, NONE);
-        tree.attach_pseudo_nodes();
+        let scanned = tree.insert_raw(raw);
+        tree.attach_pseudo_nodes(scanned);
+        tree.nodes[0].end = tree.nodes.len() as u32;
+        if tree.nodes.capacity() - tree.nodes.len() > tree.nodes.len() / 8 {
+            tree.nodes.shrink_to_fit();
+        }
         tree
     }
 
-    fn insert_raw(&mut self, raw: RawNode, root_parent: u32) -> u32 {
-        let root_id = self.nodes.len() as u32;
-        let mut stack: Vec<(RawNode, u32)> = vec![(raw, root_parent)];
-        while let Some((cur, parent)) = stack.pop() {
+    fn insert_raw(&mut self, raw: RawNode) -> u64 {
+        // Keep iterators over the existing buffers rather than copying every
+        // sibling into a second stack. Preorder makes each subtree contiguous.
+        let mut stack = vec![(NONE, vec![raw].into_iter().enumerate())];
+        let mut scanned = 0u64;
+        while let Some((parent, children)) = stack.last_mut() {
+            let parent = *parent;
+            let Some((index, cur)) = children.next() else {
+                if parent != NONE {
+                    self.nodes[parent as usize].end = self.nodes.len() as u32;
+                }
+                stack.pop();
+                continue;
+            };
             let id = self.nodes.len() as u32;
-            let lname = cur.name.to_lowercase().into_boxed_str();
+            if cur.kind == NodeKind::Dir {
+                self.directories.push(id);
+            }
+            scanned = scanned.saturating_add(cur.alloc);
             self.nodes.push(Node {
-                name: cur.name,
-                lname,
+                original_len: cur.name.len() as u32,
+                names: Node::pack_name(cur.name),
                 parent,
-                children: Vec::with_capacity(cur.children.len()),
+                children: vec![0; cur.children.len()].into_boxed_slice(),
+                end: id + 1,
                 kind: cur.kind,
                 flags: cur.flags,
                 alloc: cur.alloc,
@@ -153,34 +206,37 @@ impl Tree {
                 atime: cur.atime,
             });
             if parent != NONE {
-                self.nodes[parent as usize].children.push(id);
+                self.nodes[parent as usize].children[index] = id;
             }
-            for child in cur.children.into_iter().rev() {
-                stack.push((child, id));
+            if !cur.children.is_empty() {
+                stack.push((id, cur.children.into_iter().enumerate()));
             }
         }
-        root_id
+        scanned
     }
 
-    fn attach_pseudo_nodes(&mut self) {
+    fn attach_pseudo_nodes(&mut self, scanned: u64) {
         if !self.is_drive_root {
             return;
         }
         let Some(space) = self.space else { return };
-        let scanned = self.sum_real_alloc(self.root);
         let unknown = space.used.saturating_sub(scanned);
         let root = self.root;
         self.free_id = self.push_pseudo(root, "<可用空间>", NodeKind::Free, space.avail);
         self.unknown_id = self.push_pseudo(root, "<未知 / 无权限空间>", NodeKind::Unknown, unknown);
+        let mut children = std::mem::take(&mut self.nodes[root as usize].children).into_vec();
+        children.extend([self.free_id, self.unknown_id]);
+        self.nodes[root as usize].children = children.into_boxed_slice();
     }
 
     fn push_pseudo(&mut self, parent: u32, name: &str, kind: NodeKind, bytes: u64) -> u32 {
         let id = self.nodes.len() as u32;
         self.nodes.push(Node {
-            name: name.into(),
-            lname: name.to_lowercase().into(),
+            original_len: name.len() as u32,
+            names: Node::pack_name(name.into()),
             parent,
-            children: Vec::new(),
+            children: Default::default(),
+            end: id + 1,
             kind,
             flags: 0,
             alloc: bytes,
@@ -189,22 +245,11 @@ impl Tree {
             ctime: 0,
             atime: 0,
         });
-        self.nodes[parent as usize].children.push(id);
         id
     }
 
-    fn sum_real_alloc(&self, start: u32) -> u64 {
-        let mut total = 0u64;
-        let mut stack = vec![start];
-        while let Some(id) = stack.pop() {
-            let n = &self.nodes[id as usize];
-            if n.is_pseudo() {
-                continue;
-            }
-            total = total.saturating_add(n.alloc);
-            stack.extend_from_slice(&n.children);
-        }
-        total
+    pub fn subtree(&self, start: u32) -> std::ops::Range<u32> {
+        start..self.nodes[start as usize].end
     }
 
     pub fn path_of(&self, id: u32) -> PathBuf {
@@ -215,7 +260,7 @@ impl Tree {
         let mut cur = id;
         while cur != NONE && cur != self.root {
             let n = &self.nodes[cur as usize];
-            parts.push(&n.name);
+            parts.push(n.name());
             cur = n.parent;
         }
         let mut out = self.root_path.clone();
@@ -227,12 +272,12 @@ impl Tree {
 
     pub fn chain_label(&self, start: u32, end: u32) -> String {
         if start == end {
-            return self.nodes[end as usize].name.to_string();
+            return self.nodes[end as usize].name().to_string();
         }
         let mut parts: Vec<&str> = Vec::new();
         let mut cur = end;
         while cur != NONE {
-            parts.push(&self.nodes[cur as usize].name);
+            parts.push(self.nodes[cur as usize].name());
             if cur == start {
                 break;
             }
@@ -247,7 +292,7 @@ impl Tree {
         let mut cur = id;
         while cur != NONE {
             let n = &self.nodes[cur as usize];
-            out.push((cur, n.name.to_string()));
+            out.push((cur, n.name().to_string()));
             if cur == self.root {
                 break;
             }
@@ -266,92 +311,73 @@ impl Tree {
     ) -> Values {
         let len = self.nodes.len();
         let mut size = vec![0u64; len];
-        let mut files = vec![0u64; len];
+        let mut files = vec![0u32; len];
         let active = filter.is_active();
-
-        // Build BFS/DFS order so reversing yields strict post-order without recursion.
-        let mut order = Vec::with_capacity(len);
-        let mut hidden_ancestor = vec![false; len];
-        let mut rel_paths: Vec<String> = if active && filter.needs_path {
-            vec![String::new(); len]
-        } else {
-            Vec::new()
+        // Only path/hidden queries need a forward pass. Each directory frame
+        // expires at its exclusive end; no per-file paths or traversal order.
+        let contextual = active && (filter.needs_path || filter.needs_hidden);
+        let matches = |node: &Node, path: Option<&str>, hidden: bool| {
+            filter.matches(&FileProbe {
+                lname: node.lname(),
+                rel_path: path,
+                size: node.own_size(mode),
+                mtime: node.mtime,
+                ctime: node.ctime,
+                atime: node.atime,
+                hidden,
+            })
         };
-
-        let mut stack = vec![self.root];
-        while let Some(id) = stack.pop() {
-            order.push(id);
-            let node = &self.nodes[id as usize];
-            let self_hidden = hidden_ancestor[id as usize] || node.is_hidden();
-            for &child in &node.children {
-                if active && filter.needs_hidden {
-                    hidden_ancestor[child as usize] = self_hidden;
+        if contextual {
+            let mut path = String::new();
+            let mut frames = vec![(len, 0, false)];
+            for (id, node) in self.nodes.iter().enumerate() {
+                while frames.last().unwrap().0 <= id {
+                    frames.pop();
                 }
-                if active && filter.needs_path {
-                    let parent_p = &rel_paths[id as usize];
-                    let cname = &self.nodes[child as usize].lname;
-                    rel_paths[child as usize] = if parent_p.is_empty() {
-                        format!("/{cname}")
-                    } else {
-                        format!("{parent_p}/{cname}")
-                    };
+                let (_, prefix, parent_hidden) = *frames.last().unwrap();
+                let hidden = parent_hidden || node.is_hidden();
+                if filter.needs_path && node.parent != NONE {
+                    path.truncate(prefix);
+                    path.push('/');
+                    path.push_str(node.lname());
                 }
-                stack.push(child);
-            }
-        }
-
-        for &id in order.iter().rev() {
-            let node = &self.nodes[id as usize];
-            match node.kind {
-                NodeKind::Free => {
-                    if !active && include_free {
-                        size[id as usize] = node.own_size(mode);
-                    }
-                }
-                NodeKind::Unknown => {
-                    if !active && include_unknown {
-                        size[id as usize] = node.own_size(mode);
-                    }
-                }
-                NodeKind::Dir => {
-                    let mut total_size = 0u64;
-                    let mut total_files = 0u64;
-                    for &c in &node.children {
-                        total_size = total_size.saturating_add(size[c as usize]);
-                        total_files = total_files.saturating_add(files[c as usize]);
-                    }
-                    size[id as usize] = total_size;
-                    files[id as usize] = total_files;
-                }
-                NodeKind::File | NodeKind::Link | NodeKind::Other => {
-                    let own = node.own_size(mode);
-                    if active {
-                        let probe = FileProbe {
-                            lname: &node.lname,
-                            rel_path: if filter.needs_path {
-                                Some(rel_paths[id as usize].as_str())
-                            } else {
-                                None
-                            },
-                            size: own,
-                            mtime: node.mtime,
-                            ctime: node.ctime,
-                            atime: node.atime,
-                            hidden: hidden_ancestor[id as usize] || node.is_hidden(),
-                        };
-                        if filter.matches(&probe) {
-                            size[id as usize] = own;
-                            files[id as usize] = 1;
-                        }
-                    } else {
-                        size[id as usize] = own;
-                        files[id as usize] = 1;
-                    }
+                if node.is_dir() {
+                    frames.push((node.end as usize, path.len(), hidden));
+                } else if !node.is_pseudo()
+                    && matches(node, filter.needs_path.then_some(path.as_str()), hidden)
+                {
+                    files[id] = 1;
+                    size[id] = node.own_size(mode);
                 }
             }
         }
-
-        Values { size, files }
+        for (id, node) in self.nodes.iter().enumerate().rev() {
+            if !contextual && !node.is_dir() {
+                if node.is_pseudo() {
+                    if !active
+                        && (if node.kind == NodeKind::Free {
+                            include_free
+                        } else {
+                            include_unknown
+                        })
+                    {
+                        size[id] = node.own_size(mode);
+                    }
+                } else if !active || matches(node, None, node.is_hidden()) {
+                    files[id] = 1;
+                    size[id] = node.own_size(mode);
+                }
+            }
+            if node.parent != NONE {
+                let parent = node.parent as usize;
+                size[parent] = size[parent].saturating_add(size[id]);
+                files[parent] += files[id];
+            }
+        }
+        Values {
+            size,
+            files: std::sync::Arc::new(files),
+        }
     }
 
     pub fn zero_out_subtree(&mut self, start: u32) {
@@ -387,34 +413,18 @@ impl Tree {
                 .children
                 .iter()
                 .copied()
-                .find(|&c| self.nodes[c as usize].lname.as_ref() == seg)?;
+                .find(|&c| self.nodes[c as usize].lname() == seg)?;
             cur = next;
         }
         Some(cur)
     }
 
     pub fn top_largest_files(&self, start: u32, mode: SizeMode, limit: usize) -> Vec<(u32, u64)> {
-        let mut items = Vec::new();
-        let mut stack = vec![start];
-        while let Some(id) = stack.pop() {
-            let n = &self.nodes[id as usize];
-            if n.is_dir() {
-                stack.extend_from_slice(&n.children);
-            } else if n.kind == NodeKind::File {
-                let s = n.own_size(mode);
-                if s > 0 {
-                    items.push((id, s));
-                }
-            }
-        }
-        if items.len() > limit {
-            items.select_nth_unstable_by_key(limit, |&(id, n)| (std::cmp::Reverse(n), id));
-            items.truncate(limit);
-        }
-        items.sort_unstable_by_key(|&(id, n)| (std::cmp::Reverse(n), id));
-        items
+        self.ranked(start, limit, true, |_, node| {
+            (node.kind == NodeKind::File && node.own_size(mode) > 0).then(|| node.own_size(mode))
+        })
+        .1
     }
-
     pub fn top_largest_dirs(
         &self,
         start: u32,
@@ -422,27 +432,55 @@ impl Tree {
         min_bytes: u64,
         limit: usize,
     ) -> Vec<(u32, u64)> {
-        let mut items = Vec::new();
-        let mut stack = vec![start];
-        while let Some(id) = stack.pop() {
-            let n = &self.nodes[id as usize];
-            if !n.is_dir() {
+        self.ranked(start, limit, true, |id, node| {
+            let size = vals.size[id as usize];
+            (node.is_dir() && id != start && size >= min_bytes).then_some(size)
+        })
+        .1
+    }
+    pub fn ranked_files(
+        &self,
+        start: u32,
+        vals: &Values,
+        limit: usize,
+        descending: bool,
+    ) -> (usize, Vec<(u32, u64)>) {
+        self.ranked(start, limit, descending, |id, node| {
+            let size = vals.size[id as usize];
+            (size > 0 && !node.is_dir() && !node.is_pseudo()).then_some(size)
+        })
+    }
+
+    // O(limit) temporary space even when the scope is an entire drive.
+    fn ranked(
+        &self,
+        start: u32,
+        limit: usize,
+        descending: bool,
+        mut value: impl FnMut(u32, &Node) -> Option<u64>,
+    ) -> (usize, Vec<(u32, u64)>) {
+        let mut heap = std::collections::BinaryHeap::new();
+        let mut count = 0;
+        let key = |n: u64| if descending { !n } else { n };
+        for id in self.subtree(start) {
+            let Some(bytes) = value(id, &self.nodes[id as usize]) else {
                 continue;
+            };
+            count += 1;
+            let entry = (key(bytes), id);
+            if heap.len() < limit {
+                heap.push(entry);
+            } else if heap.peek().is_some_and(|worst| entry < *worst) {
+                *heap.peek_mut().unwrap() = entry;
             }
-            if id != start {
-                let s = vals.size[id as usize];
-                if s >= min_bytes {
-                    items.push((id, s));
-                }
-            }
-            stack.extend_from_slice(&n.children);
         }
-        if items.len() > limit {
-            items.select_nth_unstable_by_key(limit, |&(id, n)| (std::cmp::Reverse(n), id));
-            items.truncate(limit);
-        }
-        items.sort_unstable_by_key(|&(id, n)| (std::cmp::Reverse(n), id));
-        items
+        (
+            count,
+            heap.into_sorted_vec()
+                .into_iter()
+                .map(|(n, id)| (id, key(n)))
+                .collect(),
+        )
     }
 }
 
@@ -791,6 +829,64 @@ mod tests {
     }
 
     #[test]
+    fn contextual_filter_restores_siblings_and_preserves_utf8_and_rank_order() {
+        let folder = |name: &str, flags, children| RawNode {
+            kind: NodeKind::Dir,
+            flags,
+            children,
+            ..mk_file(name, 0, 0)
+        };
+        let raw = folder(
+            "root",
+            0,
+            vec![
+                folder(
+                    "隐藏",
+                    F_HIDDEN,
+                    vec![folder(
+                        "CaChe",
+                        0,
+                        vec![
+                            mk_file("İ.TXT", 9, 1),
+                            mk_file("日志.txt", 9, 1),
+                            mk_file("empty", 0, 1),
+                        ],
+                    )],
+                ),
+                folder("Cache", 0, vec![mk_file("normal.txt", 99, 1)]),
+                mk_file("outside", 5, 1),
+            ],
+        );
+        let tree = Tree::from_scan(raw, r"D:\nonexistent_example".into());
+        assert_eq!(tree.subtree(1), 1..6);
+        assert_eq!(tree.subtree(6), 6..8);
+        assert_eq!(tree.nodes[3].name(), "İ.TXT");
+        assert_eq!(tree.nodes[3].lname(), "i\u{307}.txt");
+        let hidden = tree.compute_values(
+            SizeMode::OnDisk,
+            &Filter::parse("hidden;*/cache/*.txt", 0),
+            false,
+            false,
+        );
+        assert_eq!((hidden.files[0], hidden.size[0]), (2, 18));
+        assert_eq!(hidden.files[6], 0);
+        let all = tree.compute_values(SizeMode::OnDisk, &Filter::default(), false, false);
+        assert_eq!(
+            tree.ranked_files(0, &all, 2, true),
+            (4, vec![(7, 99), (3, 9)])
+        );
+        assert_eq!(
+            tree.ranked_files(0, &all, 2, false),
+            (4, vec![(8, 5), (3, 9)])
+        );
+        assert_eq!(tree.ranked_files(1, &all, 0, true), (2, vec![]));
+        assert_eq!(
+            tree.top_largest_files(1, SizeMode::OnDisk, 4),
+            [(3, 9), (4, 9)]
+        );
+    }
+
+    #[test]
     fn tree_aggregation_and_filter() {
         let raw = RawNode {
             name: "root".into(),
@@ -862,10 +958,7 @@ mod tests {
         assert_eq!(tree.find_node_by_path(Path::new(r"d:\")), Some(tree.root));
         let found = tree.find_node_by_path(Path::new(r"d:\cache\temp.log"));
         assert!(found.is_some());
-        assert_eq!(
-            tree.nodes[found.unwrap() as usize].name.as_ref(),
-            "Temp.log"
-        );
+        assert_eq!(tree.nodes[found.unwrap() as usize].name(), "Temp.log");
         assert!(tree.find_node_by_path(Path::new(r"C:\other")).is_none());
     }
 }

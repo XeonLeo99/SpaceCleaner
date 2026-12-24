@@ -374,9 +374,9 @@ pub fn model_nodes(tree: &Tree) -> Vec<bool> {
         }
         if !marked[id] {
             marked[id] = if node.is_dir() {
-                model_directory(&node.lname)
+                model_directory(node.lname())
             } else {
-                model_file(&node.lname)
+                model_file(node.lname())
             };
         }
         if marked[id] && node.parent != NONE {
@@ -456,8 +456,8 @@ pub fn summarize(tree: &Tree, vals: &Values, root: u32) -> Vec<SoftwareUsage> {
         if hit.has_children() {
             for &child in &node.children {
                 let n = &tree.nodes[child as usize];
-                if n.is_dir() && valid_component(&n.lname) {
-                    let next = hit.child(&n.lname);
+                if n.is_dir() && valid_component(n.lname()) {
+                    let next = hit.child(n.lname());
                     if next.entry.is_some() || next.has_children() {
                         stack.push((child, next, owner));
                     }
@@ -704,7 +704,7 @@ mod tests {
             .nodes
             .iter()
             .zip(marked)
-            .filter_map(|(node, marked)| marked.then_some(node.name.as_ref()))
+            .filter_map(|(node, marked)| marked.then_some(node.name()))
             .collect();
         assert_eq!(
             names,

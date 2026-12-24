@@ -103,6 +103,7 @@ impl SpaceCleanerApp {
         let selected = self.selected_node;
         let mut ids = e.rows.iter().take(e.limit).copied().collect::<Vec<_>>();
         if let Some(id) = selected
+            && tree.nodes[id as usize].parent == e.group.map_or(self.view_root, |g| g.0)
             && !ids.contains(&id)
             && e.rows.contains(&id)
         {
@@ -185,7 +186,7 @@ impl SpaceCleanerApp {
                                 } else {
                                     "·"
                                 },
-                                n.name
+                                n.name()
                             ),
                             t,
                         )

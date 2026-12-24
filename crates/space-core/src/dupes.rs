@@ -46,31 +46,26 @@ pub struct DupProgress {
 }
 
 pub fn collect_candidates(tree: &Tree, start: u32, min_bytes: u64) -> Vec<DupCandidate> {
-    let mut raw: Vec<(u32, u64)> = Vec::new();
-    let mut stack = vec![start];
-    while let Some(id) = stack.pop() {
+    let mut counts: HashMap<u64, u32> = HashMap::new();
+    let mut raw = Vec::new();
+    // Reverse preorder preserves the prior stack walk's order for leaves.
+    for id in tree.subtree(start).rev() {
         let n = &tree.nodes[id as usize];
-        if n.is_dir() {
-            stack.extend_from_slice(&n.children);
-        } else if n.kind == NodeKind::File
+        if n.kind == NodeKind::File
             && n.apparent >= min_bytes
             && n.flags & (crate::model::F_CLOUD_PLACEHOLDER | crate::model::F_REPARSE) == 0
         {
-            raw.push((id, n.apparent));
+            *counts.entry(n.apparent).or_default() += 1;
+            raw.push(id);
         }
     }
 
-    let mut counts: HashMap<u64, u32> = HashMap::new();
-    for &(_, s) in &raw {
-        *counts.entry(s).or_default() += 1;
-    }
-
     raw.into_iter()
-        .filter(|(_, s)| counts[s] > 1)
-        .map(|(node, size)| DupCandidate {
+        .filter(|&node| counts[&tree.nodes[node as usize].apparent] > 1)
+        .map(|node| DupCandidate {
             node,
             path: tree.path_of(node),
-            size,
+            size: tree.nodes[node as usize].apparent,
         })
         .collect()
 }

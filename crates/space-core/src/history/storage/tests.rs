@@ -34,6 +34,44 @@ fn snapshot(time: i64, bytes: u64) -> HistorySnapshot {
 }
 
 #[test]
+fn packed_history_roundtrips_and_corruption_falls_back_to_prior_baseline() {
+    let dir = Sandbox::new();
+    let root = Path::new(r"C:\scope");
+    save_in(&dir.0, root, &snapshot(1, 777)).unwrap();
+    let mut snap = snapshot(2, 10000);
+    for i in 0..500 {
+        snap.sizes
+            .insert(format!("应用程序/同一前缀/缓存/文件夹-{i}"), i * 1024);
+    }
+    snap.incomplete.push("未读取/目录".into());
+    let file = save_in(&dir.0, root, &snap).unwrap();
+    let packed = fs::read(&file).unwrap();
+    let mut raw = Vec::new();
+    write_snapshot(&mut raw, root, &snap).unwrap();
+    assert_eq!(&packed[..6], PACKED);
+    assert!(packed.len() < raw.len());
+    let read = load_snapshot(&file).unwrap();
+    assert_eq!(read.sizes, snap.sizes);
+    assert_eq!(read.incomplete, snap.incomplete);
+    assert_eq!(
+        baseline_in(&dir.0, root, false, 3, 0)
+            .unwrap()
+            .unwrap()
+            .time,
+        2
+    );
+    fs::write(&file, &packed[..packed.len() - 3]).unwrap();
+    assert!(load_snapshot(&file).is_err());
+    assert_eq!(
+        baseline_in(&dir.0, root, false, 3, 0)
+            .unwrap()
+            .unwrap()
+            .time,
+        1
+    );
+}
+
+#[test]
 fn recent_and_daily_retention_is_per_root_and_preserves_readable_days() {
     let dir = Sandbox::new();
     let root = Path::new(r"C:\scope");

@@ -252,10 +252,14 @@ impl SpaceCleanerApp {
             let result =
                 space_core::history::period_baseline(&tree.root_path, elevated, time, days)
                     .map(|baseline| {
-                        baseline.map_or_else(Comparison::default, |previous| Comparison {
-                            baseline: Some(previous.time),
-                            excluded: space_core::history::comparison_exclusions(&tree, &previous),
-                            changes: compute_changes(&tree, &vals, &previous),
+                        baseline.map_or_else(Comparison::default, |previous| {
+                            let (excluded, changes) =
+                                space_core::history::compare(&tree, &vals, &previous);
+                            Comparison {
+                                baseline: Some(previous.time),
+                                excluded,
+                                changes,
+                            }
                         })
                     })
                     .map_err(|e| e.to_string());
