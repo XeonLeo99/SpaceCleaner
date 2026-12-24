@@ -1110,7 +1110,7 @@ impl SpaceCleanerApp {
 
         // Collect deletable individual files from AI hits, target file, or largest files under scope.
         let mut files: Vec<u32> = Vec::new();
-        let mut push_file = |fid: u32| {
+        let push_file = |files: &mut Vec<u32>, fid: u32| {
             let n = &tree.nodes[fid as usize];
             if fid == tree.root || n.is_dir() || n.is_pseudo() || vals.size[fid as usize] == 0 {
                 return;
@@ -1125,17 +1125,17 @@ impl SpaceCleanerApp {
         };
 
         if !tree.nodes[scope_id as usize].is_dir() {
-            push_file(scope_id);
+            push_file(&mut files, scope_id);
         }
         for hit in &r.hits {
             if let Some(fid) = tree.find_node_by_path(std::path::Path::new(&hit.path)) {
-                push_file(fid);
+                push_file(&mut files, fid);
             }
         }
         if let Some(ev) = &r.evidence {
             for src in &ev.sources {
                 if let Some(fid) = src.largest {
-                    push_file(fid);
+                    push_file(&mut files, fid);
                 }
             }
         }
@@ -1144,7 +1144,7 @@ impl SpaceCleanerApp {
                 tree.top_largest_files(scope_id, space_core::model::SizeMode::OnDisk, 5)
             {
                 if bytes >= (1 << 20) {
-                    push_file(fid);
+                    push_file(&mut files, fid);
                 }
             }
         }
