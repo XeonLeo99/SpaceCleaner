@@ -36,15 +36,14 @@ impl PreparedScan {
         } else {
             full.clone()
         };
-        let report = quick_scan_tree(&tree, &full, 10 * 1024 * 1024);
+        let report = quick_scan_tree(&tree, &full, 1 << 20);
         let protected_count = report.protected_redline_count;
         let candidates = report
             .tier0
             .into_iter()
             .chain(report.tier1)
             .chain(report.tier2)
-            .filter_map(|c| tree.find_node_by_path(Path::new(&c.path)))
-            .filter_map(|id| cleanup::candidate(&tree, &full, id, false))
+            .filter_map(|c| cleanup::candidate(&tree, &full, c.node, false))
             .collect();
         Self {
             inventory: Arc::new(insights::Inventory::build(&tree, &full)),
@@ -960,9 +959,21 @@ impl SpaceCleanerApp {
         let root = self.view_root;
         let progress = Arc::new(DupProgress::default());
         let p2 = progress.clone();
+        let blocked = self
+            .persisted
+            .prefs
+            .protected
+            .iter()
+            .chain(&self.persisted.prefs.ignored)
+            .cloned()
+            .collect::<Vec<_>>();
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let groups = find_duplicates(collect_candidates(&tree, root, min_bytes), p2);
+            let mut files = collect_candidates(&tree, root, min_bytes);
+            files.retain(|file| {
+                !overlaps(&file.path, &blocked) && check_hard_redline(&file.path).is_none()
+            });
+            let groups = find_duplicates(files, p2);
             let _ = tx.send(groups);
         });
         self.active_dupes = Some(ActiveDupes {

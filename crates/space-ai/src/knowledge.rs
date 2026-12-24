@@ -510,6 +510,9 @@ mod tests {
                     | "%SystemRoot%/SoftwareDistribution/Download"
                     | "%SystemRoot%/Temp"
                     | "%LOCALAPPDATA%/CrashDumps"
+                    | "%LOCALAPPDATA%/D3DSCache"
+                    | "%LOCALAPPDATA%/Google/Chrome/User Data/{profile}/Cache/Cache_Data"
+                    | "%LOCALAPPDATA%/Microsoft/Edge/User Data/{profile}/Cache/Cache_Data"
                     | "%LOCALAPPDATA%/Temp"
                     | "%LOCALAPPDATA%/pip/Cache"
                     | "%LOCALAPPDATA%/npm-cache"
@@ -543,6 +546,30 @@ mod tests {
         }
     }
 
+    #[test]
+    fn web_cache_authority_stops_at_exact_profile_data_boundaries() {
+        for browser in ["Google/Chrome", "Microsoft/Edge"] {
+            let root = format!("D:/Users/Ann/AppData/Local/{browser}/User Data");
+            assert_eq!(
+                classify_path(Path::new(&format!("{root}/Profile 3/Cache/Cache_Data")))
+                    .unwrap()
+                    .tier,
+                RiskTier::Tier0Safe
+            );
+            for tail in [
+                "Default/Cache",
+                "Default/Cache/Cache_Data_old",
+                "Profile abc/Cache/Cache_Data",
+                "Default/Network/Cookies",
+                "Default/Service Worker/CacheStorage",
+            ] {
+                assert!(classify_path(Path::new(&format!("{root}/{tail}"))).is_none());
+            }
+        }
+        for path in [r"D:\cash", r"D:\cache\Cache_Data", r"D:\games\D3DSCache"] {
+            assert!(classify_path(Path::new(path)).is_none());
+        }
+    }
     #[test]
     fn multiple_users_and_profiles_are_component_bounded() {
         for (user, profile) in [

@@ -1,6 +1,36 @@
 //! Select a small, question-specific context from the current scan.
 use super::*;
 
+pub(super) fn needs_diagnosis(question: &str) -> bool {
+    [
+        "能删",
+        "可以删",
+        "能清理",
+        "可以清理",
+        "怎么清理",
+        "哪些缓存",
+        "为什么占用",
+        "为什么增长",
+        "增长原因",
+        "为什么变大",
+        "空间诊断",
+        "分析占用",
+        "怎么腾",
+        "清理建议",
+        "清理哪些",
+        "能清哪些",
+        "能清多少",
+        "能释放多少",
+        "清理项",
+    ]
+    .iter()
+    .any(|term| question.contains(term))
+        || (question.contains("为什么")
+            && ["增长", "变大", "涨了"]
+                .iter()
+                .any(|term| question.contains(term)))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Focus {
     Overview,
@@ -70,7 +100,7 @@ pub(super) fn select_growth(
     scope: &Path,
 ) -> Vec<FolderChange> {
     let mut selected = Vec::<PathBuf>::new();
-    changes
+    let mut rows: Vec<_> = changes
         .iter()
         .filter(|c| {
             if c.delta_bytes <= 0 || c.node_id.is_none() {
@@ -78,7 +108,6 @@ pub(super) fn select_growth(
             }
             let path = root.join(&c.rel_path);
             if !path.starts_with(scope)
-                || path == scope
                 || check_hard_redline(&path).is_some()
                 || selected
                     .iter()
@@ -91,12 +120,56 @@ pub(super) fn select_growth(
         })
         .take(6)
         .cloned()
-        .collect()
+        .collect();
+    // Follow the dominant growth chain rather than stopping at Users or
+    // AppData. Only substitute a descendant with the same measured increase.
+    for row in &mut rows {
+        let parent = Path::new(&row.rel_path);
+        if let Some(child) = changes
+            .iter()
+            .filter(|c| {
+                c.node_id.is_some()
+                    && c.delta_bytes == row.delta_bytes
+                    && Path::new(&c.rel_path).starts_with(parent)
+                    && check_hard_redline(&root.join(&c.rel_path)).is_none()
+            })
+            .max_by_key(|c| c.rel_path.len())
+        {
+            *row = child.clone();
+        }
+    }
+    rows
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn equal_growth_is_traced_to_the_specific_directory() {
+        let rows = ["Users", "Users/A", "Users/A/CrashDumps", "other"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, path)| FolderChange {
+                rel_path: path.into(),
+                node_id: Some(index as u32 + 1),
+                now_bytes: 80,
+                before_bytes: 20,
+                delta_bytes: 60,
+            })
+            .collect::<Vec<_>>();
+        let root = Path::new(r"D:\");
+        let selected = select_growth(&rows, root, root);
+        assert_eq!(
+            selected
+                .iter()
+                .map(|r| r.rel_path.as_str())
+                .collect::<Vec<_>>(),
+            ["Users/A/CrashDumps", "other"]
+        );
+        assert!(needs_diagnosis("为什么这个目录增长这么多？"));
+        assert!(needs_diagnosis("这几个哪些能删？"));
+        assert!(!needs_diagnosis("备份在哪里？"));
+    }
     #[test]
     fn growth_does_not_double_count_or_mix_scopes() {
         let changes = [
@@ -117,9 +190,8 @@ mod tests {
         let root = Path::new(r"D:\scan");
         let rows = select_growth(&changes, root, root);
         assert_eq!(rows.iter().map(|c| c.delta_bytes).sum::<i64>(), 130);
-        assert_eq!(
-            select_growth(&changes, root, &root.join("apps"))[0].rel_path,
-            "apps/log"
-        );
+        let scoped = select_growth(&changes, root, &root.join("apps"));
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].rel_path, "apps");
     }
 }

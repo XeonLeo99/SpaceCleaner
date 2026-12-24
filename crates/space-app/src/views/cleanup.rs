@@ -291,7 +291,11 @@ impl SpaceCleanerApp {
                 }
                 if !pending {
                     let summary = if self.ai_only {
-                        format!("本次 AI 低风险建议 · {} 项", self.ai_matches.len())
+                        if self.low_only {
+                            format!("本次诊断 · {} 项低风险建议", self.ai_matches.len())
+                        } else {
+                            format!("本次诊断 · {} 项需备份", self.assistant.local_review.len())
+                        }
                     } else {
                         format!(
                             "候选 {} 项 · 受保护 {} 处",
@@ -338,12 +342,17 @@ impl SpaceCleanerApp {
                         .cleanup_items
                         .iter()
                         .enumerate()
-                        .filter(|(_, i)| {
+                        .filter(|(idx, i)| {
                             i.tier == tier
                                 && if pending {
                                     i.selected
                                 } else {
-                                    !self.ai_only || self.ai_matches.contains(&i.path)
+                                    !self.ai_only
+                                        || if self.low_only {
+                                            self.ai_matches.contains(&i.path)
+                                        } else {
+                                            self.assistant.local_review.contains(idx)
+                                        }
                                 }
                         })
                         .collect();

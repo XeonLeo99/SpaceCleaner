@@ -140,6 +140,9 @@ pub fn classify_path(path: &Path) -> Option<RuleMatch> {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct QuickCandidate {
+    // Scan-local only: never reuse a node ID from a persisted or remote report.
+    #[serde(skip)]
+    pub node: u32,
     pub path: String,
     pub bytes: u64,
     pub tier: RiskTier,
@@ -170,6 +173,52 @@ impl QuickScanReport {
 fn ordinary(node: &Node) -> bool {
     matches!(node.kind, NodeKind::Dir | NodeKind::File)
         && node.flags & (F_REPARSE | F_DENIED | F_CLOUD_PLACEHOLDER) == 0
+}
+
+/// Walk visible regular files using the existing lowercase arena and redline
+/// state. This is metadata inspection only, not permission to clean a path.
+pub fn inspectable_files(tree: &Tree, root: u32) -> impl Iterator<Item = u32> + '_ {
+    let mut frames = Vec::new();
+    let mut id = root;
+    if available_path(tree, root)
+        && let Ok(state) = Parent::at(&tree.path_of(root).to_string_lossy().to_lowercase())
+    {
+        frames.push((tree.subtree(root).end, state));
+    }
+    std::iter::from_fn(move || {
+        loop {
+            let &(end, parent) = frames.last()?;
+            if id >= end {
+                frames.pop();
+                continue;
+            }
+            let current = id;
+            let node = &tree.nodes[current as usize];
+            id = tree.subtree(current).end;
+            if !ordinary(node) {
+                continue;
+            }
+            let state = if current == root {
+                parent
+            } else {
+                if !knowledge::valid_component(node.name()) {
+                    continue;
+                }
+                let Ok(next) = parent.descend(node.lname()) else {
+                    continue;
+                };
+                next
+            };
+            if node.is_dir() {
+                if current != root {
+                    frames.push((id, state));
+                }
+                id = current + 1;
+            } else if node.flags & F_INCOMPLETE == 0 {
+                return Some(current);
+            }
+        }
+    })
 }
 
 // Validate the ancestry before assembling a path. A focused scan may start
@@ -261,6 +310,71 @@ pub fn quick_scan_tree(tree: &Tree, vals: &Values, min_bytes: u64) -> QuickScanR
     quick_scan_subtree(tree, vals, tree.root, min_bytes)
 }
 
+// A blocked child disqualifies a bulk action, not an independent old file in
+// a verified cache. Never recurse into a blocked subtree, never substitute
+// direct deletion for a tool-specific purge, and keep this shortlist bounded.
+fn collect_isolated_files(
+    tree: &Tree,
+    vals: &Values,
+    id: u32,
+    min_bytes: u64,
+    report: &mut QuickScanReport,
+) {
+    let path = tree.path_of(id);
+    if !tree.nodes[id as usize].is_dir()
+        || !available_path(tree, id)
+        || !classify_path(&path).is_some_and(|r| r.tier == RiskTier::Tier0Safe)
+    {
+        return;
+    }
+    let extension = match tree.nodes[id as usize].lname() {
+        "temp" => "tmp",
+        "crashdumps" | "minidump" => "dmp",
+        _ => return,
+    };
+    let cutoff = space_core::model::now_unix_secs() - 7 * 86400;
+    let mut top = std::collections::BinaryHeap::new();
+    for &child in &tree.nodes[id as usize].children {
+        let n = &tree.nodes[child as usize];
+        if n.kind != NodeKind::File
+            || !ordinary(n)
+            || n.added() <= 0
+            || n.added() > cutoff
+            || vals.size[child as usize] < min_bytes.max(1 << 20)
+            || n.lname()
+                .rsplit_once('.')
+                .is_none_or(|(_, ext)| ext != extension)
+        {
+            continue;
+        }
+        let Some((_, Some(rule))) = checked_target(tree, child) else {
+            continue;
+        };
+        if rule.tier != RiskTier::Tier0Safe {
+            continue;
+        }
+        top.push((std::cmp::Reverse(vals.size[child as usize]), child));
+        if top.len() > 20 {
+            top.pop();
+        }
+    }
+    for (std::cmp::Reverse(bytes), node) in top.into_sorted_vec() {
+        let file = tree.path_of(node);
+        let Some(rule) = classify_path(&file) else {
+            continue;
+        };
+        report.tier0.push(QuickCandidate {
+            node,
+            path: file.display().to_string(),
+            bytes,
+            tier: rule.tier,
+            title: rule.title.into(),
+            side_effect: rule.side_effect.into(),
+            recommended_action: rule.recommended_action.into(),
+        });
+    }
+}
+
 pub fn quick_scan_subtree(
     tree: &Tree,
     vals: &Values,
@@ -289,6 +403,7 @@ pub fn quick_scan_subtree(
         if id != start && hit.is_some_and(|h| h.actionable()) {
             if let Some((p, Some(m))) = checked_target(tree, id) {
                 let cand = QuickCandidate {
+                    node: id,
                     path: p.to_string_lossy().into_owned(),
                     bytes,
                     tier: m.tier,
@@ -304,6 +419,7 @@ pub fn quick_scan_subtree(
                 }
             } else {
                 report.protected_redline_count += 1;
+                collect_isolated_files(tree, vals, id, min_bytes, &mut report);
             }
             // Stopping here deduplicates parent/child candidates across all tiers.
             continue;
@@ -550,6 +666,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn incomplete_cache_keeps_only_separately_eligible_old_files() {
+        let mut tree = fixture();
+        let local = tree
+            .find_node_by_path(Path::new(r"D:\Users\AppB\AppData\Local"))
+            .unwrap();
+        let cache = tree
+            .find_node_by_path(Path::new(r"D:\Users\AppB\AppData\Local\Temp"))
+            .unwrap();
+        let file = tree.nodes[cache as usize].children[0];
+        tree.nodes[cache as usize].flags = F_INCOMPLETE;
+        let vals = tree.compute_values(
+            space_core::model::SizeMode::OnDisk,
+            &space_core::filter::Filter::default(),
+            false,
+            false,
+        );
+        tree.nodes[file as usize].mtime = space_core::model::now_unix_secs();
+        assert!(
+            quick_scan_subtree(&tree, &vals, local, 1 << 20)
+                .tier0
+                .is_empty()
+        );
+        tree.nodes[file as usize].mtime -= 8 * 86400;
+        let result = quick_scan_subtree(&tree, &vals, local, 1 << 20);
+        assert_eq!(result.tier0.len(), 1);
+        assert_eq!(result.tier0[0].node, file);
+        assert!(!eligible_node(&tree, cache));
+        tree.nodes[file as usize].flags = F_REPARSE;
+        assert!(
+            quick_scan_subtree(&tree, &vals, local, 1 << 20)
+                .tier0
+                .is_empty()
+        );
+    }
     #[test]
     fn quick_scan_subtree_scopes_to_focus_dir() {
         use space_core::{filter::Filter, model::SizeMode};

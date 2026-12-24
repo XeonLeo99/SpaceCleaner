@@ -93,6 +93,34 @@ impl Inventory {
 }
 
 impl SpaceCleanerApp {
+    pub(crate) fn inspect_files(&mut self, id: u32, duplicates: bool) {
+        if self.stale_tree || self.active_scan.is_some() || self.cleanup_busy {
+            return;
+        }
+        let Some(tree) = &self.tree else {
+            return;
+        };
+        if !tree.nodes.get(id as usize).is_some_and(|n| n.is_dir())
+            || self.blocked(&tree.path_of(id))
+            || check_hard_redline(&tree.path_of(id)).is_some()
+        {
+            return;
+        }
+        if self.filter_idx.is_some() || !self.applied_query.is_empty() {
+            self.filter_input.clear();
+            self.apply_filter(None);
+        }
+        self.navigate_to(id);
+        if duplicates {
+            self.tab = MainTab::Dupes;
+            self.dup_min_idx = 0;
+            self.start_dupes_scan();
+        } else {
+            self.rank_desc = true;
+            self.rank_limit = 50;
+            self.tab = MainTab::Ranking;
+        }
+    }
     pub(crate) fn has_retention(&self) -> bool {
         let state = &self.insights;
         state.keep_models
@@ -105,14 +133,8 @@ impl SpaceCleanerApp {
             self.request(
                 tree.root,
                 false,
-                format!(
-                    "{}，哪些目录增长最快？按增量解释可能原因和核实方法，区分已知事实与推测。",
-                    self.period_label()
-                ),
-                assistant::Intent::Ask {
-                    follow: false,
-                    preview: false,
-                },
+                "定位增长来源，列出增量、当前占用及可处理项，给出清理或保留结论。".into(),
+                assistant::Intent::Diagnose,
             );
         }
     }
@@ -151,7 +173,7 @@ impl SpaceCleanerApp {
         }
         self.insights.plan = None;
     }
-    pub(super) fn retention_allows(&self, index: usize) -> bool {
+    pub(crate) fn retention_allows(&self, index: usize) -> bool {
         let state = &self.insights;
         if !self.has_retention() {
             return true;

@@ -1,6 +1,7 @@
 mod browser;
 mod chrome;
 mod cleanup;
+mod diagnosis;
 mod dialogue;
 mod explorer;
 mod impact;

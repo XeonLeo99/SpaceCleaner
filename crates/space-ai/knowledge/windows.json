@@ -60,8 +60,9 @@
       "software": "DirectX",
       "paths": ["%LOCALAPPDATA%/D3DSCache"],
       "description": "DirectX 编译的着色器缓存。",
-      "side_effect": "使用系统存储设置清理后，游戏启动时可能短暂卡顿。",
-      "regenerable": true, "related_processes": []
+      "side_effect": "请先退出游戏和渲染软件；下次启动会重建着色器，可能短暂卡顿。",
+      "regenerable": true, "related_processes": [],
+      "cleanup": {"tier": "Tier0Safe", "title": "DirectX 着色器缓存", "action": "仅回收缓存内容，保留目录"}
     },
     {
       "software": "NVIDIA",

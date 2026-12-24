@@ -549,9 +549,13 @@ impl SpaceCleanerApp {
                 pane = pane.child(
                     row()
                         .child(primary(
-                            btn("explain-growth", "✦ 分析增长原因", t, cx, |a, _| {
-                                a.analyze_growth()
-                            }),
+                            btn(
+                                "explain-growth",
+                                "✦ 诊断增长并生成清单",
+                                t,
+                                cx,
+                                |a, _| a.analyze_growth(),
+                            ),
                             t,
                         ))
                         .child(note(

@@ -111,7 +111,23 @@ pub(super) fn prepare(
             return;
         }
         let key = key.to_owned();
-        if let Some(entry) = space_ai::knowledge::identify(&path) {
+        let candidate = report
+            .evidence
+            .as_ref()
+            .and_then(|e| e.candidates.iter().find(|c| Path::new(&c.path) == path));
+        if let Some(c) = candidate {
+            row["类型"] = json!("候选");
+            row["风险"] = json!(c.tier);
+            row["类别"] = json!(c.title);
+            row["影响"] = json!(c.side_effect);
+            row["动作码"] = json!(match c.action {
+                CleanupActionKind::RecycleBin | CleanupActionKind::RecycleContents => "recycle",
+                CleanupActionKind::BackupAndClean => "backup_clean",
+                CleanupActionKind::Official(OfficialCmd::PipCachePurge) => "pip_purge",
+                CleanupActionKind::Official(OfficialCmd::NpmCacheClean) => "npm_clean",
+                _ => "manual",
+            });
+        } else if let Some(entry) = space_ai::knowledge::identify(&path) {
             row["类别"] = json!(format!("{}·{}", entry.software, entry.category));
             if matches!(kind, "目标" | "选中" | "候选") {
                 row["影响"] = json!(entry.side_effect);
@@ -149,7 +165,10 @@ pub(super) fn prepare(
             } else {
                 "选中"
             },
-            None,
+            changes
+                .iter()
+                .find(|change| change.node_id == Some(node))
+                .map(|change| change.delta_bytes),
         );
     }
     if focus == Focus::Growth && selection.is_empty() {
@@ -163,7 +182,36 @@ pub(super) fn prepare(
             add(path, change.now_bytes, "目录", Some(change.delta_bytes));
         }
     }
-    if focus == Focus::Files {
+    if let Some(e) = &report.evidence {
+        // Reserve room for concrete, disjoint usage sources before the
+        // model's optional shortlist. JSON paths stay on the sent allowlist.
+        for src in &e.sources {
+            let n = &tree.nodes[src.node as usize];
+            add(
+                tree.path_of(src.node),
+                src.bytes,
+                if n.is_dir() { "目录" } else { "文件" },
+                src.delta,
+            );
+        }
+        for c in e.candidates.iter().take(8) {
+            add(PathBuf::from(&c.path), c.bytes, "候选", None);
+        }
+        for src in &e.sources {
+            if let Some(file) = src.largest {
+                add(tree.path_of(file), vals.size[file as usize], "文件", None);
+            }
+        }
+        if selection.len() <= 1 && !e.growth {
+            let root = targets[0];
+            for (dir, bytes) in tree.top_largest_dirs(root, vals, 1, 5) {
+                add(tree.path_of(dir), bytes, "目录", None);
+            }
+            for (file, bytes) in tree.top_largest_files(root, SizeMode::OnDisk, 4) {
+                add(tree.path_of(file), bytes, "文件", None);
+            }
+        }
+    } else if focus == Focus::Files {
         for &node in targets.iter().take(5) {
             for (file, size) in tree.top_largest_files(node, SizeMode::OnDisk, 6) {
                 add(tree.path_of(file), size, "文件", None);
@@ -211,39 +259,18 @@ pub(super) fn prepare(
                 );
             }
         }
-    } else if !report.chat && focus != Focus::Growth {
-        for &node in targets {
-            let rules = space_ai::rules::quick_scan_subtree(
-                tree,
-                vals,
-                node,
-                if report.single { 1 << 20 } else { 10 << 20 },
-            );
-            let limit = if selection.is_empty() { 6 } else { 1 };
-            for candidate in rules
-                .tier0
-                .iter()
-                .take(limit)
-                .chain(rules.tier1.iter().take(limit / 2))
-                .chain(rules.tier2.iter().take(limit / 2))
-            {
-                add(
-                    PathBuf::from(&candidate.path),
-                    candidate.bytes,
-                    "候选",
-                    None,
-                );
-            }
-            let top = if selection.is_empty() { 6 } else { 1 };
-            for (dir, size) in tree.top_largest_dirs(node, vals, 1, top) {
-                add(tree.path_of(dir), size, "目录", None);
-            }
-            for (file, size) in tree.top_largest_files(node, SizeMode::OnDisk, top) {
-                add(tree.path_of(file), size, "文件", None);
-            }
-        }
     }
     let mut data = json!({"项目":rows});
+    if let Some(e) = &report.evidence {
+        let stats = e.compact(&paths, tree);
+        if !stats.is_empty() {
+            data["本地实测"] = json!(stats);
+        }
+        if e.candidates.is_empty() {
+            data["本地结论"] =
+                json!("没有适合整项处理的规则候选。结合文件组成说明应保留什么，不要推断文件可删。");
+        }
+    }
     if !selection.is_empty()
         && data["项目"].as_array().is_some_and(|rows| {
             rows.iter().filter(|r| r["类型"] == "选中").count() < selection.len()
@@ -387,6 +414,15 @@ mod tests {
         assert!(chat.content.len() < 3000);
         report.chat = false;
         report.context.clear();
+        report.evidence = Some(Arc::new(evidence::Evidence::collect(
+            &tree,
+            &vals,
+            tree.root,
+            &report,
+            &[],
+            &[],
+            &[],
+        )));
         let diagnostic = prepare(&tree, &vals, tree.root, &report, vec![], &prefs, &[]);
         assert!(diagnostic.system.contains("suggestions"));
         assert!(diagnostic.content.len() < 3800);
@@ -395,6 +431,7 @@ mod tests {
             assert!(diagnostic.content.contains(key));
         }
         report.chat = true;
+        report.evidence = None;
         report.goal = 10 << 30;
         report.question = "解释清理方案".into();
         let plan = prepare(&tree, &vals, tree.root, &report, vec![], &prefs, &[1]);

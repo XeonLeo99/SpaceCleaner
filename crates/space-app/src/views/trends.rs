@@ -154,10 +154,31 @@ impl SpaceCleanerApp {
             if shown.is_empty() {
                 return pane.child(note("可比范围内没有明显增长。", t));
             }
+            if let Some(tree) = &self.tree {
+                let candidates = self
+                    .cleanup_items
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, item)| {
+                        item.source != "手动选择"
+                            && shown.iter().any(|scope| {
+                                PathBuf::from(&item.path).starts_with(tree.root_path.join(scope))
+                            })
+                            && self.retention_allows(*index)
+                    })
+                    .take(3)
+                    .collect::<Vec<_>>();
+                if !candidates.is_empty() {
+                    pane = pane.child(heading("增长目录内的本地建议", t));
+                    for (idx, _) in candidates {
+                        pane = pane.child(self.suggestion_row(idx, false, t, cx));
+                    }
+                }
+            }
             pane = pane.child(
                 btn(
                     "query-explain",
-                    "✦ AI 分析增长原因",
+                    "✦ 诊断增长并生成清单",
                     t,
                     cx,
                     |a, _| a.analyze_growth(),

@@ -188,6 +188,13 @@ impl SpaceCleanerApp {
                         move |a, _| a.locate_node(id),
                     ));
                 if check_hard_redline(&path).is_none() && !self.blocked(&path) {
+                    actions = actions.child(btn(
+                        format!("inspect-local-{id}"),
+                        "本地诊断",
+                        t,
+                        cx,
+                        move |a, _| a.inspect_local(id),
+                    ));
                     actions = actions.child(
                         btn(format!("explain-{id}"), "✦ 分析", t, cx, move |a, _| {
                             a.analyze(id, true)

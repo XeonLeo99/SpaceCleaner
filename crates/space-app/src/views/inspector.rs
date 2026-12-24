@@ -411,6 +411,12 @@ impl SpaceCleanerApp {
             );
             let mut options = row()
                 .child(
+                    btn("local-audit", "本地诊断", t, cx, move |a, _| {
+                        a.inspect_local(id)
+                    })
+                    .text_color(t.accent),
+                )
+                .child(
                     btn("plan", "对话规划", t, cx, |a, _| a.show_local_plan()).text_color(t.accent),
                 )
                 .child(btn("usage", "软件占用", t, cx, |a, _| {
@@ -750,7 +756,15 @@ impl SpaceCleanerApp {
         }
         if let Some(err) = &s.error {
             pane = pane.child(note(err.clone(), t).text_color(t.danger));
-        } else if r.chat {
+        }
+        if s.error.is_some() && (r.chat || r.evidence.is_none()) {
+            return pane.when(current, |el| {
+                el.child(btn("retry-error", "重试", t, cx, |a, _| {
+                    a.retry_analysis()
+                }))
+            });
+        }
+        if r.chat {
             pane = pane
                 .child(render_markdown(&r.answer, t, self.inspector_width - 28.))
                 .child(note(r.meta.clone(), t));
@@ -793,102 +807,42 @@ impl SpaceCleanerApp {
                 .iter()
                 .filter_map(|path| self.cleanup_items.iter().position(|i| &i.path == path))
                 .collect();
-            let total: u64 = quick.iter().map(|&idx| self.cleanup_items[idx].bytes).sum();
-            let mut summary = card(t);
-            if !s.expanded
-                && let Some(line) = r.answer.lines().map(str::trim).find(|text| {
-                    !text.is_empty()
-                        && !text.starts_with(['#', '|', '`', '{'])
-                        && !text.trim_matches('*').ends_with(['：', ':'])
-                        && !text.trim_matches('*').ends_with("诊断")
-                })
-            {
-                summary = summary.child(
-                    note(
-                        line.chars()
-                            .take(180)
-                            .collect::<String>()
-                            .replace("**", "")
-                            .replace('`', ""),
-                        t,
-                    )
-                    .text_color(t.text),
-                );
-            }
             if current {
-                if quick.is_empty() {
-                    summary = summary
-                        .child(heading("暂无通过核验的低风险项", t))
-                        .child(note(no_quick_reason(r, self.ai_manual.len()), t));
-                    if let Some(id) = target.node
-                        && let (Some(tree), Some(vals)) = (&self.tree, &self.full_values)
-                        && r.selected.is_empty()
-                    {
-                        let bytes = if tree.is_drive_root && tree.root == id {
-                            tree.space.map(|s| s.used).unwrap_or(vals.size[id as usize])
-                        } else {
-                            vals.size[id as usize]
-                        };
-                        summary = summary.child(
-                            row()
-                                .child(label(format!("分析范围占用 {}", format_bytes(bytes)), t))
-                                .child(
-                                    btn("report-locate", "查看占用", t, cx, move |a, _| {
-                                        a.locate_node(id)
-                                    })
-                                    .text_color(t.accent),
-                                ),
-                        );
-                    }
-                } else {
-                    summary = summary
-                        .child(
-                            heading(format_bytes(total), t)
-                                .text_2xl()
-                                .text_color(t.accent),
-                        )
-                        .child(note(
-                            format!("{} 项低风险建议通过核验 · 不等于立即释放", quick.len()),
-                            t,
-                        ));
-                }
-                if r.unmatched > 0 && (!quick.is_empty() || !r.hits.is_empty()) {
-                    summary = summary.child(note(
-                        format!("另有 {} 条路径未匹配，已跳过。", r.unmatched),
-                        t,
-                    ));
-                }
-                if s.manual_bytes > 0 {
-                    summary = summary.child(
+                if let Some(text) = r.answer.lines().map(str::trim).find(|line| {
+                    !line.starts_with(['#', '|', '`', '{'])
+                        && line.chars().count() > 10
+                        && !line.ends_with(['：', ':'])
+                }) {
+                    pane = pane.child(
                         note(
-                            format!("另有 {} 需人工确认", format_bytes(s.manual_bytes)),
+                            text.replace("**", "")
+                                .replace('`', "")
+                                .chars()
+                                .take(150)
+                                .collect::<String>(),
                             t,
                         )
-                        .text_color(t.warning),
+                        .text_color(t.text),
                     );
                 }
-                if self.scans.restored && !quick.is_empty() {
-                    summary = summary.child(note("缓存结果 · 可先加入待清理，再刷新复核", t));
+                if !quick.is_empty() || !s.local_review.is_empty() {
+                    pane = pane.child(self.diagnosis_actions(&quick, t, cx));
                 }
-                if !quick.is_empty() {
-                    summary = summary.child(primary(
-                        btn(
-                            "check-safe",
-                            "检查低风险清理项 →",
-                            t,
-                            cx,
-                            |a, _| {
-                                a.ai_only = true;
-                                a.low_only = true;
-                                a.center(CleanupPage::Suggestions);
-                            },
-                        ),
-                        t,
-                    ));
+                if let Some(e) = &r.evidence {
+                    pane = pane.child(self.diagnosis_sources(e, t, cx));
                 }
-            }
-            if !current && r.verified_count > 0 {
-                summary = summary.child(note(
+                if r.unmatched > 0
+                    || matches!(
+                        r.suggestion_status,
+                        space_ai::client::SuggestionStatus::Invalid
+                    )
+                {
+                    pane = pane.child(
+                        note(no_quick_reason(r, self.ai_manual.len()), t).text_color(t.warning),
+                    );
+                }
+            } else if r.verified_count > 0 {
+                pane = pane.child(note(
                     format!(
                         "当时核验：{} 项 · {}（需重扫）",
                         r.verified_count,
@@ -897,16 +851,13 @@ impl SpaceCleanerApp {
                     t,
                 ));
             }
-            if current || r.verified_count > 0 {
-                pane = pane.child(summary);
-            }
             if !r.answer.trim().is_empty() || !r.context.is_empty() {
                 pane = pane.child(btn(
                     "expand-report",
                     if s.expanded {
-                        "▾ 分析详情"
+                        "▾ AI 解读"
                     } else {
-                        "▸ 查看分析详情"
+                        "▸ 查看 AI 解读"
                     },
                     t,
                     cx,
@@ -917,11 +868,8 @@ impl SpaceCleanerApp {
                 }
             }
             if current {
-                for idx in quick {
-                    pane = pane.child(self.suggestion_row(idx, true, t, cx));
-                }
                 if !self.ai_manual.is_empty() {
-                    pane = pane.child(heading("需核实 · 仅供参考", t)).children(
+                    pane = pane.child(heading("未纳入清单的模型建议", t)).children(
                         self.ai_manual
                             .iter()
                             .enumerate()
@@ -976,17 +924,30 @@ impl SpaceCleanerApp {
                     ))
                 });
         }
+        let local_only = r.local_only;
         pane.when(current, |el| {
             el.child(btn(
                 "retry",
-                if r.chat {
+                if local_only {
+                    "✦ 补充 AI 解读"
+                } else if r.chat {
                     "重新回答"
                 } else {
                     "重新分析"
                 },
                 t,
                 cx,
-                |a, _| a.retry_analysis(),
+                move |a, _| {
+                    if local_only {
+                        if let Some(target) = &a.analysis_target
+                            && let Some(id) = target.node
+                        {
+                            a.analyze(id, target.single);
+                        }
+                    } else {
+                        a.retry_analysis()
+                    }
+                },
             ))
         })
     }

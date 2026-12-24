@@ -99,12 +99,12 @@ pub fn ask_about_node(
 
 pub fn system_prompt(single: bool) -> String {
     let mode = if single {
-        "说明用途、占用和清理影响。"
+        "说明主要内容、占用和处理影响。"
     } else {
-        "先总结占用和增长，再按风险给出建议。回收站和备份不保证释放空间。"
+        "按收益和风险排序。区分实际增量与当前占用，不能把回收站或备份当成直接释放。"
     };
     format!(
-        "{CHAT_PROMPT}首句直接说主要占用和结论，不写标题。{mode}无安全候选时说明原因和下一步。只建议摘要中的明确可清项，不删整个目标目录。path 原样复制，含编号和名称。末尾附 ```json 代码块，无建议则数组为空：\n{{\"suggestions\":[{{\"path\":\"原值\",\"tier\":\"Tier0Safe|Tier1Caution|Tier2Confirm\",\"action\":\"recycle|backup_clean|pip_purge|npm_clean|manual\",\"side_effect\":\"影响\"}}]}}"
+        "{CHAT_PROMPT}首句直接给出处理结论。{mode}引用实际项目和数值，对每项说清可回收、需备份或保留及理由。不要罗列可能原因或把已能完成的检查交给用户。未知来源默认保留，不编造归属。只对标记为候选的项目给出清单，原样复制 path、风险和动作码，不删整个分析目录。末尾附 ```json 代码块，无建议则数组为空：\n{{\"suggestions\":[{{\"path\":\"原值\",\"tier\":\"Tier0Safe|Tier1Caution|Tier2Confirm\",\"action\":\"recycle|backup_clean|pip_purge|npm_clean\",\"side_effect\":\"影响\"}}]}}"
     )
 }
 

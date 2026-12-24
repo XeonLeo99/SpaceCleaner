@@ -244,95 +244,60 @@ impl SpaceCleanerApp {
         }
     }
 
-    // Resolve AI suggestions back to this scan. An AI action is never itself an executable job.
-    pub(super) fn accept_suggestions(
-        &mut self,
-        scope: u32,
-        suggestions: Vec<space_ai::client::AiSuggestion>,
-    ) {
-        let (Some(tree), Some(vals)) = (&self.tree, &self.full_values) else {
+    // Local eligibility does not depend on a provider emitting JSON. A model
+    // can endorse an existing action, never create one or lower its risk.
+    pub(super) fn merge_local_findings(&mut self, scope: u32, e: &assistant::evidence::Evidence) {
+        let (Some(tree), Some(vals), Some(report)) =
+            (&self.tree, &self.full_values, &self.assistant.current)
+        else {
             return;
         };
-        let root = tree.path_of(scope);
-        let mut manual = Vec::new();
-        let mut seen = HashSet::new();
-        let mut conflicting = HashSet::new();
-        for s in &suggestions {
-            if let Some(id) = tree.find_node_by_path(Path::new(&s.path))
-                && !seen.insert(id)
-            {
-                conflicting.insert(id);
-            }
-        }
-        for s in suggestions {
-            let Some(id) = tree.find_node_by_path(Path::new(&s.path)) else {
-                continue;
-            };
-            let path = tree.path_of(id);
-            if self.blocked(&path) {
-                continue;
-            }
-            if !path.starts_with(&root)
-                || (tree.nodes[id as usize].is_dir()
-                    && (id == scope
-                        || self
-                            .assistant
-                            .current
-                            .as_ref()
-                            .is_some_and(|r| r.selected.contains(&path))))
-                || tree.nodes[id as usize].is_pseudo()
-                || check_hard_redline(&path).is_some()
-            {
-                continue;
-            }
-            if self
-                .assistant
-                .current
-                .as_ref()
-                .is_some_and(|r| !r.permits(&path))
-            {
-                continue;
-            }
-            self.explorer.ai.insert(id);
-            let note = (
-                path.display().to_string(),
-                format!("{} · {}", s.reason, s.side_effect),
-            );
-            let Some(mut local) = quick_match(tree, vals, scope, id, &s) else {
-                if !self.assistant.current.as_ref().is_some_and(|r| r.only_safe) {
-                    if let Some(c) = candidate(tree, vals, id, false)
-                        && c.tier != RiskTier::Tier0Safe
-                    {
-                        manual.push((path, c.bytes));
-                    }
-                    self.ai_manual.push(note);
-                }
-                continue;
-            };
-            if conflicting.contains(&id)
-                || self.ai_matches.iter().any(|p| overlap(Path::new(p), &path))
-            {
-                self.ai_manual.push(note);
-                continue;
-            }
-            local.source = "AI + 本地规则";
-            self.ai_matches.push(local.path.clone());
-            if let Some(existing) = self.cleanup_items.iter_mut().find(|i| i.path == local.path) {
-                existing.source = local.source;
-            } else {
-                self.cleanup_items.push(local);
-            }
-        }
-        manual.sort_by_key(|(p, _)| p.as_os_str().len());
         let mut counted = Vec::<PathBuf>::new();
         self.assistant.manual_bytes = 0;
-        for (p, bytes) in manual {
-            if !self.ai_matches.iter().any(|s| overlap(Path::new(s), &p))
-                && !counted.iter().any(|q| overlap(q, &p))
+        for local in &e.candidates {
+            let path = Path::new(&local.path);
+            if !tree.subtree(scope).contains(&local.node)
+                || tree.path_of(local.node) != path
+                || (tree.nodes[local.node as usize].is_dir()
+                    && (scope == local.node || report.selected.iter().any(|p| p == path)))
+                || self.blocked(path)
+                || !report.permits(path)
+                || counted.iter().any(|p| overlap(p, path))
             {
-                self.assistant.manual_bytes += bytes;
-                counted.push(p);
+                continue;
             }
+            let idx = if let Some(i) = self.cleanup_items.iter().position(|i| i.node == local.node)
+            {
+                i
+            } else {
+                self.cleanup_items.push(local.clone());
+                self.cleanup_items.len() - 1
+            };
+            if !self.retention_allows(idx) {
+                continue;
+            }
+            counted.push(path.to_owned());
+            if local.tier == RiskTier::Tier0Safe {
+                let mut hits = report.hits.iter().filter(|s| s.path == local.path);
+                if let Some(s) = hits.next() {
+                    if hits.next().is_some()
+                        || quick_match(tree, vals, scope, local.node, s).is_none()
+                    {
+                        self.ai_manual.push((
+                            local.path.clone(),
+                            "模型与本地风险或处理方式不一致，已跳过快捷清理。".into(),
+                        ));
+                        continue;
+                    }
+                    self.cleanup_items[idx].source = "AI + 本地规则";
+                }
+                self.ai_matches.push(local.path.clone());
+            } else if local.tier != RiskTier::Redline {
+                self.assistant.local_review.push(idx);
+                self.assistant.manual_bytes =
+                    self.assistant.manual_bytes.saturating_add(local.bytes);
+            }
+            self.explorer.ai.insert(local.node);
         }
     }
 

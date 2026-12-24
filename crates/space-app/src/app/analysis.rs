@@ -23,6 +23,8 @@ impl SpaceCleanerApp {
         }
         self.explorer.ai.clear();
         self.ai_matches.clear();
+        self.assistant.manual_bytes = 0;
+        self.assistant.local_review.clear();
         self.ai_manual.clear();
         self.ai_blocked_redlines = 0;
         self.ai_only = false;

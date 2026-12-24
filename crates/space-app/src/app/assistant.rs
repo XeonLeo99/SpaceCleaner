@@ -1,4 +1,5 @@
 use super::*;
+pub(crate) mod evidence;
 mod focus;
 mod prompt;
 use focus::Focus;
@@ -11,6 +12,14 @@ use std::{collections::BTreeMap, path::Path, time::Instant};
 const HISTORY: &str = "analysis.dat";
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(crate) struct Report {
+    #[serde(skip)]
+    pub local_only: bool,
+    #[serde(skip)]
+    pub evidence: Option<Arc<evidence::Evidence>>,
+    #[serde(skip)]
+    scan_time: Option<i64>,
+    #[serde(skip)]
+    period_days: Option<u32>,
     #[serde(default)]
     pub suggestion_status: space_ai::client::SuggestionStatus,
     #[serde(default)]
@@ -49,7 +58,7 @@ pub(crate) struct Report {
 }
 
 impl Report {
-    pub(super) fn permits(&self, path: &Path) -> bool {
+    pub(crate) fn permits(&self, path: &Path) -> bool {
         (self.selected.is_empty() || self.selected.iter().any(|scope| path.starts_with(scope)))
             && self
                 .allowed
@@ -70,12 +79,14 @@ impl Prompt {
 }
 
 pub(crate) enum Event {
-    Ready(u64, Prompt, bool),
+    Inspected(u64, Arc<evidence::Evidence>),
+    Ready(u64, Prompt, bool, Option<Arc<evidence::Evidence>>),
     Delta(u64, String),
     Done(u64, Box<ProviderConfig>, Result<AiAnalysisResult, String>),
 }
 
 pub(crate) enum Intent {
+    Inspect,
     Diagnose,
     FromChat,
     Ask { follow: bool, preview: bool },
@@ -98,6 +109,7 @@ pub(crate) struct Assistant {
     pub generation: u64,
     pub preview_first: bool,
     pub manual_bytes: u64,
+    pub local_review: Vec<usize>,
 }
 impl Assistant {
     pub fn load() -> Self {
@@ -114,6 +126,7 @@ impl Assistant {
         self.error = None;
         self.current = None;
         self.manual_bytes = 0;
+        self.local_review.clear();
     }
 }
 
@@ -129,11 +142,20 @@ impl SpaceCleanerApp {
     }
     pub(crate) fn analyze(&mut self, id: u32, single: bool) {
         let question = if single {
-            "这个项目是什么？能否清理，有什么影响？"
+            "根据文件组成和本地检查，直接给出处理结论、容量和影响。"
         } else {
-            "诊断空间占用，按收益与风险推荐清理顺序。"
+            "找出空间主要用在哪里，按收益给出具体清理清单和应保留的内容。"
         };
         self.request(id, single, question.into(), Intent::Diagnose);
+    }
+    pub(crate) fn inspect_local(&mut self, id: u32) {
+        let single = self.tree.as_ref().is_some_and(|tree| id != tree.root);
+        self.request(
+            id,
+            single,
+            "本地诊断 · 文件组成、处理清单与影响".into(),
+            Intent::Inspect,
+        );
     }
     pub(crate) fn ask(&mut self, preview: bool) {
         let question = self.assistant.question.trim().to_owned();
@@ -264,16 +286,29 @@ impl SpaceCleanerApp {
         let preview = matches!(intent, Intent::Ask { preview: true, .. })
             || self.assistant.preview_first
             || prev.is_some_and(|r| r.provider != profile);
-        let policy = self.constraints(&question, 0, 2);
+        // Built-in wording such as “列出应保留的内容” is not a user exclusion.
+        // Follow-ups/retries inherit the previously frozen allowlist below.
+        let policy = self.constraints(
+            if matches!(intent, Intent::Ask { .. }) {
+                &question
+            } else {
+                ""
+            },
+            0,
+            2,
+        );
         let constrained = policy.keep_days > 0
-            || !policy.excluded.is_empty()
+            || policy.excluded.iter().any(|path| path == &tree.root_path)
             || policy.keep_development
             || policy.keep_models
             || !policy.keep_software.is_empty();
         if matches!(intent, Intent::Diagnose)
+            && !question.contains("增长")
             && !constrained
             && let Some(idx) = self.assistant.history.iter().position(|r| {
-                r.generation == self.assistant.generation
+                r.generation != 0
+                    && r.generation == self.assistant.generation
+                    && r.evidence.is_some()
                     && r.allowed.is_none()
                     && !r.chat
                     && r.selected.is_empty()
@@ -289,7 +324,7 @@ impl SpaceCleanerApp {
             self.set_notice("已复用本次扫描的分析结果");
             return;
         }
-        if !preview && !self.configured() {
+        if !matches!(intent, Intent::Inspect) && !preview && !self.configured() {
             self.open_settings();
             self.set_settings_notice(true, "请先选择 AI 服务和模型");
             return;
@@ -319,6 +354,14 @@ impl SpaceCleanerApp {
             |r| r.only_safe,
         );
         let mut allowed = prev.and_then(|r| r.allowed.clone());
+        if let Some(e) = prev.and_then(|r| r.evidence.as_ref()).filter(|e| e.growth) {
+            allowed = Some(
+                e.candidates
+                    .iter()
+                    .map(|c| PathBuf::from(&c.path))
+                    .collect(),
+            );
+        }
         if goal > 0 {
             allowed = Some(selection.iter().map(|&node| tree.path_of(node)).collect());
         }
@@ -341,10 +384,17 @@ impl SpaceCleanerApp {
             allowed = Some(paths);
         }
         let report = Report {
+            local_only: matches!(intent, Intent::Inspect),
+            period_days: Some(if matches!(intent, Intent::Ask { .. }) {
+                trends::LocalQuery::window(&question).unwrap_or(self.trends.days)
+            } else {
+                prev.and_then(|r| r.period_days).unwrap_or(self.trends.days)
+            }),
+            scan_time: Some(self.trends.time),
             allowed,
             partial: self.period_data().1 > 0 || self.scan_errors.total > 0,
             chat: goal > 0
-                || matches!(intent, Intent::Ask { .. })
+                || (matches!(intent, Intent::Ask { .. }) && !focus::needs_diagnosis(&question))
                 || (matches!(intent, Intent::Retry) && prev.is_some_and(|r| r.chat)),
             path,
             single,
@@ -377,15 +427,16 @@ impl SpaceCleanerApp {
         let seq = self.analysis_id;
         let prefs = self.persisted.prefs.clone();
         let growth = Focus::from(&report) == Focus::Growth && selection.is_empty();
-        let days = trends::LocalQuery::window(&report.question)
-            .filter(|&days| days != 0)
-            .unwrap_or(self.trends.days);
+        let days = report.period_days.unwrap_or(self.trends.days);
         let load_period =
             growth && days != 0 && (self.trends.days != days || self.trends.comparison.is_none());
         let time = self.trends.time;
         let elevated = self.elevated;
         let mut report = report;
-        let changes = if growth && !load_period {
+        let changes = if growth && days == 0 {
+            report.growth_span = self.prev_snapshot_time.map(|t| time.saturating_sub(t));
+            focus::select_growth(&self.changes, &tree.root_path, &report.path)
+        } else if growth && !load_period {
             report.growth_span = self.period_data().0.map(|t| time.saturating_sub(t));
             focus::select_growth(self.period_data().2, &tree.root_path, &report.path)
         } else {
@@ -411,10 +462,39 @@ impl SpaceCleanerApp {
             if cancel.stopped() {
                 return;
             }
+            if !report.chat {
+                let blocked = prefs
+                    .protected
+                    .iter()
+                    .chain(&prefs.ignored)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let mut evidence = evidence::Evidence::collect(
+                    &tree, &vals, id, &report, &selection, &changes, &blocked,
+                );
+                if report.only_safe {
+                    evidence
+                        .candidates
+                        .retain(|c| c.tier == RiskTier::Tier0Safe);
+                }
+                let evidence = Arc::new(evidence);
+                if report.local_only {
+                    if !cancel.stopped() {
+                        let _ = tx.send(AsyncAiMsg::Analysis(Box::new(Event::Inspected(
+                            seq, evidence,
+                        ))));
+                    }
+                    return;
+                }
+                report.evidence = Some(evidence);
+            }
             let prompt = prepare(&tree, &vals, id, &report, changes, &prefs, &selection);
             if !cancel.stopped() {
                 let _ = tx.send(AsyncAiMsg::Analysis(Box::new(Event::Ready(
-                    seq, prompt, preview,
+                    seq,
+                    prompt,
+                    preview,
+                    report.evidence,
                 ))));
             }
         });
@@ -488,7 +568,24 @@ impl SpaceCleanerApp {
     }
     pub(super) fn on_assistant_event(&mut self, event: Event) {
         match event {
-            Event::Ready(id, p, preview) if id == self.analysis_id => {
+            Event::Inspected(id, evidence) if id == self.analysis_id => {
+                self.ai_progress = None;
+                if self
+                    .analysis_target
+                    .as_ref()
+                    .is_none_or(|t| t.node.is_none())
+                {
+                    self.assistant.error = Some("扫描已切换，请重新诊断当前目录".into());
+                    return;
+                }
+                if let Some(r) = &mut self.assistant.current {
+                    r.evidence = Some(evidence);
+                    r.meta = "本机扫描 · 0 Token".into();
+                }
+                self.sync_report();
+                self.set_notice("本地诊断完成");
+            }
+            Event::Ready(id, p, preview, evidence) if id == self.analysis_id => {
                 self.ai_progress = None;
                 if self
                     .analysis_target
@@ -497,6 +594,9 @@ impl SpaceCleanerApp {
                 {
                     self.assistant.error = Some("扫描已切换，请重新分析".into());
                     return;
+                }
+                if let Some(r) = &mut self.assistant.current {
+                    r.evidence = evidence;
                 }
                 self.assistant.preview = Some(p);
                 if !preview
@@ -529,6 +629,7 @@ impl SpaceCleanerApp {
                     Ok(ans) => ans,
                     Err(e) => {
                         self.assistant.error = Some(e);
+                        self.sync_report();
                         return;
                     }
                 };
@@ -574,7 +675,11 @@ impl SpaceCleanerApp {
                 } else if self.assistant.current.as_ref().is_some_and(|r| r.chat) {
                     self.set_notice("AI 已回复");
                 } else if self.ai_matches.is_empty() {
-                    self.set_notice("分析完成 · 暂无通过核验的低风险项，已展开分析详情");
+                    self.set_notice(if self.assistant.local_review.is_empty() {
+                        "分析完成 · 已列出占用来源与处理结论"
+                    } else {
+                        "分析完成 · 已列出需备份的项目"
+                    });
                 } else {
                     self.set_notice(format!(
                         "分析完成 · {} 项通过低风险核验",
@@ -635,10 +740,11 @@ impl SpaceCleanerApp {
         ) && !report.chat
         {
             self.ai_blocked_redlines = report.blocked;
-            self.accept_suggestions(id, report.hits.clone());
+            if let Some(e) = report.evidence.clone() {
+                self.merge_local_findings(id, &e);
+            }
         }
-        self.assistant.expanded =
-            self.ai_matches.is_empty() && self.assistant.current.as_ref().is_some_and(|r| !r.chat);
+        self.assistant.expanded = self.assistant.current.as_ref().is_some_and(|r| !r.chat);
     }
     pub(crate) fn open_report(&mut self, idx: usize) {
         if self.ai_progress.is_some() {
