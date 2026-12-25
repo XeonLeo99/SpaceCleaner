@@ -78,33 +78,45 @@ fn move_to_recycle_bin(_path: &Path, _expected: FileIdentity) -> Result<()> {
 mod shell_bin {
     use super::*;
     use anyhow::Context;
+    use windows::Win32::Foundation::{HWND, RPC_E_CHANGED_MODE};
     use windows::Win32::Storage::EnhancedStorage::{PKEY_FileName, PKEY_Size};
     use windows::Win32::System::Com::{
-        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoTaskMemFree,
+        COINIT, COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree,
         CoUninitialize,
     };
     use windows::Win32::UI::Shell::{
-        BHID_EnumItems, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_RENAMEONCOLLISION, FOF_SILENT,
-        FOFX_EARLYFAILURE, FOLDERID_RecycleBinFolder, IEnumShellItems, IFileOperation, IShellItem,
-        IShellItem2, KF_FLAG_DEFAULT, SHCreateItemFromParsingName, SHGetIDListFromObject,
-        SHGetKnownFolderItem, SIGDN_PARENTRELATIVEEDITING,
+        BHID_EnumItems, BHID_SFObject, CSIDL_BITBUCKET, FOF_NOCONFIRMATION, FOF_NOERRORUI,
+        FOF_RENAMEONCOLLISION, FOF_SILENT, FOFX_EARLYFAILURE, FOLDERID_RecycleBinFolder,
+        IEnumIDList, IEnumShellItems, IFileOperation, IShellFolder, IShellItem, IShellItem2,
+        KF_FLAG_DEFAULT, SHCONTF_FOLDERS, SHCONTF_INCLUDEHIDDEN, SHCONTF_INCLUDESUPERHIDDEN,
+        SHCONTF_NONFOLDERS, SHCreateItemFromParsingName, SHCreateItemWithParent,
+        SHGetDesktopFolder, SHGetFolderLocation, SHGetIDListFromObject, SHGetKnownFolderItem,
+        SHQUERYRBINFO, SHQueryRecycleBinW, SIGDN_PARENTRELATIVEEDITING,
     };
-    use windows::core::{HSTRING, Interface};
+    use windows::core::{HSTRING, Interface, PCWSTR};
 
-    struct Apartment;
+    struct Apartment {
+        uninit: bool,
+    }
     impl Drop for Apartment {
         fn drop(&mut self) {
-            unsafe { CoUninitialize() }
+            if self.uninit {
+                unsafe { CoUninitialize() }
+            }
         }
     }
 
-    fn initialize() -> Result<Apartment> {
-        unsafe {
-            CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
-                .ok()
-                .context("初始化回收站 Shell COM apartment 失败")?;
+    fn initialize_with(mode: COINIT) -> Result<Apartment> {
+        let hr = unsafe { CoInitializeEx(None, mode) };
+        if hr == RPC_E_CHANGED_MODE {
+            return Ok(Apartment { uninit: false });
         }
-        Ok(Apartment)
+        hr.ok().context("初始化回收站 Shell COM apartment 失败")?;
+        Ok(Apartment { uninit: true })
+    }
+
+    fn initialize() -> Result<Apartment> {
+        initialize_with(COINIT_APARTMENTTHREADED)
     }
 
     fn bin() -> Result<IShellItem> {
@@ -228,22 +240,122 @@ mod shell_bin {
         })
     }
 
-    fn items(bin: &IShellItem) -> Result<Vec<IShellItem>> {
+    fn items_via_bhid(bin: &IShellItem) -> Result<Vec<IShellItem>> {
         let enumerator: IEnumShellItems =
             unsafe { bin.BindToHandler(None, &BHID_EnumItems) }.context("无法枚举系统回收站")?;
         let mut result = Vec::new();
         loop {
             let mut slot = [None];
-            match unsafe { enumerator.Next(&mut slot, None) } {
-                Ok(()) => match slot[0].take() {
-                    Some(item) => result.push(item),
-                    None => break,
-                },
+            let mut fetched = 0u32;
+            match unsafe { enumerator.Next(&mut slot, Some(&mut fetched)) } {
+                Ok(()) => {
+                    if fetched == 0 {
+                        break;
+                    }
+                    match slot[0].take() {
+                        Some(item) => result.push(item),
+                        None => break,
+                    }
+                }
                 Err(e) if e.code().0 as u32 == 1 => break,
                 Err(e) => return Err(e).context("枚举回收站项目失败"),
             }
         }
         Ok(result)
+    }
+
+    fn items_via_folder(
+        folder: &IShellFolder,
+        parent_pidl: Option<*const windows::Win32::UI::Shell::Common::ITEMIDLIST>,
+    ) -> Result<Vec<IShellItem>> {
+        let flags = (SHCONTF_FOLDERS.0
+            | SHCONTF_NONFOLDERS.0
+            | SHCONTF_INCLUDEHIDDEN.0
+            | SHCONTF_INCLUDESUPERHIDDEN.0) as u32;
+        let mut enum_list: Option<IEnumIDList> = None;
+        unsafe { folder.EnumObjects(HWND::default(), flags, &mut enum_list) }
+            .ok()
+            .context("无法读取回收站目录对象")?;
+        let Some(enum_list) = enum_list else {
+            return Ok(Vec::new());
+        };
+        let mut result = Vec::new();
+        loop {
+            let mut slot = [std::ptr::null_mut()];
+            let mut fetched = 0u32;
+            let hr = unsafe { enum_list.Next(&mut slot, Some(&mut fetched)) };
+            if hr.is_err() || hr.0 == 1 || fetched == 0 || slot[0].is_null() {
+                break;
+            }
+            let child_pidl = slot[0];
+            let item =
+                unsafe { SHCreateItemWithParent::<_, IShellItem>(parent_pidl, folder, child_pidl) };
+            unsafe { CoTaskMemFree(Some(child_pidl.cast())) };
+            if let Ok(item) = item {
+                result.push(item);
+            }
+        }
+        Ok(result)
+    }
+
+    fn items(bin: &IShellItem) -> Result<Vec<IShellItem>> {
+        if let Ok(found) = items_via_bhid(bin)
+            && !found.is_empty()
+        {
+            return Ok(found);
+        }
+        if let Ok(folder) = unsafe { bin.BindToHandler::<_, IShellFolder>(None, &BHID_SFObject) }
+            && let Ok(found) = items_via_folder(&folder, None)
+            && !found.is_empty()
+        {
+            return Ok(found);
+        }
+        if let Ok(desktop) = unsafe { SHGetDesktopFolder() }
+            && let Ok(bin_pidl) =
+                unsafe { SHGetFolderLocation(None, CSIDL_BITBUCKET as i32, None, 0) }
+        {
+            let folder_res: Result<IShellFolder> = unsafe {
+                desktop
+                    .BindToObject::<Option<&windows::Win32::System::Com::IBindCtx>, IShellFolder>(
+                        bin_pidl, None,
+                    )
+            }
+            .map_err(Into::into);
+            let found = folder_res
+                .and_then(|folder| items_via_folder(&folder, Some(bin_pidl.cast_const())));
+            unsafe { CoTaskMemFree(Some(bin_pidl.cast())) };
+            if let Ok(items) = found
+                && !items.is_empty()
+            {
+                return Ok(items);
+            }
+        }
+        items_via_bhid(bin)
+    }
+
+    fn query_recycle_count() -> Option<(i64, i64)> {
+        let mut info = SHQUERYRBINFO {
+            cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
+            i64Size: 0,
+            i64NumItems: 0,
+        };
+        unsafe { SHQueryRecycleBinW(PCWSTR::null(), &mut info) }.ok()?;
+        Some((info.i64NumItems, info.i64Size))
+    }
+
+    fn list_in_mode(mode: COINIT) -> Result<(Vec<RecycleEntry>, usize)> {
+        let _apartment = initialize_with(mode)?;
+        let bin = bin()?;
+        let mut entries = Vec::new();
+        let mut skipped = 0;
+        for item in items(&bin)? {
+            match identity(&item).and_then(|id| properties(&item, id)) {
+                Ok(entry) => entries.push(entry),
+                Err(_) => skipped += 1,
+            }
+        }
+        entries.sort_by_key(|e| std::cmp::Reverse(e.deleted_secs));
+        Ok((entries, skipped))
     }
 
     fn index_bin() -> Result<std::collections::HashMap<String, (IShellItem, RecycleEntry)>> {
@@ -260,18 +372,25 @@ mod shell_bin {
     }
 
     pub(super) fn list() -> Result<(Vec<RecycleEntry>, usize)> {
-        let _apartment = initialize()?;
-        let bin = bin()?;
-        let mut entries = Vec::new();
-        let mut skipped = 0;
-        for item in items(&bin)? {
-            match identity(&item).and_then(|id| properties(&item, id)) {
-                Ok(entry) => entries.push(entry),
-                Err(_) => skipped += 1,
+        let res = list_in_mode(COINIT_APARTMENTTHREADED)?;
+        if res.0.is_empty() && res.1 == 0 {
+            if let Some((num_items, num_bytes)) = query_recycle_count()
+                && num_items > 0
+            {
+                if let Ok(mta_res) = std::thread::spawn(|| list_in_mode(COINIT_MULTITHREADED))
+                    .join()
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("回收站读取线程异常")))
+                    && (!mta_res.0.is_empty() || mta_res.1 > 0)
+                {
+                    return Ok(mta_res);
+                }
+                anyhow::bail!(
+                    "检测到系统回收站存在 {num_items} 个项目（共 {}），但当前进程无法通过 Shell 枚举（请确认是否以其他账户或提权方式运行）",
+                    space_core::model::format_bytes(num_bytes.max(0) as u64)
+                );
             }
         }
-        entries.sort_by_key(|e| std::cmp::Reverse(e.deleted_secs));
-        Ok((entries, skipped))
+        Ok(res)
     }
 
     pub(super) fn apply(expected: &RecycleEntry, permanent: bool) -> Result<()> {

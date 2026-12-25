@@ -6,7 +6,7 @@
 
 [下载最新版本 (Releases)](https://github.com/XeonLeo99/SpaceCleaner/releases) · [更新日志](CHANGELOG.md) · [隐私说明](PRIVACY.md)
 
-> **当前版本：`v0.4.0-beta.9`（测试版）**
+> **当前版本：`v0.4.0-beta.10`（测试版）**
 > 建议初次使用时先在测试目录进行扫描与预演；任何清理操作前请独立备份重要数据。
 
 ![SpaceCleaner 空间分析界面](docs/overview.png)

@@ -47,24 +47,61 @@ impl SpaceCleanerApp {
             let count = report.outcomes.len();
             let open = self.impact.expanded_batch == Some(idx);
             let recycled = Self::recycled_bytes(report);
-            let headline = recycled
-                .map(|n| format!("已移入回收站约 {}", format_bytes(n)))
-                .unwrap_or_else(|| net_label(Self::measured_net(report)));
+            let headline = if count == 1 {
+                let only = &report.outcomes[0];
+                let bytes = only.estimated_bytes.max(only.freed_bytes);
+                if matches!(
+                    only.action,
+                    CleanupActionKind::RecycleBin | CleanupActionKind::RecycleContents
+                ) {
+                    format!("已移入回收站：{}（{}）", only.title, format_bytes(bytes))
+                } else {
+                    format!(
+                        "{} · {}（{}）",
+                        only.title,
+                        net_label(Self::measured_net(report)),
+                        format_bytes(bytes)
+                    )
+                }
+            } else {
+                recycled
+                    .map(|n| format!("已移入回收站 {count} 项（约 {}）", format_bytes(n)))
+                    .unwrap_or_else(|| {
+                        format!("{} · {count} 项", net_label(Self::measured_net(report)))
+                    })
+            };
+            let has_extra =
+                count > 4 || !report.drive_deltas.is_empty() || report.backup_id.is_some();
+            let toggle_text = if open {
+                "收起 ▴".to_string()
+            } else if count > 4 {
+                format!("展开全部 {count} 项 ▾")
+            } else {
+                "空间详情 ▾".to_string()
+            };
             let mut summary = card(t).child(
                 row()
-                    .child(note(crate::views::inspector::age(report.time), t))
-                    .child(heading(headline, t))
+                    .justify_between()
                     .child(
-                        note(format!("成功 {ok}/{count} 项"), t)
-                            .when(ok < count, |el| el.text_color(t.danger)),
+                        row()
+                            .flex_1()
+                            .min_w_0()
+                            .child(note(crate::views::inspector::age(report.time), t))
+                            .child(heading(headline, t).truncate())
+                            .child(
+                                note(format!("成功 {ok}/{count} 项"), t)
+                                    .when(ok < count, |el| el.text_color(t.danger)),
+                            ),
                     )
-                    .child(btn(
-                        format!("cleanup-report-{idx}"),
-                        if open { "收起 ▴" } else { "明细 ▾" },
-                        t,
-                        cx,
-                        move |a, _| a.impact.expanded_batch = (!open).then_some(idx),
-                    )),
+                    .when(has_extra, |r| {
+                        r.child(btn(
+                            format!("cleanup-report-{idx}"),
+                            toggle_text,
+                            t,
+                            cx,
+                            move |a, _| a.impact.expanded_batch = (!open).then_some(idx),
+                        ))
+                    }),
             );
             if recycled.is_some() {
                 summary =
@@ -77,6 +114,73 @@ impl SpaceCleanerApp {
                             |a, _| a.center(CleanupPage::Recycle),
                         ),
                     ));
+            }
+            let visible_count = if open { count } else { count.min(4) };
+            for o in report.outcomes.iter().take(visible_count) {
+                let tag = match o.action {
+                    CleanupActionKind::RecycleBin => "🗑️ 移入回收站",
+                    CleanupActionKind::RecycleContents => "🗑️ 内容进回收站",
+                    CleanupActionKind::PurgeBuildCache => "⚡ 清除缓存",
+                    CleanupActionKind::BackupAndClean => "📦 跨盘备份",
+                    CleanupActionKind::MoveAndJunction => "🔗 迁移软链接",
+                    CleanupActionKind::Official(_) => "🛠 维护命令",
+                };
+                let size_text = format_bytes(o.estimated_bytes.max(o.freed_bytes));
+                summary = summary.child(
+                    column()
+                        .gap(px(2.))
+                        .px(px(9.))
+                        .py(px(6.))
+                        .rounded(px(8.))
+                        .bg(t.card_muted)
+                        .child(
+                            row()
+                                .flex_nowrap()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(
+                                    row()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex_nowrap()
+                                        .gap(px(6.))
+                                        .child(note(tag, t).flex_shrink_0().text_color(if o.ok {
+                                            t.accent
+                                        } else {
+                                            t.danger
+                                        }))
+                                        .child(heading(o.title.clone(), t).truncate()),
+                                )
+                                .child(
+                                    row()
+                                        .flex_shrink_0()
+                                        .flex_nowrap()
+                                        .gap(px(6.))
+                                        .child(label(size_text, t).text_color(t.text))
+                                        .child(
+                                            note(
+                                                if o.ok {
+                                                    "✓".to_string()
+                                                } else {
+                                                    format!("✕ {}", o.message)
+                                                },
+                                                t,
+                                            )
+                                            .text_color(if o.ok { t.success } else { t.danger }),
+                                        ),
+                                ),
+                        )
+                        .child(label(o.path.clone(), t).text_ellipsis_middle()),
+                );
+            }
+            if !open && count > 4 {
+                summary = summary.child(note(
+                    format!(
+                        "仅展示前 4 项，点击「展开全部 {count} 项 ▾」查看其余 {} 项。",
+                        count - 4
+                    ),
+                    t,
+                ));
             }
             if !open {
                 pane = pane.child(summary);
@@ -97,12 +201,6 @@ impl SpaceCleanerApp {
             }
             if let Some(id) = &report.backup_id {
                 summary = summary.child(note(format!("已备份 · {id}"), t));
-            }
-            for o in &report.outcomes {
-                summary = summary.child(
-                    note(format!("{} · {} · {}", o.title, o.path, o.message), t)
-                        .text_color(if o.ok { t.success } else { t.danger }),
-                );
             }
             pane = pane.child(summary);
         }
