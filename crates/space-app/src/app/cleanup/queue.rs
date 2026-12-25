@@ -104,16 +104,10 @@ impl SpaceCleanerApp {
                 self.insights.invalidated.push(old.path);
             }
         }
-        let has_open_items = self
-            .open_clean_groups
-            .iter()
-            .any(|&g| self.group_stats(g).0 > 0);
-        if !has_open_items
-            && let Some(first) = smart_clean::CleanGroup::ALL
-                .into_iter()
-                .find(|&g| self.group_stats(g).0 > 0)
+        if let Some(active) = self.active_clean_group
+            && self.group_stats(active).0 == 0
         {
-            self.open_clean_groups.insert(first);
+            self.active_clean_group = None;
         }
     }
 

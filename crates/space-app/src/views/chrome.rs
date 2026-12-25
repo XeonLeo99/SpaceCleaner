@@ -209,7 +209,7 @@ impl SpaceCleanerApp {
             let title = row()
                 .flex_nowrap()
                 .gap(px(3.))
-                .child(heading(format!("{}:", d.letter), t).flex_shrink_0())
+                .child(heading(format!("💾 {}:", d.letter), t).flex_shrink_0())
                 .child(label(name.to_owned(), t).flex_1())
                 .child(
                     link_btn(
@@ -280,9 +280,9 @@ impl SpaceCleanerApp {
         pane = pane.child(section_title("快捷位置", t).pt(px(6.)));
         if let Some(home) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
             for (icon, title, path) in [
-                ("⌂", "用户目录", home.clone()),
-                ("↓", "下载", home.join("Downloads")),
-                ("▢", "桌面", home.join("Desktop")),
+                ("📁", "用户目录", home.clone()),
+                ("📁", "下载", home.join("Downloads")),
+                ("📁", "桌面", home.join("Desktop")),
             ] {
                 pane = pane.child(
                     ghost(title, format!("{icon}  {title}"), t, cx, move |a, _| {

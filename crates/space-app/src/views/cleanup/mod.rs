@@ -86,11 +86,11 @@ impl SpaceCleanerApp {
         let total = selected.map(|i| i.bytes).sum();
         let mut seg = seg_track(t).flex_wrap();
         for (page, name) in [
-            (CleanupPage::Suggestions, "清理建议"),
+            (CleanupPage::Suggestions, "🧹 清理建议"),
             (CleanupPage::Plan, "离线规划"),
             (CleanupPage::Pending, "待清理"),
             (CleanupPage::History, "清理记录"),
-            (CleanupPage::Recycle, "回收站"),
+            (CleanupPage::Recycle, "🗑️ 回收站"),
         ] {
             seg = seg.child(seg_item(
                 format!("center-{name}"),

@@ -208,7 +208,7 @@ impl SpaceCleanerApp {
                         .child(
                             row()
                                 .justify_between()
-                                .child(heading(format!("{}:  {}", d.letter, d.label), theme))
+                                .child(heading(format!("💾 {}:  {}", d.letter, d.label), theme))
                                 .child(label(
                                     format!(
                                         "可用 {} / {}",
@@ -253,7 +253,7 @@ impl SpaceCleanerApp {
             }
             home = home.child(btn(
                 "start-folder",
-                "选择文件夹…",
+                "📁 选择文件夹…",
                 theme,
                 cx,
                 |a, cx| a.choose_folder(cx),
@@ -840,16 +840,11 @@ impl SpaceCleanerApp {
         cx: &mut Context<Self>,
         toggle: impl Fn(&mut Self) + 'static,
     ) -> Stateful<Div> {
-        let text = if selected {
-            "☑ 已选 · 取消"
+        if selected {
+            soft_selected_pill(id, "✓ 已选", t, cx, move |a, _| toggle(a))
         } else {
-            "☐ 批量选择"
-        };
-        ghost(id, text, t, cx, move |a, _| toggle(a)).text_color(if selected {
-            t.accent
-        } else {
-            t.text_secondary
-        })
+            btn(id, "选择", t, cx, move |a, _| toggle(a))
+        }
     }
     pub(crate) fn render_context_menu(
         &self,

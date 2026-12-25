@@ -141,9 +141,14 @@ impl SpaceCleanerApp {
             .py(px(5.))
             .overflow_hidden()
             .bg(if active { t.card_bg } else { t.card_muted })
-            .rounded(px(8.))
+            .rounded(if f == ActiveField::Filter {
+                px(999.)
+            } else {
+                px(8.)
+            })
             .border_1()
             .border_color(if active { t.accent } else { t.border })
+            .hover(move |s| s.border_color(if active { t.accent } else { t.border_strong }))
             .cursor_text()
             .on_mouse_down(
                 MouseButton::Left,

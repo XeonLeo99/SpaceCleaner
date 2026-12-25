@@ -120,6 +120,33 @@ impl CleanGroup {
         }
     }
 
+    pub(crate) fn icon(self) -> &'static str {
+        match self {
+            Self::SystemJunk => "🧹",
+            Self::AppCache => "🌐",
+            Self::DevBuild => "🧹",
+            Self::LargeFiles => "📦",
+        }
+    }
+
+    pub(crate) fn tag(self) -> &'static str {
+        match self {
+            Self::SystemJunk => "SYSTEM",
+            Self::AppCache => "APP",
+            Self::DevBuild => "DEV",
+            Self::LargeFiles => "LARGE",
+        }
+    }
+
+    pub(crate) fn short_hint(self) -> &'static str {
+        match self {
+            Self::SystemJunk => "Temp / Logs",
+            Self::AppCache => "Chrome / Code",
+            Self::DevBuild => "Cargo / Gradle",
+            Self::LargeFiles => "RAM / ISO",
+        }
+    }
+
     pub(crate) fn subtitle(self) -> &'static str {
         match self {
             Self::SystemJunk => "Temp、日志、崩溃转储与系统更新残留",
@@ -362,26 +389,6 @@ impl SpaceCleanerApp {
         self.request(scope, single, question, assistant::Intent::Diagnose);
     }
 
-    pub(crate) fn toggle_clean_group_open(&mut self, group: CleanGroup) {
-        if !self.open_clean_groups.remove(&group) {
-            self.open_clean_groups.insert(group);
-        }
-    }
-
-    pub(crate) fn set_all_clean_groups_open(&mut self, open: bool) {
-        if open {
-            for g in CleanGroup::ALL {
-                if self.group_stats(g).0 > 0 {
-                    self.open_clean_groups.insert(g);
-                }
-            }
-            self.set_notice("已展开全部分类明细");
-        } else {
-            self.open_clean_groups.clear();
-            self.set_notice("已收起分类明细");
-        }
-    }
-
     pub(crate) fn ai_recommendation(
         &self,
         item: &SelectableCleanupItem,
@@ -440,11 +447,9 @@ impl SpaceCleanerApp {
         let mut added = 0usize;
         let mut bytes_added = 0u64;
         for (idx, bytes) in indices {
-            let g = CleanGroup::of(&self.cleanup_items[idx]);
             if self.set_pending_item(idx, true).is_ok() {
                 added += 1;
                 bytes_added = bytes_added.saturating_add(bytes);
-                self.open_clean_groups.insert(g);
             }
         }
         self.undo_pending = None;
@@ -515,11 +520,9 @@ impl SpaceCleanerApp {
         let mut bytes_added = 0u64;
         let mut skipped = 0usize;
         for (idx, bytes) in indices {
-            let g = CleanGroup::of(&self.cleanup_items[idx]);
             if self.set_pending_item(idx, true).is_ok() {
                 added += 1;
                 bytes_added = bytes_added.saturating_add(bytes);
-                self.open_clean_groups.insert(g);
             } else {
                 skipped += 1;
             }

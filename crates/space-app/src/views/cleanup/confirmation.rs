@@ -256,7 +256,7 @@ impl SpaceCleanerApp {
                             el.child(primary(
                                 btn(
                                     "confirm-recycle-job",
-                                    "放入回收站（可还原）",
+                                    "🗑️ 放入回收站（可还原）",
                                     t,
                                     cx,
                                     |a, _| a.confirm_with_recycle(true),
@@ -266,16 +266,21 @@ impl SpaceCleanerApp {
                         })
                         .child(if can_recycle_alternative {
                             btn("confirm-job", confirm_label, t, cx, |a, _| a.confirm())
+                                .rounded(px(999.))
                                 .bg(t.danger)
                                 .border_color(gpui::rgba(0))
                                 .text_color(gpui::rgb(0xffffff))
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .hover(|s| s.opacity(0.90))
+                                .active(|s| s.opacity(0.76))
                         } else {
                             primary(
                                 btn("confirm-job", confirm_label, t, cx, |a, _| a.confirm()),
                                 t,
                             )
-                            .when(is_destructive, |el| el.bg(t.danger))
+                            .when(is_destructive, |el| {
+                                el.bg(t.danger).text_color(gpui::rgb(0xffffff))
+                            })
                         }),
                 ),
         )
