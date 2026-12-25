@@ -469,23 +469,49 @@ impl SpaceCleanerApp {
                     }
                     actions = actions.child(left);
                     if has_ai_report {
+                        let current_is_audit = self.assistant.current.as_ref().is_some_and(|r| {
+                            r.is_audit || r.question.starts_with("请结合本地扫描与规则分类")
+                        });
+                        let panel_showing_report = self.show_inspector
+                            && !self.insights.dialogue.open
+                            && !self.assistant.history_open
+                            && self.show_result
+                            && self.assistant.expanded
+                            && self.analysis_target.is_some();
+                        let ai_link_label = if !panel_showing_report {
+                            "展开 AI 解读 →"
+                        } else if !current_is_audit {
+                            "AI 深度解读建议 →"
+                        } else {
+                            "收起 AI 解读"
+                        };
                         actions = actions.child(link_btn(
                             "smart-view-ai",
-                            "AI 解读 →",
+                            ai_link_label,
                             t,
                             cx,
-                            |a, _| {
-                                a.show_inspector = true;
-                                a.insights.dialogue.open = false;
-                                if a.analysis_target.is_some() && a.assistant.current.is_some() {
+                            move |a, _| {
+                                if !panel_showing_report {
+                                    a.show_inspector = true;
+                                    a.insights.dialogue.open = false;
                                     a.assistant.history_open = false;
-                                    a.show_result = true;
-                                    a.assistant.expanded = true;
-                                } else if !a.assistant.history.is_empty() {
-                                    a.open_report(0);
-                                } else {
-                                    a.assistant.history_open = false;
+                                    if a.analysis_target.is_some() && a.assistant.current.is_some()
+                                    {
+                                        a.show_result = true;
+                                        a.assistant.expanded = true;
+                                        a.set_notice("已在右侧展开 AI 解读");
+                                    } else if !a.assistant.history.is_empty() {
+                                        a.open_report(0);
+                                        a.assistant.expanded = true;
+                                        a.set_notice("已在右侧展开最近一次 AI 报告");
+                                    } else {
+                                        a.ai_smart_clean();
+                                    }
+                                } else if !current_is_audit {
                                     a.ai_smart_clean();
+                                } else {
+                                    a.assistant.expanded = false;
+                                    a.set_notice("已收起右侧 AI 解读");
                                 }
                             },
                         ));

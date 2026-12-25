@@ -469,7 +469,10 @@ impl SpaceCleanerApp {
             ..Default::default()
         };
         self.invalidate_analysis();
+        self.show_inspector = true;
         self.insights.dialogue.open = false;
+        self.assistant.history_open = false;
+        self.assistant.expanded = true;
         self.active_field = ActiveField::None;
         self.assistant.current = Some(report.clone());
         self.analysis_target = Some(AnalysisTarget {

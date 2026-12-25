@@ -183,19 +183,23 @@ impl SpaceCleanerApp {
                         .shadow(pill_shadow(t))
                         .child(
                             row()
+                                .id("expand-report-row")
                                 .justify_between()
+                                .cursor_pointer()
+                                .hover(|st| st.bg(t.text.opacity(0.035)))
+                                .on_click(cx.listener(|a, _, _, cx| {
+                                    a.assistant.expanded = !a.assistant.expanded;
+                                    cx.notify();
+                                }))
                                 .child(heading("✦ AI 深度分析结论", t).text_color(t.accent))
                                 .child(
-                                    ghost(
-                                        "expand-report",
+                                    label(
                                         if s.expanded {
                                             "收起 ▴"
                                         } else {
                                             "展开 ▾"
                                         },
                                         t,
-                                        cx,
-                                        |a, _| a.assistant.expanded = !a.assistant.expanded,
                                     )
                                     .px(px(4.)),
                                 ),
