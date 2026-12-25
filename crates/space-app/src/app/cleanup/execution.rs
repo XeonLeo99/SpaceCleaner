@@ -175,6 +175,10 @@ impl SpaceCleanerApp {
         self.confirmation = Some(Confirmation::Jobs(jobs));
     }
     pub(crate) fn confirm(&mut self) {
+        self.confirm_with_recycle(false);
+    }
+
+    pub(crate) fn confirm_with_recycle(&mut self, to_recycle: bool) {
         if !self.interrupted.is_empty() {
             self.confirmation = None;
             self.center(CleanupPage::History);
@@ -331,7 +335,7 @@ impl SpaceCleanerApp {
                     scanned: None,
                 }]
             }
-            Confirmation::Jobs(jobs) => {
+            Confirmation::Jobs(mut jobs) => {
                 let (Some(tree), Some(vals)) = (&self.tree, &self.full_values) else {
                     return;
                 };
@@ -340,7 +344,7 @@ impl SpaceCleanerApp {
                     self.set_notice(e);
                     return;
                 }
-                for job in &jobs {
+                for job in &mut jobs {
                     if self.blocked(&job.path) {
                         let _ = std::fs::remove_file(log);
                         self.set_notice("路径已受保护或被忽略，请重新扫描");
@@ -376,6 +380,14 @@ impl SpaceCleanerApp {
                         let _ = std::fs::remove_file(log);
                         self.set_notice("清理规则或目标已改变，请重新扫描");
                         return;
+                    }
+                    if to_recycle
+                        && matches!(
+                            job.action,
+                            CleanupActionKind::PurgeBuildCache | CleanupActionKind::BackupAndClean
+                        )
+                    {
+                        job.action = CleanupActionKind::RecycleBin;
                     }
                 }
                 jobs

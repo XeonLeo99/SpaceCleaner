@@ -34,12 +34,12 @@ impl SpaceCleanerApp {
                     body = body.child(
                         heading(
                             format!(
-                                "{} 项构建缓存将永久删除，不进回收站，也不创建备份。",
+                                "{} 项构建缓存默认直接清除；也支持先「放入回收站（可还原）」。",
                                 caches.len()
                             ),
                             t,
                         )
-                        .text_color(t.danger),
+                        .text_color(t.warning),
                     );
                     if caches.iter().any(|j| {
                         j.path
@@ -205,6 +205,34 @@ impl SpaceCleanerApp {
                 }
             }
         };
+        let can_recycle_alternative = match confirmation {
+            Confirmation::Jobs(jobs) => {
+                jobs.iter().any(|j| {
+                    matches!(
+                        j.action,
+                        CleanupActionKind::PurgeBuildCache | CleanupActionKind::BackupAndClean
+                    )
+                }) && !jobs.iter().any(|j| {
+                    matches!(
+                        j.action,
+                        CleanupActionKind::MoveAndJunction | CleanupActionKind::Official(_)
+                    )
+                })
+            }
+            _ => false,
+        };
+        let is_destructive = matches!(
+            confirmation,
+            Confirmation::Jobs(_)
+                | Confirmation::Recycle {
+                    permanent: true,
+                    ..
+                }
+                | Confirmation::Backup { restore: false, .. }
+                | Confirmation::Command(_)
+        ) && confirm_label != "确认移入回收站"
+            && confirm_label != "确认迁移并建软链接";
+
         overlay().child(
             modal(t)
                 .h_full()
@@ -220,25 +248,35 @@ impl SpaceCleanerApp {
                 .child(
                     row()
                         .justify_end()
+                        .gap(px(6.))
                         .child(btn("cancel-job", "取消", t, cx, |a, _| {
                             a.confirmation = None
                         }))
-                        .child(
+                        .when(can_recycle_alternative, |el| {
+                            el.child(primary(
+                                btn(
+                                    "confirm-recycle-job",
+                                    "放入回收站（可还原）",
+                                    t,
+                                    cx,
+                                    |a, _| a.confirm_with_recycle(true),
+                                ),
+                                t,
+                            ))
+                        })
+                        .child(if can_recycle_alternative {
+                            btn("confirm-job", confirm_label, t, cx, |a, _| a.confirm())
+                                .bg(t.danger)
+                                .border_color(gpui::rgba(0))
+                                .text_color(gpui::rgb(0xffffff))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                        } else {
                             primary(
                                 btn("confirm-job", confirm_label, t, cx, |a, _| a.confirm()),
                                 t,
                             )
-                            .when(
-                                !matches!(
-                                    confirmation,
-                                    Confirmation::Recycle {
-                                        permanent: false,
-                                        ..
-                                    } | Confirmation::Junction { .. }
-                                ) && confirm_label != "确认迁移并建软链接",
-                                |el| el.bg(t.danger),
-                            ),
-                        ),
+                            .when(is_destructive, |el| el.bg(t.danger))
+                        }),
                 ),
         )
     }
