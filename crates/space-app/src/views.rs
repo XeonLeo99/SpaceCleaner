@@ -4,6 +4,7 @@ mod cleanup;
 mod diagnosis;
 mod dialogue;
 mod explorer;
+mod icons;
 mod impact;
 mod insights;
 mod inspector;

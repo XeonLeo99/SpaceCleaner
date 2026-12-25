@@ -313,9 +313,13 @@ impl SpaceCleanerApp {
             ),
         );
         if proof.restricted > 0 || self.assistant.filtered > 0 {
-            body = body.child(link_btn("edit-constraints", "查看保留条件", t, cx, |a, _| {
-                a.show_local_plan()
-            }));
+            body = body.child(link_btn(
+                "edit-constraints",
+                "查看保留条件",
+                t,
+                cx,
+                |a, _| a.show_local_plan(),
+            ));
         }
         for source in &proof.sources {
             let id = source.node;
@@ -326,6 +330,14 @@ impl SpaceCleanerApp {
                 .child(
                     row()
                         .flex_nowrap()
+                        .gap(px(7.))
+                        .child(icons::node_icon(
+                            node.lname(),
+                            node.is_dir(),
+                            check_hard_redline(&path).is_some(),
+                            false,
+                            t,
+                        ))
                         .child(
                             ghost(
                                 format!("source-{id}"),

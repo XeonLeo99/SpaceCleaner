@@ -384,21 +384,38 @@ impl SpaceCleanerApp {
         let path = tree.path_of(id);
         let selected = self.selected_node == Some(id);
         let dir = node.is_dir();
+        let redline = check_hard_redline(&path).is_some();
         let hover_bg = t.text.opacity(0.04);
+        let selected_bg = t.accent.opacity(if t.mode == ThemeMode::Light {
+            0.12
+        } else {
+            0.22
+        });
+        let row_hover = if selected { selected_bg } else { hover_bg };
         column()
             .id(SharedString::from(format!("file-{id}")))
+            .relative()
+            .w_full()
             .gap(px(t.spacing - 1.))
             .px(px(12.))
             .py(px(t.spacing + 4.))
             .border_b_1()
             .border_color(t.border)
-            .bg(if selected {
-                t.accent_soft
-            } else {
-                gpui::rgba(0)
+            .bg(if selected { selected_bg } else { gpui::rgba(0) })
+            .when(selected, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top(px(5.))
+                        .bottom(px(5.))
+                        .w(px(3.))
+                        .rounded_r(px(3.))
+                        .bg(t.accent),
+                )
             })
             .cursor_pointer()
-            .hover(move |s| s.bg(hover_bg))
+            .hover(move |s| s.bg(row_hover))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |a, e: &MouseDownEvent, _, cx| {
@@ -423,6 +440,8 @@ impl SpaceCleanerApp {
             .child(
                 row()
                     .flex_nowrap()
+                    .gap(px(8.))
+                    .child(icons::node_icon(node.lname(), dir, redline, false, t))
                     .child(heading(node.name().to_string(), t).flex_1().truncate())
                     .child(label(tag, t).flex_shrink_0().text_color(t.accent)),
             )

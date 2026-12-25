@@ -10,6 +10,7 @@ pub(crate) mod insights;
 mod opportunities;
 mod recycle;
 mod settings;
+pub(crate) mod smart_clean;
 pub(crate) mod trends;
 pub(crate) mod workspace;
 use crate::theme::{AppleTheme, ThemeMode};
@@ -29,7 +30,7 @@ use space_ai::client::{
 use space_ai::context::build_ai_summary;
 use space_ai::discovery::DiscoveredProvider;
 use space_ai::provider::{PROVIDER_PRESETS, ProviderConfig};
-use space_ai::quota::{QuotaSource, QuotaTracker, format_tokens};
+use space_ai::quota::{QuotaSource, QuotaTracker, UsageRange, format_tokens};
 use space_ai::rules::{RiskTier, check_hard_redline, classify_path, quick_scan_tree};
 use space_ai::store::{
     PersistedConfig, account, load_config, overlaps, read_private, save_config, tariff,
@@ -223,6 +224,7 @@ pub struct SpaceCleanerApp {
     pub(crate) viewport: (f32, f32),
     pub(crate) show_sidebar: bool,
     pub(crate) show_quota: bool,
+    pub(crate) quota_range: UsageRange,
     pub(crate) show_filters: bool,
     pub(crate) edit: input::EditState,
     pub(crate) draft: ProviderConfig,
@@ -313,6 +315,7 @@ pub struct SpaceCleanerApp {
     pub(crate) cleanup_page: CleanupPage,
     pub(crate) low_only: bool,
     pub(crate) ai_only: bool,
+    pub(crate) smart_group: Option<smart_clean::CleanGroup>,
     pub(crate) confirmation: Option<Confirmation>,
     pub(crate) cleanup_progress: Arc<CleanupProgress>,
     pub(crate) cleanup_history: Vec<CleanupBatchReport>,
@@ -415,6 +418,7 @@ impl SpaceCleanerApp {
             viewport: (1340., 840.),
             show_sidebar: true,
             show_quota: false,
+            quota_range: UsageRange::Session,
             show_filters: false,
             edit: Default::default(),
             draft: persisted.provider.clone(),
@@ -510,6 +514,7 @@ impl SpaceCleanerApp {
             cleanup_page: CleanupPage::Suggestions,
             low_only: false,
             ai_only: false,
+            smart_group: None,
             confirmation: None,
             cleanup_progress: Default::default(),
             cleanup_history,

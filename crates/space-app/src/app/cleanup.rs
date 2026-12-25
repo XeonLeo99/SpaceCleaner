@@ -548,25 +548,28 @@ impl SpaceCleanerApp {
         ));
     }
 
-    pub(crate) fn toggle_pending(&mut self, idx: usize) {
+    pub(crate) fn set_pending_item(
+        &mut self,
+        idx: usize,
+        adding: bool,
+    ) -> Result<(), &'static str> {
         if self.cleanup_busy || self.active_scan.is_some() || self.stale_tree {
-            return;
+            return Err("当前操作忙或扫描已过期");
         }
         let Some(item) = self.cleanup_items.get(idx) else {
-            return;
+            return Err("项目不存在");
         };
-        let adding = !item.selected;
+        if item.selected == adding {
+            return Ok(());
+        }
         if adding && self.blocked(Path::new(&item.path)) {
-            self.set_notice("该路径被保护或已忽略");
-            return;
+            return Err("该路径被保护或已忽略");
         }
         if adding && self.dismissed_path(Path::new(&item.path)) {
-            self.set_notice("本次报告已保留该范围，请先撤销保留");
-            return;
+            return Err("本次报告已保留该范围，请先撤销保留");
         }
         if adding && !self.retention_allows(idx) {
-            self.set_notice("已按保留条件排除。如需调整，请打开「规划」。");
-            return;
+            return Err("已按保留条件排除。如需调整，请打开「规划」。");
         }
         if adding
             && self
@@ -574,8 +577,7 @@ impl SpaceCleanerApp {
                 .iter()
                 .any(|i| i.selected && overlap(Path::new(&i.path), Path::new(&item.path)))
         {
-            self.set_notice("待清理中已有父目录或子项，请先移除重叠项目");
-            return;
+            return Err("待清理中已有父目录或子项，请先移除重叠项目");
         }
         if adding && let Some(tree) = &self.tree {
             let path = Path::new(&item.path);
@@ -593,29 +595,40 @@ impl SpaceCleanerApp {
                                 .any(|i| i.selected && file.starts_with(&i.path))
                     })
             }) {
-                self.set_notice("这组重复文件至少要保留一份");
-                return;
+                return Err("这组重复文件至少要保留一份");
             }
         }
         let identity = if adding {
             match file_identity(Path::new(&item.path)) {
                 Ok(identity) => Some(identity),
-                Err(e) => {
-                    self.set_notice(format!("无法核对文件身份，已跳过：{e}"));
-                    return;
-                }
+                Err(_) => return Err("无法核对文件身份，已跳过"),
             }
         } else {
             None
         };
         self.cleanup_items[idx].identity = identity;
         self.cleanup_items[idx].selected = adding;
-        self.set_notice(if adding {
-            "已加入待清理"
-        } else {
-            "已从待清理移除"
-        });
-        self.undo_pending = Some(self.cleanup_items[idx].path.clone());
+        Ok(())
+    }
+
+    pub(crate) fn toggle_pending(&mut self, idx: usize) {
+        let Some(item) = self.cleanup_items.get(idx) else {
+            return;
+        };
+        let adding = !item.selected;
+        match self.set_pending_item(idx, adding) {
+            Ok(()) => {
+                self.set_notice(if adding {
+                    "已加入待清理"
+                } else {
+                    "已从待清理移除"
+                });
+                self.undo_pending = Some(self.cleanup_items[idx].path.clone());
+            }
+            Err(msg) => {
+                self.set_notice(msg);
+            }
+        }
     }
     pub(crate) fn queue_node(&mut self, id: u32) {
         self.context_menu = None;

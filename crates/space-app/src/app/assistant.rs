@@ -668,7 +668,20 @@ impl SpaceCleanerApp {
             }
             Event::Done(id, p, res) => {
                 if let Ok(ans) = &res {
-                    self.bill(&p, ans.usage);
+                    let task_label = if id == self.analysis_id {
+                        self.assistant.current.as_ref().map_or("空间分析", |r| {
+                            if r.chat {
+                                "AI 问答"
+                            } else if r.question.contains("体检") {
+                                "AI 深度体检"
+                            } else {
+                                "目录诊断"
+                            }
+                        })
+                    } else {
+                        "空间分析"
+                    };
+                    self.bill(&p, ans.usage, task_label);
                 }
                 if id != self.analysis_id {
                     return;
@@ -741,14 +754,14 @@ impl SpaceCleanerApp {
             _ => {}
         }
     }
-    fn bill(&mut self, p: &ProviderConfig, usage: space_ai::quota::TokenUsage) {
+    fn bill(&mut self, p: &ProviderConfig, usage: space_ai::quota::TokenUsage, task_label: &str) {
         let id = account(p);
         let price = usage.estimate_cost(&p.pricing);
         if id == account(&self.persisted.provider) {
             self.quota.record_request(
                 p.id.clone(),
                 p.model.clone(),
-                "空间分析",
+                task_label,
                 usage,
                 &p.pricing,
                 now_unix_secs(),
@@ -773,7 +786,7 @@ impl SpaceCleanerApp {
                 currency: p.currency,
                 usage,
                 estimated_cost: price,
-                label: "空间分析".into(),
+                label: task_label.into(),
             });
         self.persisted.trim_records();
         self.save_preferences();

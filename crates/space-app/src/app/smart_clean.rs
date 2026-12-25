@@ -1,0 +1,343 @@
+use super::*;
+use std::cmp::Reverse;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum CleanGroup {
+    SystemJunk,
+    AppCache,
+    DevBuild,
+    LargeFiles,
+}
+
+impl CleanGroup {
+    pub(crate) const ALL: [Self; 4] = [
+        Self::SystemJunk,
+        Self::AppCache,
+        Self::DevBuild,
+        Self::LargeFiles,
+    ];
+
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Self::SystemJunk => "系统与临时垃圾",
+            Self::AppCache => "应用与浏览器缓存",
+            Self::DevBuild => "开发与构建缓存",
+            Self::LargeFiles => "大文件与安装包整理",
+        }
+    }
+
+    pub(crate) fn subtitle(self) -> &'static str {
+        match self {
+            Self::SystemJunk => "Temp、日志、崩溃转储与系统更新残留",
+            Self::AppCache => "浏览器与常用客户端可再生缓存（不删账号与聊天数据）",
+            Self::DevBuild => "Cargo / npm / pip / Gradle 等构建与依赖缓存",
+            Self::LargeFiles => "较大体积的下载安装包、归档或需确认项目",
+        }
+    }
+
+    pub(crate) fn of(item: &SelectableCleanupItem) -> Self {
+        let sw = item.software.to_ascii_lowercase();
+        let path = item.path.to_ascii_lowercase();
+        let title = item.title.to_ascii_lowercase();
+
+        if matches!(
+            item.action,
+            CleanupActionKind::PurgeBuildCache
+                | CleanupActionKind::Official(
+                    OfficialCmd::PipCachePurge | OfficialCmd::NpmCacheClean
+                )
+        ) || [
+            "cargo", "rust", "npm", "yarn", "pnpm", "python", "pip", "gradle", "maven", "nuget",
+            "docker", "cmake", "pytorch", "hugging", "ollama", "conda", "vcpkg",
+        ]
+        .iter()
+        .any(|k| sw.contains(k) || path.contains(&format!("\\{k}")))
+        {
+            return Self::DevBuild;
+        }
+
+        if [
+            "chrome",
+            "edge",
+            "firefox",
+            "brave",
+            "wechat",
+            "微信",
+            "qq",
+            "dingtalk",
+            "feishu",
+            "discord",
+            "spotify",
+            "steam",
+            "vscode",
+            "vs code",
+            "cursor",
+            "jetbrains",
+            "electron",
+            "nvidia",
+            "amd",
+            "adobe",
+        ]
+        .iter()
+        .any(|k| sw.contains(k) || title.contains(k) || path.contains(k))
+        {
+            return Self::AppCache;
+        }
+
+        if item.tier == RiskTier::Tier0Safe
+            || matches!(
+                item.action,
+                CleanupActionKind::Official(OfficialCmd::DismComponentCleanup)
+            )
+            || [
+                "temp", "tmp", "log", "dump", "crash", "wer", "cache", "update",
+            ]
+            .iter()
+            .any(|k| title.contains(k) || path.contains(&format!("\\{k}")))
+        {
+            return Self::SystemJunk;
+        }
+
+        Self::LargeFiles
+    }
+}
+
+impl SpaceCleanerApp {
+    pub(crate) fn group_stats(&self, group: CleanGroup) -> (usize, u64, usize, u64) {
+        let mut total_count = 0usize;
+        let mut total_bytes = 0u64;
+        let mut selected_count = 0usize;
+        let mut selected_bytes = 0u64;
+        for item in &self.cleanup_items {
+            if CleanGroup::of(item) != group {
+                continue;
+            }
+            total_count += 1;
+            total_bytes = total_bytes.saturating_add(item.bytes);
+            if item.selected {
+                selected_count += 1;
+                selected_bytes = selected_bytes.saturating_add(item.bytes);
+            }
+        }
+        (total_count, total_bytes, selected_count, selected_bytes)
+    }
+
+    pub(crate) fn select_safe_preset(&mut self) {
+        if self.cleanup_busy || self.active_scan.is_some() || self.stale_tree {
+            return;
+        }
+        let mut candidates: Vec<(usize, u64)> = self
+            .cleanup_items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.tier == RiskTier::Tier0Safe && !item.selected)
+            .map(|(idx, item)| (idx, item.bytes))
+            .collect();
+        if candidates.is_empty() {
+            let selected_safe = self
+                .cleanup_items
+                .iter()
+                .filter(|i| i.tier == RiskTier::Tier0Safe && i.selected)
+                .count();
+            if selected_safe > 0 {
+                self.set_notice("所有低风险安全清理项均已勾选，可直接点击「一键清理已选」核对执行");
+            } else {
+                self.set_notice("当前范围未发现可自动勾选的低风险项，可点击「✦ AI 深度体检」排查");
+            }
+            return;
+        }
+        candidates.sort_by_key(|&(_, bytes)| Reverse(bytes));
+        let mut added = 0usize;
+        let mut added_bytes = 0u64;
+        let mut skipped = 0usize;
+        for (idx, bytes) in candidates {
+            if self.set_pending_item(idx, true).is_ok() {
+                added += 1;
+                added_bytes = added_bytes.saturating_add(bytes);
+            } else {
+                skipped += 1;
+            }
+        }
+        self.undo_pending = None;
+        if added > 0 {
+            let extra = if skipped > 0 {
+                format!("（跳过 {skipped} 项重叠或保留项）")
+            } else {
+                String::new()
+            };
+            self.set_notice(format!(
+                "已智能勾选 {added} 项低风险项目 · 约 {}{}，请核对后执行",
+                format_bytes(added_bytes),
+                extra
+            ));
+        } else {
+            self.set_notice("符合当前保留条件的低风险项目已全部处理或跳过");
+        }
+    }
+
+    pub(crate) fn toggle_clean_group(&mut self, group: CleanGroup) {
+        if self.cleanup_busy || self.active_scan.is_some() || self.stale_tree {
+            return;
+        }
+        let mut indices: Vec<(usize, u64, bool)> = self
+            .cleanup_items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| CleanGroup::of(i) == group)
+            .map(|(idx, i)| (idx, i.bytes, i.selected))
+            .collect();
+        if indices.is_empty() {
+            return;
+        }
+        let all_selected = indices.iter().all(|&(_, _, sel)| sel);
+        if all_selected {
+            let mut cleared = 0usize;
+            for (idx, _, sel) in indices {
+                if sel && self.set_pending_item(idx, false).is_ok() {
+                    cleared += 1;
+                }
+            }
+            self.undo_pending = None;
+            self.set_notice(format!("已取消「{}」中 {cleared} 项选择", group.title()));
+            return;
+        }
+
+        indices.sort_by_key(|&(_, bytes, _)| Reverse(bytes));
+        let mut added = 0usize;
+        let mut bytes_added = 0u64;
+        let mut skipped = 0usize;
+        for (idx, bytes, sel) in indices {
+            if sel {
+                continue;
+            }
+            if self.set_pending_item(idx, true).is_ok() {
+                added += 1;
+                bytes_added = bytes_added.saturating_add(bytes);
+            } else {
+                skipped += 1;
+            }
+        }
+        self.undo_pending = None;
+        if added > 0 {
+            let skip_note = if skipped > 0 {
+                format!("，跳过 {skipped} 项重叠或受限")
+            } else {
+                String::new()
+            };
+            self.set_notice(format!(
+                "已勾选「{}」{added} 项 · 约 {}{skip_note}",
+                group.title(),
+                format_bytes(bytes_added)
+            ));
+        } else if skipped > 0 {
+            self.set_notice(format!(
+                "「{}」内项目存在重叠、保留规则或副本限制，请逐项核对",
+                group.title()
+            ));
+        }
+    }
+
+    pub(crate) fn clear_pending_selection(&mut self) {
+        if self.cleanup_busy || self.active_scan.is_some() || self.stale_tree {
+            return;
+        }
+        for idx in 0..self.cleanup_items.len() {
+            if self.cleanup_items[idx].selected {
+                let _ = self.set_pending_item(idx, false);
+            }
+        }
+        self.undo_pending = None;
+        self.set_notice("已清空待清理勾选");
+    }
+
+    pub(crate) fn ai_smart_clean(&mut self) {
+        if self.tree.is_none() || self.active_scan.is_some() || self.stale_tree {
+            self.set_notice("请先完成目录或磁盘扫描");
+            return;
+        }
+        if !self.configured() {
+            self.select_safe_preset();
+            self.set_notice(
+                "未配置 AI 服务：已先按本地规则一键勾选低风险项，配置 Key 后可进行 AI 深度体检",
+            );
+            return;
+        }
+        let scope = self.view_root;
+        let single = self.tree.as_ref().is_some_and(|t| scope != t.root);
+        let question = "请结合本地扫描与规则分类，对【系统临时垃圾 / 应用缓存 / 开发构建缓存 / 大文件】做一次深度清理体检：说明哪些可放心清理、哪些建议保留、以及清理后的实际影响。";
+        self.request(scope, single, question.into(), assistant::Intent::Diagnose);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(
+        software: &str,
+        path: &str,
+        title: &str,
+        tier: RiskTier,
+        action: CleanupActionKind,
+    ) -> SelectableCleanupItem {
+        SelectableCleanupItem {
+            node: 1,
+            identity: None,
+            modified: 0,
+            created: 0,
+            software: software.into(),
+            path: path.into(),
+            bytes: 1024,
+            tier,
+            title: title.into(),
+            side_effect: String::new(),
+            source: "本地规则",
+            action,
+            selected: false,
+        }
+    }
+
+    #[test]
+    fn clean_group_classifies_pc_manager_buckets() {
+        assert_eq!(
+            CleanGroup::of(&item(
+                "Cargo",
+                r"D:\proj\target",
+                "构建缓存",
+                RiskTier::Tier2Confirm,
+                CleanupActionKind::PurgeBuildCache
+            )),
+            CleanGroup::DevBuild
+        );
+        assert_eq!(
+            CleanGroup::of(&item(
+                "Google Chrome",
+                r"C:\Users\u\AppData\Local\Google\Chrome\User Data\Default\Cache",
+                "浏览器缓存",
+                RiskTier::Tier0Safe,
+                CleanupActionKind::RecycleContents
+            )),
+            CleanGroup::AppCache
+        );
+        assert_eq!(
+            CleanGroup::of(&item(
+                "",
+                r"C:\Users\u\AppData\Local\Temp",
+                "用户临时目录",
+                RiskTier::Tier0Safe,
+                CleanupActionKind::RecycleContents
+            )),
+            CleanGroup::SystemJunk
+        );
+        assert_eq!(
+            CleanGroup::of(&item(
+                "",
+                r"D:\Downloads\installer.iso",
+                "大镜像文件",
+                RiskTier::Tier2Confirm,
+                CleanupActionKind::RecycleBin
+            )),
+            CleanGroup::LargeFiles
+        );
+    }
+}

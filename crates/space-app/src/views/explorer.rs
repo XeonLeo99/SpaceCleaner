@@ -49,6 +49,7 @@ impl SpaceCleanerApp {
         let show_age = wide >= 720.;
         let show_bar = wide >= 500.;
         let mut list = scroll(format!("directory-{}-{:?}", self.view_root, e.group))
+            .w_full()
             .p(px(0.))
             .gap(px(0.));
         let selected = self.selected_node;
@@ -115,11 +116,18 @@ impl SpaceCleanerApp {
                 )
             })
             .child(
-                label(if e.logical { "逻辑大小" } else { "磁盘占用" }, t)
-                    .w(px(86.))
-                    .text_right()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(t.text_tertiary),
+                label(
+                    if e.logical {
+                        "逻辑大小"
+                    } else {
+                        "磁盘占用"
+                    },
+                    t,
+                )
+                .w(px(86.))
+                .text_right()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(t.text_tertiary),
             )
             .child(
                 label("占比", t)
@@ -132,6 +140,11 @@ impl SpaceCleanerApp {
         let root_total = vals.size[self.view_root as usize].max(1) as f64;
         let hover_bg = t.text.opacity(0.045);
         let zebra_bg = t.text.opacity(0.018);
+        let selected_bg = t.accent.opacity(if t.mode == ThemeMode::Light {
+            0.12
+        } else {
+            0.22
+        });
 
         for (row_idx, id) in ids.iter().copied().enumerate() {
             let n = &tree.nodes[id as usize];
@@ -162,16 +175,18 @@ impl SpaceCleanerApp {
                 t.accent
             };
             let row_bg = if chosen {
-                t.accent_soft
+                selected_bg
             } else if row_idx % 2 == 1 {
                 zebra_bg
             } else {
                 gpui::rgba(0)
             };
+            let row_hover = if chosen { selected_bg } else { hover_bg };
 
             list = list.child(
                 row()
                     .id(SharedString::from(format!("child-{id}")))
+                    .relative()
                     .flex_nowrap()
                     .w_full()
                     .px(px(12.))
@@ -179,10 +194,21 @@ impl SpaceCleanerApp {
                     .gap(px(10.))
                     .border_b_1()
                     .border_color(t.border)
-                    .when(chosen, |el| el.border_l_2().border_color(t.accent))
                     .bg(row_bg)
+                    .when(chosen, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top(px(4.))
+                                .bottom(px(4.))
+                                .w(px(3.))
+                                .rounded_r(px(3.))
+                                .bg(t.accent),
+                        )
+                    })
                     .cursor_pointer()
-                    .hover(move |el| el.bg(hover_bg))
+                    .hover(move |el| el.bg(row_hover))
                     .tooltip(tooltip(path.display().to_string(), t))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -211,38 +237,8 @@ impl SpaceCleanerApp {
                             .flex_1()
                             .min_w_0()
                             .flex_nowrap()
-                            .gap(px(7.))
-                            .child(
-                                div()
-                                    .w(px(16.))
-                                    .h(px(16.))
-                                    .rounded(px(4.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_xs()
-                                    .bg(if multi_picked {
-                                        t.accent
-                                    } else if dir {
-                                        t.accent_soft
-                                    } else {
-                                        t.card_muted
-                                    })
-                                    .text_color(if multi_picked {
-                                        gpui::rgb(0xffffff)
-                                    } else if dir {
-                                        t.accent
-                                    } else {
-                                        t.text_tertiary
-                                    })
-                                    .child(if multi_picked {
-                                        "✓"
-                                    } else if dir {
-                                        "▸"
-                                    } else {
-                                        "·"
-                                    }),
-                            )
+                            .gap(px(8.))
+                            .child(icons::node_icon(n.lname(), dir, redline, multi_picked, t))
                             .child(
                                 label(n.name().to_owned(), t)
                                     .flex_1()

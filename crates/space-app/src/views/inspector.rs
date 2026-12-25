@@ -322,6 +322,41 @@ impl SpaceCleanerApp {
                 .into_any_element();
         }
         let p = &self.persisted.provider;
+        let snap = self.quota.snapshot();
+        let health_color = t.quota_health_color(snap.remaining_ratio);
+        let mut pill_parts = vec![snap.format_session_tokens()];
+        if let Some(hit) = snap.cache_hit_percent {
+            pill_parts.push(format!("缓存 {:.0}%", hit));
+        } else if !snap.is_unlimited {
+            pill_parts.push(format!("余 {}", snap.format_remaining()));
+        }
+        let mut tip_lines = vec![
+            format!("{} · {}（{}）", p.name, p.model, p.reasoning_effort.label()),
+            format!(
+                "本次 {} 次请求 · {}",
+                snap.session_requests,
+                snap.format_session_tokens()
+            ),
+        ];
+        if let Some(hit) = snap.cache_hit_percent {
+            tip_lines.push(format!(
+                "缓存命中 {:.1}%（读取 {}）",
+                hit,
+                format_tokens(snap.session_cache_read_tokens)
+            ));
+        }
+        if let Some(tps) = snap.avg_decode_tps {
+            tip_lines.push(format!("平均生成速度 {:.1} tok/s", tps));
+        }
+        if !snap.is_unlimited {
+            tip_lines.push(format!(
+                "{}：{}",
+                snap.source_label,
+                snap.format_remaining()
+            ));
+        }
+        tip_lines.push("点击查看 AI 用量统计与额度明细".into());
+
         footer = footer.child(
             row()
                 .flex_nowrap()
@@ -347,18 +382,13 @@ impl SpaceCleanerApp {
                     .px(px(5.)),
                 )
                 .child(
-                    link_btn(
-                        "cost",
-                        self.quota.snapshot().format_session_tokens(),
-                        t,
-                        cx,
-                        |a, _| {
-                            a.settings_feedback = None;
-                            a.show_quota = true;
-                        },
-                    )
+                    link_btn("cost", pill_parts.join(" · "), t, cx, |a, _| {
+                        a.settings_feedback = None;
+                        a.show_quota = true;
+                    })
                     .px(px(5.))
-                    .tooltip(tooltip("本次用量 · 查看费用与额度".into(), t)),
+                    .when(!snap.is_unlimited, |el| el.text_color(health_color))
+                    .tooltip(tooltip(tip_lines.join("\n"), t)),
                 ),
         );
         panel.child(footer).into_any_element()
@@ -861,9 +891,7 @@ impl SpaceCleanerApp {
             pane = pane
                 .child(render_markdown(&r.answer, t, self.inspector_width - 28.))
                 .child(note(r.meta.clone(), t));
-            if current
-                && let Some(actions) = self.quick_cleanup_actions(r, t, cx)
-            {
+            if current && let Some(actions) = self.quick_cleanup_actions(r, t, cx) {
                 pane = pane.child(actions);
             }
             let answer = r.answer.clone();
@@ -1016,19 +1044,25 @@ impl SpaceCleanerApp {
             }
             let text = r.answer.clone();
             let local_only = r.local_only;
-            return pane.child(note(r.meta.clone(), t)).when(
-                !text.is_empty() || current,
-                |el| {
+            return pane
+                .child(note(r.meta.clone(), t))
+                .when(!text.is_empty() || current, |el| {
                     el.child(
                         row()
                             .gap(px(2.))
                             .when(!text.is_empty(), |row_el| {
-                                row_el.child(ghost("copy-report", "复制结果", t, cx, move |a, cx| {
-                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                        text.clone(),
-                                    ));
-                                    a.set_notice("已复制分析结果");
-                                }))
+                                row_el.child(ghost(
+                                    "copy-report",
+                                    "复制结果",
+                                    t,
+                                    cx,
+                                    move |a, cx| {
+                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                            text.clone(),
+                                        ));
+                                        a.set_notice("已复制分析结果");
+                                    },
+                                ))
                             })
                             .when(current, |row_el| {
                                 row_el.child(link_btn(
@@ -1054,8 +1088,7 @@ impl SpaceCleanerApp {
                                 ))
                             }),
                     )
-                },
-            );
+                });
         }
         let local_only = r.local_only;
         pane.when(current, |el| {
