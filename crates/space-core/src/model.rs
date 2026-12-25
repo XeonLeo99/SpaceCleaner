@@ -127,6 +127,7 @@ impl Node {
     }
 }
 
+#[derive(Clone)]
 pub struct Values {
     pub size: Vec<u64>,
     // There cannot be more files than addressable arena nodes.
