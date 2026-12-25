@@ -50,7 +50,7 @@ pub fn stream_answer(
         usage.input_tokens = ((system.len() + prompt.len()) as u64).div_ceil(3);
         usage.output_tokens = (text.len() as u64).div_ceil(3);
     }
-    if system == CHAT_PROMPT {
+    if !system.contains("\"suggestions\"") {
         return Ok(AiAnalysisResult {
             summary_markdown: text,
             suggestions: vec![],

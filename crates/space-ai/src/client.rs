@@ -92,6 +92,8 @@ pub fn effective_audit_prompt(cfg: &crate::store::PromptConfig) -> String {
     }
 }
 
+const GROUNDING_RULE: &str = "回答必须紧扣请求 JSON 中提供的用户本机真实扫描数据（包括 path 路径或脱敏别名、占用字节 B、本机匹配与候选类别/影响说明）；引用路径时请原样写出请求里的 path 字段值（如 P001/... 或真实路径，客户端会自动还原展示），严禁脱离本机数据泛泛科普或编造如 C:\\Users\\你的用户名 之类未在请求中出现的示例路径；若本机检索未命中对应目录请如实说明。";
+
 pub fn chat_prompt_with(cfg: &crate::store::PromptConfig) -> String {
     let custom = cfg.system_custom.trim();
     let mut base = if custom.is_empty() {
@@ -104,6 +106,8 @@ pub fn chat_prompt_with(cfg: &crate::store::PromptConfig) -> String {
             default_system_role(cfg.profile)
         )
     };
+    base.push('\n');
+    base.push_str(GROUNDING_RULE);
     let extra = cfg.extra_context.trim();
     if !extra.is_empty() {
         base.push_str("\n用户长期偏好与忌讳：");

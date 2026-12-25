@@ -486,6 +486,7 @@ impl SpaceCleanerApp {
         let tx = self.async_tx.clone();
         let seq = self.analysis_id;
         let prefs = self.persisted.prefs.clone();
+        let local_items = self.cleanup_items.clone();
         let inventory = self.insights.inventory.clone();
         let growth = Focus::from(&report) == Focus::Growth && selection.is_empty();
         let days = report.period_days.unwrap_or(self.trends.days);
@@ -551,7 +552,16 @@ impl SpaceCleanerApp {
                 }
                 report.evidence = Some(evidence);
             }
-            let prompt = prepare(&tree, &vals, id, &report, changes, &prefs, &selection);
+            let prompt = prepare(
+                &tree,
+                &vals,
+                id,
+                &report,
+                changes,
+                &prefs,
+                &selection,
+                &local_items,
+            );
             if !cancel.stopped() {
                 let _ = tx.send(AsyncAiMsg::Analysis(Box::new(Event::Ready(
                     seq,

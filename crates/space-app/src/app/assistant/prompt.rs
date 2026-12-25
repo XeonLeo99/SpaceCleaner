@@ -80,14 +80,22 @@ pub(super) fn prepare(
     changes: Vec<FolderChange>,
     prefs: &space_ai::store::Preferences,
     selection: &[u32],
+    local_items: &[SelectableCleanupItem],
 ) -> Prompt {
     let mut blocked = prefs.protected.clone();
     let focus = Focus::from(report);
     blocked.extend(prefs.ignored.clone());
+    let tokens = if selection.is_empty() && report.goal == 0 {
+        focus::query_tokens(&report.question)
+    } else {
+        Vec::new()
+    };
     let mut paths = BTreeMap::new();
     let mut seen = HashSet::new();
     let mut remaining = if !selection.is_empty() {
         5200usize
+    } else if report.chat && !tokens.is_empty() {
+        2200
     } else if report.chat {
         1100
     } else {
@@ -114,13 +122,20 @@ pub(super) fn prepare(
         let candidate = report
             .evidence
             .as_ref()
-            .and_then(|e| e.candidates.iter().find(|c| Path::new(&c.path) == path));
+            .and_then(|e| e.candidates.iter().find(|c| Path::new(&c.path) == path))
+            .or_else(|| local_items.iter().find(|c| Path::new(&c.path) == path));
         if let Some(c) = candidate {
             let manual = c.manual_file()
                 || tree.nodes[c.node as usize].is_dir()
                     && matches!(kind, "目标" | "选中")
                     && c.action != CleanupActionKind::PurgeBuildCache;
-            row["类型"] = json!(if manual { "逐项复核" } else { "候选" });
+            row["类型"] = json!(if kind == "本机匹配" {
+                "本机匹配"
+            } else if manual {
+                "逐项复核"
+            } else {
+                "候选"
+            });
             row["风险"] = json!(c.tier);
             row["类别"] = json!(if c.software == "Cargo" {
                 c.title.rsplit(" · ").next().unwrap_or(&c.title)
@@ -128,19 +143,23 @@ pub(super) fn prepare(
                 &c.title
             });
             row["影响"] = json!(c.side_effect);
-            row["动作码"] = json!(if manual {
-                "manual"
-            } else {
-                match c.action {
-                    CleanupActionKind::RecycleBin | CleanupActionKind::RecycleContents => "recycle",
-                    CleanupActionKind::BackupAndClean => "backup_clean",
-                    CleanupActionKind::MoveAndJunction => "move_junction",
-                    CleanupActionKind::PurgeBuildCache => "clear_build_cache",
-                    CleanupActionKind::Official(OfficialCmd::PipCachePurge) => "pip_purge",
-                    CleanupActionKind::Official(OfficialCmd::NpmCacheClean) => "npm_clean",
-                    _ => "manual",
-                }
-            });
+            if kind != "本机匹配" {
+                row["动作码"] = json!(if manual {
+                    "manual"
+                } else {
+                    match c.action {
+                        CleanupActionKind::RecycleBin | CleanupActionKind::RecycleContents => {
+                            "recycle"
+                        }
+                        CleanupActionKind::BackupAndClean => "backup_clean",
+                        CleanupActionKind::MoveAndJunction => "move_junction",
+                        CleanupActionKind::PurgeBuildCache => "clear_build_cache",
+                        CleanupActionKind::Official(OfficialCmd::PipCachePurge) => "pip_purge",
+                        CleanupActionKind::Official(OfficialCmd::NpmCacheClean) => "npm_clean",
+                        _ => "manual",
+                    }
+                });
+            }
         } else if let Some(entry) = space_ai::knowledge::identify(&path) {
             row["类别"] = json!(format!("{}·{}", entry.software, entry.category));
             if matches!(kind, "目标" | "选中" | "候选") {
@@ -198,6 +217,120 @@ pub(super) fn prepare(
             .take(6)
         {
             add(path, change.now_bytes, "目录", Some(change.delta_bytes));
+        }
+    }
+    let mut keyword_hits = 0usize;
+    if !tokens.is_empty() && report.policy.is_none() {
+        let scope_path = tree.path_of(id);
+        let mut matched_candidates: Vec<(usize, u64, PathBuf)> = local_items
+            .iter()
+            .filter_map(|c| {
+                let p = Path::new(&c.path);
+                if !p.starts_with(&scope_path)
+                    || check_hard_redline(p).is_some()
+                    || overlaps(p, &blocked)
+                {
+                    return None;
+                }
+                let hay = format!(
+                    "{} {} {} {}",
+                    c.path.to_lowercase(),
+                    c.title.to_lowercase(),
+                    c.software.to_lowercase(),
+                    c.side_effect.to_lowercase()
+                );
+                let score = tokens.iter().filter(|t| hay.contains(t.as_str())).count();
+                (score > 0).then(|| (score, c.bytes, p.to_path_buf()))
+            })
+            .collect();
+        if matched_candidates.is_empty() {
+            let mut fallback = Vec::new();
+            for dev_id in space_ai::dev_cache::find(tree, vals, id) {
+                if let Some(c) = crate::app::cleanup::candidate(tree, vals, dev_id, false) {
+                    fallback.push(c);
+                }
+            }
+            let quick = space_ai::rules::quick_scan_subtree(tree, vals, id, 1 << 20);
+            for item in quick
+                .tier0
+                .into_iter()
+                .chain(quick.tier1)
+                .chain(quick.tier2)
+            {
+                if let Some(c) = crate::app::cleanup::candidate(tree, vals, item.node, false) {
+                    fallback.push(c);
+                }
+            }
+            matched_candidates = fallback
+                .into_iter()
+                .filter_map(|c| {
+                    let p = Path::new(&c.path);
+                    if !p.starts_with(&scope_path)
+                        || check_hard_redline(p).is_some()
+                        || overlaps(p, &blocked)
+                    {
+                        return None;
+                    }
+                    let hay = format!(
+                        "{} {} {} {}",
+                        c.path.to_lowercase(),
+                        c.title.to_lowercase(),
+                        c.software.to_lowercase(),
+                        c.side_effect.to_lowercase()
+                    );
+                    let score = tokens.iter().filter(|t| hay.contains(t.as_str())).count();
+                    (score > 0).then(|| (score, c.bytes, p.to_path_buf()))
+                })
+                .collect();
+        }
+        matched_candidates.sort_by_key(|(s, b, _)| (std::cmp::Reverse(*s), std::cmp::Reverse(*b)));
+        for (_, bytes, path) in matched_candidates.into_iter().take(5) {
+            keyword_hits += 1;
+            add(path, bytes, "本机匹配", None);
+        }
+
+        let mut tree_matches: Vec<(usize, u64, PathBuf)> = Vec::new();
+        for &nid in tree.subtree(id) {
+            if nid == id || vals.size[nid as usize] == 0 {
+                continue;
+            }
+            let node = &tree.nodes[nid as usize];
+            if node.is_pseudo() {
+                continue;
+            }
+            let lname = node.lname();
+            let mut score = 0usize;
+            for t in &tokens {
+                if lname == t.as_str() {
+                    score += 100;
+                } else if lname.contains(t.as_str()) {
+                    score += 20;
+                }
+            }
+            if score == 0 {
+                continue;
+            }
+            let p = tree.path_of(nid);
+            if check_hard_redline(&p).is_some() || overlaps(&p, &blocked) {
+                continue;
+            }
+            tree_matches.push((score, vals.size[nid as usize], p));
+        }
+        tree_matches.sort_by_key(|(s, b, _)| (std::cmp::Reverse(*s), std::cmp::Reverse(*b)));
+        let mut chosen_dirs: Vec<PathBuf> = Vec::new();
+        for (_, bytes, path) in tree_matches {
+            if chosen_dirs
+                .iter()
+                .any(|other| path.starts_with(other) || other.starts_with(&path))
+            {
+                continue;
+            }
+            chosen_dirs.push(path.clone());
+            keyword_hits += 1;
+            add(path, bytes, "本机匹配", None);
+            if chosen_dirs.len() >= 4 {
+                break;
+            }
         }
     }
     if let Some(e) = &report.evidence {
@@ -283,6 +416,12 @@ pub(super) fn prepare(
         }
     }
     let mut data = json!({"项目":rows});
+    if !tokens.is_empty() && keyword_hits == 0 && report.policy.is_none() {
+        data["本机关键词检索"] = json!(format!(
+            "在当前扫描范围内未发现名称匹配 {} 的目录或缓存项",
+            tokens.join(" / ")
+        ));
+    }
     if let Some(e) = &report.evidence {
         for (rebuildable, label) in [(true, "可直接重建"), (false, "另选，需重新下载")]
         {
@@ -457,7 +596,7 @@ mod tests {
             ..Default::default()
         };
         let prefs = Default::default();
-        let chat = prepare(&tree, &vals, tree.root, &report, vec![], &prefs, &[]);
+        let chat = prepare(&tree, &vals, tree.root, &report, vec![], &prefs, &[], &[]);
         assert!(!chat.system.contains("suggestions"));
         assert!(chat.content.ends_with(&report.question));
         assert!(chat.content.contains("问题4") && !chat.content.contains("问题2"));
@@ -475,7 +614,7 @@ mod tests {
             &[],
             None,
         )));
-        let diagnostic = prepare(&tree, &vals, tree.root, &report, vec![], &prefs, &[]);
+        let diagnostic = prepare(&tree, &vals, tree.root, &report, vec![], &prefs, &[], &[]);
         assert!(diagnostic.system.contains("suggestions"));
         assert!(diagnostic.content.len() < 3800);
         assert!(diagnostic.paths.values().any(|p| p.ends_with("CrashDumps")));
@@ -486,10 +625,89 @@ mod tests {
         report.evidence = None;
         report.goal = 10 << 30;
         report.question = "解释清理方案".into();
-        let plan = prepare(&tree, &vals, tree.root, &report, vec![], &prefs, &[1]);
+        let plan = prepare(&tree, &vals, tree.root, &report, vec![], &prefs, &[1], &[]);
         assert_eq!(plan.paths.len(), 1);
         assert!(!plan.content.contains("CrashDumps"));
         assert!(!plan.system.contains("suggestions"));
+    }
+
+    #[test]
+    fn free_form_question_includes_matching_nested_directories_and_candidates() {
+        use space_core::{model::NodeKind, scan::RawNode};
+        let file = |name: &str, bytes: u64| RawNode {
+            name: name.into(),
+            kind: NodeKind::File,
+            alloc: bytes,
+            apparent: bytes,
+            mtime: 0,
+            ctime: 0,
+            atime: 0,
+            flags: 0,
+            children: vec![],
+        };
+        let dir = |name: &str, children: Vec<RawNode>| RawNode {
+            name: name.into(),
+            kind: NodeKind::Dir,
+            alloc: 0,
+            apparent: 0,
+            mtime: 0,
+            ctime: 0,
+            atime: 0,
+            flags: 0,
+            children,
+        };
+        let root = dir(
+            "D",
+            vec![
+                dir("Games", vec![file("big.pak", 2 << 30)]),
+                dir(
+                    "cash",
+                    vec![dir(
+                        ".actua-tools",
+                        vec![dir(
+                            "gradle",
+                            vec![dir(
+                                "caches",
+                                vec![dir(
+                                    "modules-2",
+                                    vec![dir("files-2.1", vec![file("dep.jar", 700 << 20)])],
+                                )],
+                            )],
+                        )],
+                    )],
+                ),
+            ],
+        );
+        let tree = Tree::from_scan(root, PathBuf::from(r"D:\"));
+        let vals = tree.compute_values(SizeMode::OnDisk, &Filter::default(), false, false);
+        let report = Report {
+            chat: true,
+            question: "gradle是啥".into(),
+            ..Default::default()
+        };
+        let prompt = prepare(
+            &tree,
+            &vals,
+            tree.root,
+            &report,
+            vec![],
+            &Default::default(),
+            &[],
+            &[],
+        );
+        assert!(
+            prompt
+                .paths
+                .values()
+                .any(|p| p.eq_ignore_ascii_case(r"D:\cash\.actua-tools\gradle")
+                    || p.eq_ignore_ascii_case(
+                        r"D:\cash\.actua-tools\gradle\caches\modules-2\files-2.1"
+                    )),
+            "expected gradle paths in prompt.paths: {:?}",
+            prompt.paths
+        );
+        assert!(prompt.system.contains("真实扫描数据"));
+        assert!(!prompt.system.contains("\"suggestions\""));
     }
     #[test]
     fn private_prompt_resolves_only_sent_paths() {

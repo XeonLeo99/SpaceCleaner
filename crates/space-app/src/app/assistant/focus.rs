@@ -44,6 +44,11 @@ pub(super) fn needs_diagnosis(question: &str) -> bool {
         "可清理",
         "清理缓存",
         "可以回收",
+        "怎么处理",
+        "能不能移",
+        "能移动",
+        "软链接",
+        "迁到",
     ]
     .iter()
     .any(|term| question.contains(term))
@@ -163,6 +168,106 @@ pub(super) fn select_growth(
     rows
 }
 
+/// Extract meaningful path, tool, or folder keywords from a user's question
+/// so follow-ups and free-form Q&A match actual scanned items instead of guessing.
+pub(super) fn query_tokens(question: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut push = |tok: String| {
+        if !tokens.contains(&tok) {
+            tokens.push(tok);
+        }
+    };
+
+    // 1. ASCII identifiers (tool names, folder names, extensions, versions)
+    let mut cur = String::new();
+    for ch in question.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+            cur.push(ch.to_ascii_lowercase());
+        } else if !cur.is_empty() {
+            let trimmed = cur.trim_matches(|c| c == '.' || c == '-').to_owned();
+            if trimmed.len() >= 2 && !matches!(trimmed.as_str(), "mb" | "gb" | "kb" | "tb" | "ok") {
+                push(trimmed);
+            }
+            cur.clear();
+        }
+    }
+    if !cur.is_empty() {
+        let trimmed = cur.trim_matches(|c| c == '.' || c == '-').to_owned();
+        if trimmed.len() >= 2 && !matches!(trimmed.as_str(), "mb" | "gb" | "kb" | "tb" | "ok") {
+            push(trimmed);
+        }
+    }
+
+    // 2. Non-ASCII phrases stripped of conversational Chinese fillers
+    let mut cleaned = String::with_capacity(question.len());
+    for ch in question.chars() {
+        if ch.is_ascii()
+            || matches!(
+                ch,
+                '？' | '。'
+                    | '，'
+                    | '、'
+                    | '：'
+                    | '；'
+                    | '！'
+                    | '（'
+                    | '）'
+                    | '【'
+                    | '】'
+                    | '“'
+                    | '”'
+            )
+        {
+            cleaned.push(' ');
+        } else {
+            cleaned.push(ch);
+        }
+    }
+    for phrase in [
+        "是什么",
+        "为什么",
+        "能不能",
+        "文件夹",
+        "是啥",
+        "怎么",
+        "哪些",
+        "可以",
+        "应该",
+        "这些",
+        "那个",
+        "这个",
+        "一下",
+        "帮我",
+        "看看",
+        "请问",
+        "关于",
+        "里面",
+        "占用",
+        "清理",
+        "删除",
+        "目录",
+        "文件",
+        "磁盘",
+        "东西",
+        "能删",
+        "可删",
+        "啥",
+        "呢",
+        "吗",
+        "啊",
+        "的",
+        "了",
+    ] {
+        cleaned = cleaned.replace(phrase, " ");
+    }
+    for part in cleaned.split_whitespace() {
+        if part.chars().count() >= 2 {
+            push(part.to_owned());
+        }
+    }
+    tokens
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,6 +296,12 @@ mod tests {
         assert!(needs_diagnosis("为什么这个目录增长这么多？"));
         assert!(needs_diagnosis("这几个哪些能删？"));
         assert!(!needs_diagnosis("备份在哪里？"));
+        assert_eq!(query_tokens("gradle是啥"), ["gradle"]);
+        assert_eq!(
+            query_tokens(r"D:\cash\.actua-tools\gradle是什么"),
+            ["cash", "actua-tools", "gradle"]
+        );
+        assert!(query_tokens("微信占用为什么这么大").contains(&"微信".to_owned()));
     }
     #[test]
     fn growth_does_not_double_count_or_mix_scopes() {
