@@ -139,41 +139,68 @@ impl SpaceCleanerApp {
                 |el| {
                     el.child(
                         row()
+                            .flex_nowrap()
                             .justify_between()
                             .bg(t.toolbar_bg)
-                            .p(px(10.))
-                            .child(note(
-                                format!("已选 {count} 项 · 约 {}", format_bytes(total)),
-                                t,
-                            ))
-                            .when(
-                                count > 0
-                                    && !locked
-                                    && !(self.cleanup_page == CleanupPage::Pending
-                                        && self.scans.restored),
-                                |el| {
-                                    el.child(primary(
-                                        btn(
-                                            "review",
-                                            if self.cleanup_page == CleanupPage::Pending {
-                                                "检查并清理"
-                                            } else {
-                                                "查看全部已选 →"
-                                            },
-                                            t,
-                                            cx,
-                                            |a, _| {
-                                                if a.cleanup_page == CleanupPage::Pending {
-                                                    a.review(None)
-                                                } else {
-                                                    a.center(CleanupPage::Pending)
-                                                }
-                                            },
-                                        ),
+                            .border_t_1()
+                            .border_color(t.border)
+                            .px(px(14.))
+                            .py(px(9.))
+                            .child(if count == 0 {
+                                row().child(note(
+                                    "勾选清理项或点击「一键去重」，即可在此确认清理",
+                                    t,
+                                ))
+                            } else {
+                                row()
+                                    .gap(px(6.))
+                                    .child(heading(
+                                        format!("已选 {count} 项 · 约 {}", format_bytes(total)),
                                         t,
                                     ))
-                                },
-                            ),
+                                    .when(!locked, |r| {
+                                        r.child(ghost(
+                                            "footer-clear-pick",
+                                            "清空",
+                                            t,
+                                            cx,
+                                            |a, _| a.clear_pending_selection(),
+                                        ))
+                                    })
+                                    .when(self.cleanup_page == CleanupPage::Suggestions, |r| {
+                                        r.child(link_btn(
+                                            "footer-manage-pending",
+                                            "仅看已选 →",
+                                            t,
+                                            cx,
+                                            |a, _| a.center(CleanupPage::Pending),
+                                        ))
+                                    })
+                            })
+                            .when(count > 0 && !locked, |el| {
+                                el.child(if self.scans.restored {
+                                    primary(
+                                        btn("review", "刷新后确认清理", t, cx, |a, _| {
+                                            a.rescan()
+                                        }),
+                                        t,
+                                    )
+                                } else {
+                                    primary(
+                                        btn(
+                                            "review",
+                                            format!(
+                                                "立即清理 ({count} 项 · {})…",
+                                                format_bytes(total)
+                                            ),
+                                            t,
+                                            cx,
+                                            |a, _| a.review(None),
+                                        ),
+                                        t,
+                                    )
+                                })
+                            }),
                     )
                 },
             )

@@ -400,14 +400,7 @@ impl SpaceCleanerApp {
             return Some(("🔗 AI 建议迁移软链接", true));
         }
         if self.ai_matches.iter().any(|p| p == &item.path) {
-            return Some(("✦ AI 推荐安全清理", true));
-        }
-        if self.assistant.local_review.iter().any(|&i| {
-            self.cleanup_items
-                .get(i)
-                .is_some_and(|c| c.node == item.node)
-        }) {
-            return Some(("✦ AI 已纳入复核", false));
+            return Some(("✦ AI 推荐", true));
         }
         None
     }

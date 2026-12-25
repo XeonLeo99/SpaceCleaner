@@ -64,13 +64,13 @@ impl SpaceCleanerApp {
                                     (
                                         t.accent_soft,
                                         t.accent,
-                                        format!("📌 最新 · 共 {} 份", dup.count),
+                                        format!("📌 最新 · 共{}份", dup.count),
                                     )
                                 } else {
                                     (
                                         t.warning_soft,
                                         t.warning,
-                                        format!("♻ 疑似重复（{} 份之一）", dup.count),
+                                        format!("♻ 重复 · {}份之一", dup.count),
                                     )
                                 };
                                 r.child(
@@ -116,37 +116,22 @@ impl SpaceCleanerApp {
             .child(note(
                 match (dup_info, modified_hint.as_deref()) {
                     (Some(dup), age) if dup.is_newest => format!(
-                        "{}{}同组共 {} 份 · 当前最新（其余可省 {}）",
+                        "{}{}当前最新建议保留（同组其余可省 {}）",
                         age.unwrap_or(""),
                         if age.is_some() { " · " } else { "" },
-                        dup.count,
                         format_bytes(dup.extra_bytes)
                     ),
-                    (Some(dup), age) => format!(
-                        "{}{}同组共 {} 份（保留最新可省 {}）· {}",
-                        age.unwrap_or(""),
-                        if age.is_some() { " · " } else { "" },
-                        dup.count,
-                        format_bytes(dup.extra_bytes),
-                        item.side_effect
-                    ),
+                    (Some(_), Some(age)) => format!("{age} · {}", item.side_effect),
                     (None, Some(age)) => format!("{age} · {}", item.side_effect),
-                    (None, None) => item.side_effect.clone(),
+                    (_, None) => item.side_effect.clone(),
                 },
                 t,
-            ))
-            .child(
-                note(
-                    format!("{} · {}", item.source, action_label(item.action)),
-                    t,
-                )
-                .text_color(t.accent),
-            );
+            ));
         if self.ai_manual.contains(&item.node) {
             item_row = item_row
-                .child(note("模型与本地规则有分歧，已关闭快捷清理。", t).text_color(t.warning));
+                .child(note("模型与本地规则有分歧，请人工核对后再操作。", t).text_color(t.warning));
         }
-        let mut buttons = row().gap(px(4.)).child(ghost(
+        let mut left_actions = row().gap(px(2.)).child(ghost(
             format!("clean-open-{idx}"),
             "定位",
             t,
@@ -155,9 +140,10 @@ impl SpaceCleanerApp {
                 let _ = open_in_explorer(&path);
             },
         ));
+        let mut right_actions = row().gap(px(4.));
         if !locked {
             let p = PathBuf::from(&item.path);
-            buttons = buttons.child(ghost(
+            left_actions = left_actions.child(ghost(
                 format!("ignore-{idx}"),
                 "忽略",
                 t,
@@ -165,38 +151,72 @@ impl SpaceCleanerApp {
                 move |a, _| a.exclude_path(p.clone(), false),
             ));
             if !pending && self.ai_only {
-                buttons = buttons.child(ghost(
+                left_actions = left_actions.child(ghost(
                     format!("keep-review-{idx}"),
-                    "本次保留",
+                    "保留",
                     t,
                     cx,
                     move |a, _| a.dismiss_finding(idx),
                 ));
             }
             if !pending {
-                buttons = buttons.child(self.direct_button(idx, t, cx));
                 if !self.scans.restored
                     && item.action != CleanupActionKind::MoveAndJunction
                     && self.can_junction_relocate(item.node)
                 {
                     let j_node = item.node;
-                    let j_btn = btn(
+                    let j_btn = ghost(
                         format!("junction-item-{idx}"),
-                        "🔗 迁至他盘+软链接…",
+                        "🔗 迁至他盘",
                         t,
                         cx,
                         move |a, _| a.review_junction_node(j_node),
                     )
-                    .text_color(t.accent);
-                    buttons = buttons.child(if suggest_junction {
-                        primary(j_btn, t)
+                    .text_color(t.accent)
+                    .tooltip(tooltip(
+                        "跨盘迁移并建软链接（彻底释放当前盘且防回写）".into(),
+                        t,
+                    ));
+                    left_actions = left_actions.child(if suggest_junction {
+                        j_btn.bg(t.accent_soft)
                     } else {
                         j_btn
                     });
                 }
+                let refresh = self.scans.restored;
+                let direct_title = if refresh {
+                    "刷新后处理"
+                } else {
+                    match item.action {
+                        CleanupActionKind::PurgeBuildCache => "单独清除…",
+                        CleanupActionKind::BackupAndClean => "转存他盘…",
+                        CleanupActionKind::MoveAndJunction => "迁移软链接…",
+                        CleanupActionKind::Official(_) => "执行清理…",
+                        CleanupActionKind::RecycleBin | CleanupActionKind::RecycleContents => {
+                            "移入回收站…"
+                        }
+                    }
+                };
+                right_actions = right_actions.child(
+                    btn(
+                        format!("clean-now-{idx}"),
+                        direct_title,
+                        t,
+                        cx,
+                        move |a, _| {
+                            a.context_menu = None;
+                            if refresh {
+                                a.rescan()
+                            } else {
+                                a.review_by_index(idx)
+                            }
+                        },
+                    )
+                    .tooltip(tooltip(action_label(item.action).into(), t)),
+                );
             }
             if pending || !self.ai_only {
-                buttons = buttons.child(Self::pending_button(
+                right_actions = right_actions.child(Self::pending_button(
                     format!("select-{idx}"),
                     item.selected,
                     t,
@@ -205,7 +225,13 @@ impl SpaceCleanerApp {
                 ));
             }
         }
-        item_row.child(buttons)
+        item_row.child(
+            row()
+                .flex_nowrap()
+                .justify_between()
+                .child(left_actions)
+                .child(right_actions),
+        )
     }
 
     pub(super) fn render_suggestions_and_pending(
@@ -214,7 +240,7 @@ impl SpaceCleanerApp {
         pending: bool,
         locked: bool,
         count: usize,
-        total: u64,
+        _total: u64,
         t: AppleTheme,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
@@ -322,32 +348,11 @@ impl SpaceCleanerApp {
                     |a, _| a.restore_finding(),
                 ));
             }
-            let summary = if self.dup_only {
-                format!(
-                    "♻ 疑似重复缓存与文件副本 · {} 组 · 保留最新可省 {}",
-                    dup_clusters,
-                    format_bytes(dup_extra_bytes)
-                )
-            } else if self.ai_only {
-                format!(
-                    "✦ AI 推荐与复核筛选 · 快捷安全 {} 项 · 人工复核 {} 项",
-                    self.ai_matches.len(),
-                    self.assistant.local_review.len()
-                )
-            } else if dup_clusters > 0 {
-                format!(
-                    "候选 {} 项 · 含 {dup_clusters} 组疑似重复（可省 {}）· 受保护 {} 处",
-                    self.cleanup_items.len(),
-                    format_bytes(dup_extra_bytes),
-                    self.protected_count
-                )
-            } else {
-                format!(
-                    "候选 {} 项 · 受保护 {} 处",
-                    self.cleanup_items.len(),
-                    self.protected_count
-                )
-            };
+            let summary = format!(
+                "候选 {} 项 · 受保护 {} 处",
+                self.cleanup_items.len(),
+                self.protected_count
+            );
             if !self.cleanup_items.is_empty() {
                 let safe_items: Vec<_> = self
                     .cleanup_items
@@ -363,191 +368,80 @@ impl SpaceCleanerApp {
                             && self.ai_matches.iter().any(|p| p == &i.path)
                     })
                     .count();
-                let ai_junction_count = self
-                    .assistant
-                    .current
-                    .as_ref()
-                    .filter(|r| !r.local_only)
-                    .map_or(0, |r| {
-                        r.hits
-                            .iter()
-                            .filter(|h| h.action == "move_junction")
-                            .count()
-                    });
                 let has_ai_report = self
                     .assistant
                     .current
                     .as_ref()
                     .is_some_and(|r| !r.local_only && !r.answer.trim().is_empty());
 
+                let status_label = if safe_bytes > 0 {
+                    format!(
+                        "低风险可安全清 {} 项 · {}",
+                        safe_items.len(),
+                        format_bytes(safe_bytes)
+                    )
+                } else if dup_clusters > 0 {
+                    format!(
+                        "含 {} 组重复可省 {}",
+                        dup_clusters,
+                        format_bytes(dup_extra_bytes)
+                    )
+                } else {
+                    format!("{} 项需人工核对", self.cleanup_items.len())
+                };
+
                 let mut hero = card(t)
+                    .gap(px(8.))
+                    .p(px(12.))
                     .shadow(pill_shadow(t))
                     .border_color(t.border_strong)
                     .child(
                         row()
                             .justify_between()
-                            .child(heading("智能一键体检 · AI 安全清理", t))
                             .child(
-                                label(
-                                    if safe_bytes > 0 {
-                                        format!(
-                                            "可安全勾选 {} 项 · {}",
-                                            safe_items.len(),
-                                            format_bytes(safe_bytes)
-                                        )
-                                    } else {
-                                        format!("共 {} 项待核对", self.cleanup_items.len())
-                                    },
-                                    t,
-                                )
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(if safe_bytes > 0 {
-                                    t.success
-                                } else {
-                                    t.text_secondary
-                                }),
-                            ),
-                    )
-                    .child(note(
-                        "传统电脑管家分类一键勾选 + AI 深度研判与跨盘软链接建议：系统红线永不误删，执行前统一弹窗二次确认。",
-                        t,
-                    ));
-
-                if has_ai_report || ai_safe_count > 0 || ai_junction_count > 0 {
-                    let mut ai_status = vec![];
-                    if ai_safe_count > 0 {
-                        ai_status.push(format!("安全推荐 {ai_safe_count} 项"));
-                    }
-                    if ai_junction_count > 0 {
-                        ai_status.push(format!("软链接迁移建议 {ai_junction_count} 项"));
-                    }
-                    if !self.assistant.local_review.is_empty() {
-                        ai_status.push(format!("待复核 {} 项", self.assistant.local_review.len()));
-                    }
-                    let summary_line = if ai_status.is_empty() {
-                        "✦ AI 深度体检结论已更新至右侧解读面板与下方条目标注".into()
-                    } else {
-                        format!("✦ AI 深度体检结论已更新：{}", ai_status.join(" · "))
-                    };
-                    let mut ai_bar = row()
-                        .justify_between()
-                        .p(px(8.))
-                        .rounded(px(8.))
-                        .bg(t.accent_soft)
-                        .child(note(summary_line, t).text_color(t.accent))
-                        .child(
-                            row()
-                                .gap(px(4.))
-                                .when(!locked && ai_safe_count > 0, |r| {
-                                    r.child(
-                                        btn(
-                                            "adopt-ai-recs",
-                                            "一键采纳 AI 推荐",
-                                            t,
-                                            cx,
-                                            |a, _| a.adopt_ai_recommendations(),
-                                        )
-                                        .text_color(t.accent),
-                                    )
-                                })
-                                .child(link_btn(
-                                    "smart-view-ai",
-                                    "展开右侧 AI 解读 →",
-                                    t,
-                                    cx,
-                                    |a, _| {
-                                        a.show_inspector = true;
-                                        a.insights.dialogue.open = false;
-                                        if a.analysis_target.is_some()
-                                            && a.assistant.current.is_some()
-                                        {
-                                            a.assistant.history_open = false;
-                                            a.show_result = true;
-                                            a.assistant.expanded = true;
-                                        } else if !a.assistant.history.is_empty() {
-                                            a.open_report(0);
-                                        } else {
-                                            a.assistant.history_open = false;
-                                            a.ai_smart_clean();
-                                        }
-                                    },
-                                )),
-                        );
-                    if self.ai_progress.is_some() {
-                        ai_bar = ai_bar.child(label("AI 分析更新中…", t).text_color(t.accent));
-                    }
-                    hero = hero.child(ai_bar);
-                }
-                if dup_clusters > 0 && !locked {
-                    let dup_bar = row()
-                        .justify_between()
-                        .p(px(8.))
-                        .rounded(px(8.))
-                        .bg(t.warning_soft)
-                        .child(
-                            note(
-                                format!(
-                                    "♻ 自动识别 {dup_clusters} 组疑似重复缓存/副本 · 保留每组最新可省 {}",
-                                    format_bytes(dup_extra_bytes)
-                                ),
-                                t,
+                                row()
+                                    .gap(px(8.))
+                                    .child(heading("智能清理", t))
+                                    .child(note("系统红线永不误删 · 执行前弹窗核对", t)),
                             )
-                            .text_color(t.warning),
-                        )
-                        .child(
-                            row()
-                                .gap(px(4.))
-                                .child(
-                                    btn(
-                                        "pick-dup-extras",
-                                        "一键勾选旧重复副本",
-                                        t,
-                                        cx,
-                                        |a, _| a.select_duplicate_extras(None),
-                                    )
-                                    .text_color(t.warning),
-                                )
-                                .child(ghost(
-                                    "filter-dup-banner",
-                                    if self.dup_only {
-                                        "返回全部分类"
+                            .child(
+                                label(status_label, t)
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(if safe_bytes > 0 {
+                                        t.success
+                                    } else if dup_clusters > 0 {
+                                        t.warning
                                     } else {
-                                        "只看重复项 →"
-                                    },
-                                    t,
-                                    cx,
-                                    |a, _| {
-                                        a.dup_only = !a.dup_only;
-                                        a.ai_only = false;
-                                        a.low_only = false;
-                                    },
-                                )),
-                        );
-                    hero = hero.child(dup_bar);
-                }
-                if !locked {
-                    let mut actions = row().gap(px(6.));
-                    if count > 0 && !self.scans.restored {
-                        actions = actions.child(primary(
-                            btn(
-                                "smart-clean-now",
-                                format!("立即一键清理 ({count} 项 · {})…", format_bytes(total)),
-                                t,
-                                cx,
-                                |a, _| a.review(None),
+                                        t.text_secondary
+                                    }),
                             ),
+                    );
+
+                if !locked {
+                    let mut actions = row().justify_between().w_full();
+                    let mut left = row().gap(px(6.));
+                    if !safe_items.is_empty() {
+                        left = left.child(btn(
+                            "smart-pick-safe",
+                            format!("勾选低风险 ({})", safe_items.len()),
                             t,
+                            cx,
+                            |a, _| a.select_safe_preset(),
                         ));
                     }
-                    if !safe_items.is_empty() {
-                        actions = actions.child(
-                            btn("smart-pick-safe", "一键勾选低风险", t, cx, |a, _| {
-                                a.select_safe_preset()
-                            })
-                            .when(count == 0, |b| primary(b, t)),
+                    if dup_clusters > 0 {
+                        left = left.child(
+                            btn(
+                                "pick-dup-extras",
+                                format!("一键去重 · 省 {}", format_bytes(dup_extra_bytes)),
+                                t,
+                                cx,
+                                |a, _| a.select_duplicate_extras(None),
+                            )
+                            .text_color(t.warning),
                         );
                     }
-                    actions = actions.child(
+                    left = left.child(
                         btn(
                             "smart-ai-audit",
                             if self.ai_progress.is_some() {
@@ -561,13 +455,39 @@ impl SpaceCleanerApp {
                         )
                         .text_color(t.accent),
                     );
-                    if count > 0 {
-                        actions = actions.child(ghost(
-                            "smart-clear-pick",
-                            "清空已选",
+                    if ai_safe_count > 0 {
+                        left = left.child(
+                            btn(
+                                "adopt-ai-recs",
+                                format!("采纳 AI 推荐 ({ai_safe_count})"),
+                                t,
+                                cx,
+                                |a, _| a.adopt_ai_recommendations(),
+                            )
+                            .text_color(t.accent),
+                        );
+                    }
+                    actions = actions.child(left);
+                    if has_ai_report {
+                        actions = actions.child(link_btn(
+                            "smart-view-ai",
+                            "AI 解读 →",
                             t,
                             cx,
-                            |a, _| a.clear_pending_selection(),
+                            |a, _| {
+                                a.show_inspector = true;
+                                a.insights.dialogue.open = false;
+                                if a.analysis_target.is_some() && a.assistant.current.is_some() {
+                                    a.assistant.history_open = false;
+                                    a.show_result = true;
+                                    a.assistant.expanded = true;
+                                } else if !a.assistant.history.is_empty() {
+                                    a.open_report(0);
+                                } else {
+                                    a.assistant.history_open = false;
+                                    a.ai_smart_clean();
+                                }
+                            },
                         ));
                     }
                     hero = hero.child(actions);
@@ -579,104 +499,75 @@ impl SpaceCleanerApp {
                     .into_iter()
                     .filter(|&g| self.group_stats(g).0 > 0)
                     .all(|g| self.open_clean_groups.contains(&g));
+            let mut seg = seg_track(t);
+            seg = seg.child(seg_item(
+                "filter-all",
+                "全部",
+                !self.dup_only && !self.ai_only && !self.low_only,
+                t,
+                cx,
+                |a, _| {
+                    a.dup_only = false;
+                    a.ai_only = false;
+                    a.low_only = false;
+                },
+            ));
+            if dup_clusters > 0 {
+                seg = seg.child(seg_item(
+                    "dup-only-filter",
+                    format!("重复 ({dup_clusters})"),
+                    self.dup_only,
+                    t,
+                    cx,
+                    |a, _| {
+                        a.dup_only = true;
+                        a.ai_only = false;
+                        a.low_only = false;
+                    },
+                ));
+            }
+            if self.assistant.current.is_some() && !self.cleanup_items.is_empty() {
+                seg = seg.child(seg_item(
+                    "ai-only-filter",
+                    "AI 推荐",
+                    self.ai_only,
+                    t,
+                    cx,
+                    |a, _| {
+                        a.ai_only = true;
+                        a.dup_only = false;
+                        a.low_only = false;
+                    },
+                ));
+            }
+            seg = seg.child(seg_item(
+                "low-only",
+                "低风险",
+                self.low_only,
+                t,
+                cx,
+                |a, _| {
+                    a.low_only = true;
+                    a.ai_only = false;
+                    a.dup_only = false;
+                },
+            ));
             let toolbar = row().justify_between().child(note(summary, t)).child(
                 row()
-                    .gap(px(4.))
+                    .gap(px(6.))
                     .when(
                         !self.ai_only && !self.dup_only && !self.cleanup_items.is_empty(),
                         |r| {
                             r.child(ghost(
                                 "toggle-all-groups",
-                                if all_open {
-                                    "▾ 全部收起"
-                                } else {
-                                    "▸ 展开全部明细"
-                                },
+                                if all_open { "▾ 收起" } else { "▸ 展开" },
                                 t,
                                 cx,
                                 move |a, _| a.set_all_clean_groups_open(!all_open),
                             ))
                         },
                     )
-                    .when(dup_clusters > 0, |r| {
-                        r.child(
-                            ghost(
-                                "dup-only-filter",
-                                if self.dup_only {
-                                    "✓ 只看疑似重复"
-                                } else {
-                                    "只看疑似重复"
-                                },
-                                t,
-                                cx,
-                                |a, _| {
-                                    a.dup_only = !a.dup_only;
-                                    a.ai_only = false;
-                                    a.low_only = false;
-                                    a.set_notice(if a.dup_only {
-                                        "已筛选：只显示疑似重复的多份缓存与副本"
-                                    } else {
-                                        "已显示全部分类"
-                                    });
-                                },
-                            )
-                            .when(self.dup_only, |el| {
-                                el.bg(t.warning_soft).text_color(t.warning)
-                            }),
-                        )
-                    })
-                    .when(
-                        self.assistant.current.is_some() && !self.cleanup_items.is_empty(),
-                        |r| {
-                            r.child(
-                                ghost(
-                                    "ai-only-filter",
-                                    if self.ai_only {
-                                        "✓ 仅看 AI 推荐"
-                                    } else {
-                                        "仅看 AI 推荐"
-                                    },
-                                    t,
-                                    cx,
-                                    |a, _| {
-                                        a.ai_only = !a.ai_only;
-                                        a.dup_only = false;
-                                        a.set_notice(if a.ai_only {
-                                            "已筛选：仅显示 AI 核验与推荐项"
-                                        } else {
-                                            "已切回全部分类手风琴视图"
-                                        });
-                                    },
-                                )
-                                .when(self.ai_only, |el| el.bg(t.accent_soft).text_color(t.accent)),
-                            )
-                        },
-                    )
-                    .child(
-                        ghost(
-                            "low-only",
-                            if self.low_only {
-                                "✓ 只看低风险"
-                            } else {
-                                "只看低风险"
-                            },
-                            t,
-                            cx,
-                            |a, _| {
-                                a.low_only = !a.low_only;
-                                a.ai_only = false;
-                                a.dup_only = false;
-                                a.set_notice(if a.low_only {
-                                    "已筛选：只显示低风险安全清理项"
-                                } else {
-                                    "已显示全部分类"
-                                });
-                            },
-                        )
-                        .when(self.low_only, |el| {
-                            el.bg(t.accent_soft).text_color(t.accent)
-                        }),
-                    ),
+                    .child(seg),
             );
             pane = pane.child(toolbar);
         }
@@ -781,7 +672,7 @@ impl SpaceCleanerApp {
                 } else {
                     self.group_duplicate_stats(&dup_map, group)
                 };
-                let (g_count, g_bytes, sel_count, sel_bytes) = if self.low_only {
+                let (g_count, g_bytes, sel_count, _sel_bytes) = if self.low_only {
                     let c = items.len();
                     let b: u64 = items.iter().map(|(_, i)| i.bytes).sum();
                     let sc = items.iter().filter(|(_, i)| i.selected).count();
@@ -855,27 +746,18 @@ impl SpaceCleanerApp {
                                     ))
                                     .when(sel_count > 0, |r| {
                                         r.child(
-                                            label(
-                                                format!(
-                                                    "已选 {sel_count} 项 ({})",
-                                                    format_bytes(sel_bytes)
-                                                ),
-                                                t,
-                                            )
-                                            .px(px(6.))
-                                            .py(px(1.))
-                                            .rounded(px(5.))
-                                            .bg(t.accent_soft)
-                                            .text_color(t.accent),
+                                            label(format!("已选 {sel_count} 项"), t)
+                                                .px(px(6.))
+                                                .py(px(1.))
+                                                .rounded(px(5.))
+                                                .bg(t.accent_soft)
+                                                .text_color(t.accent),
                                         )
                                     })
-                                    .when(g_dup_clusters > 0, |r| {
+                                    .when(sel_count == 0 && g_dup_clusters > 0, |r| {
                                         r.child(
                                             label(
-                                                format!(
-                                                    "♻ {g_dup_clusters} 组疑似重复 · 可省 {}",
-                                                    format_bytes(g_dup_extra)
-                                                ),
+                                                format!("可去重 {}", format_bytes(g_dup_extra)),
                                                 t,
                                             )
                                             .px(px(6.))
@@ -891,7 +773,7 @@ impl SpaceCleanerApp {
                     .when(!locked, |r| {
                         r.when(g_dup_clusters > 0, |r| {
                             r.child(
-                                btn(
+                                ghost(
                                     format!("dedup-group-{g_idx}"),
                                     "去重勾选",
                                     t,
@@ -901,22 +783,19 @@ impl SpaceCleanerApp {
                                 .text_color(t.warning),
                             )
                         })
-                        .child(
-                            btn(
-                                format!("toggle-group-{g_idx}"),
-                                if all_picked {
-                                    "✓ 已全选"
-                                } else if sel_count > 0 {
-                                    "补全勾选"
-                                } else {
-                                    "勾选此类"
-                                },
-                                t,
-                                cx,
-                                move |a, _| a.toggle_clean_group(group),
-                            )
-                            .when(all_picked, |b| primary(b, t)),
-                        )
+                        .child(btn(
+                            format!("toggle-group-{g_idx}"),
+                            if all_picked {
+                                "✓ 已全选"
+                            } else if sel_count > 0 {
+                                "补全"
+                            } else {
+                                "全选"
+                            },
+                            t,
+                            cx,
+                            move |a, _| a.toggle_clean_group(group),
+                        ))
                     });
                 group_card = group_card.child(header);
                 if is_open {
