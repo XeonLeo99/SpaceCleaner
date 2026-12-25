@@ -268,6 +268,45 @@ pub(super) fn validate_jobs(
     Ok(())
 }
 
+pub(super) fn prune_values_for_node(
+    tree: &Tree,
+    vals: &mut Values,
+    node_id: u32,
+    contents_only: bool,
+) {
+    let idx = node_id as usize;
+    if idx >= vals.size.len() {
+        return;
+    }
+    let delta_size = vals.size[idx];
+    let delta_files = vals.files[idx];
+    if delta_size == 0 && delta_files == 0 {
+        return;
+    }
+    let files = Arc::make_mut(&mut vals.files);
+    for sub in tree.subtree(node_id) {
+        if contents_only && sub == node_id {
+            vals.size[idx] = 0;
+            files[idx] = 0;
+            continue;
+        }
+        let s = sub as usize;
+        if s < vals.size.len() {
+            vals.size[s] = 0;
+            files[s] = 0;
+        }
+    }
+    let mut cur = tree.nodes[idx].parent;
+    while cur != space_core::model::NONE {
+        let c = cur as usize;
+        if c < vals.size.len() {
+            vals.size[c] = vals.size[c].saturating_sub(delta_size);
+            files[c] = files[c].saturating_sub(delta_files);
+        }
+        cur = tree.nodes[c].parent;
+    }
+}
+
 pub(super) fn verify_retained_copies(
     jobs: &[CleanupJobItem],
     groups: &HashSet<Vec<PathBuf>>,
@@ -467,5 +506,28 @@ mod tests {
         assert!(candidate(&tree, &vals, tree.root, true).is_none());
         assert!(check_hard_redline(&root_p).is_none());
         assert!(check_hard_redline(Path::new(r"C:\Windows\System32\ntdll.dll")).is_some());
+    }
+
+    #[test]
+    fn pruning_cleaned_node_updates_ancestors_without_full_rescan() {
+        let tree = fixture();
+        let mut vals = tree.compute_values(SizeMode::OnDisk, &Filter::default(), false, false);
+        let root_before = vals.size[tree.root as usize];
+        let local = tree
+            .find_node_by_path(&tree.root_path.join("Local"))
+            .unwrap();
+        let dumps = tree
+            .find_node_by_path(&tree.root_path.join(r"Local\CrashDumps"))
+            .unwrap();
+        let dump_bytes = vals.size[dumps as usize];
+        assert!(dump_bytes > 0);
+        prune_values_for_node(&tree, &mut vals, dumps, false);
+        assert_eq!(vals.size[dumps as usize], 0);
+        assert_eq!(vals.files[dumps as usize], 0);
+        assert_eq!(
+            vals.size[tree.root as usize],
+            root_before.saturating_sub(dump_bytes)
+        );
+        assert!(vals.size[local as usize] > 0);
     }
 }

@@ -415,6 +415,7 @@ impl SpaceCleanerApp {
     }
     pub(in crate::app) fn after_cleanup(
         &mut self,
+        rescan: bool,
         drives: Vec<DriveInfo>,
         backups: Vec<BackupManifest>,
     ) {
@@ -428,13 +429,118 @@ impl SpaceCleanerApp {
         let _ =
             std::fs::remove_file(space_core::elevation::app_data_dir().join("operation.pending"));
         self.scans.clear_inactive();
-        self.scans = Default::default();
-        if let Some(scan) = self.background_scan.take() {
-            scan.progress.cancel.store(true, Relaxed);
+        if rescan {
+            self.scans = Default::default();
+            if let Some(scan) = self.background_scan.take() {
+                scan.progress.cancel.store(true, Relaxed);
+            }
+            self.stale_tree = self.tree.is_some();
+            if !self.quit_when_done {
+                self.rescan();
+            }
         }
-        self.stale_tree = self.tree.is_some();
-        if !self.quit_when_done {
-            self.rescan();
+    }
+
+    /// Update in-memory cleanup items, duplicate groups, and cached values after
+    /// items are removed/relocated so the user stays uninterrupted without a forced rescan.
+    pub(in crate::app) fn prune_cleaned_in_memory(
+        &mut self,
+        outcomes: &[space_ai::cleaner::CleanupItemOutcome],
+    ) {
+        let cleaned: Vec<(&Path, CleanupActionKind)> = outcomes
+            .iter()
+            .filter(|o| o.ok)
+            .map(|o| (Path::new(&o.path), o.action))
+            .collect();
+        if cleaned.is_empty() {
+            return;
         }
+        let old_items = std::mem::take(&mut self.cleanup_items);
+        let mut idx_map = vec![None; old_items.len()];
+        for (old_i, item) in old_items.into_iter().enumerate() {
+            let p = Path::new(&item.path);
+            if !cleaned.iter().any(|(cp, _)| p.starts_with(cp)) {
+                idx_map[old_i] = Some(self.cleanup_items.len());
+                self.cleanup_items.push(item);
+            }
+        }
+        self.assistant.local_review = self
+            .assistant
+            .local_review
+            .iter()
+            .filter_map(|&old_i| idx_map.get(old_i).copied().flatten())
+            .collect();
+        self.assistant.dismissed = self
+            .assistant
+            .dismissed
+            .iter()
+            .filter_map(|&(old_i, was_ai)| {
+                idx_map.get(old_i).copied().flatten().map(|ni| (ni, was_ai))
+            })
+            .collect();
+        self.ai_matches.retain(|p| {
+            let path = Path::new(p);
+            !cleaned.iter().any(|(cp, _)| path.starts_with(cp))
+        });
+        if let Some(active) = self.active_clean_group
+            && self.group_stats(active).0 == 0
+        {
+            self.active_clean_group = None;
+        }
+        let Some(tree) = self.tree.clone() else {
+            return;
+        };
+        if let (Some(full), Some(vals)) = (&mut self.full_values, &mut self.vals) {
+            let full_mut = Arc::make_mut(full);
+            let vis_mut = Arc::make_mut(vals);
+            for (path, action) in &cleaned {
+                if let Some(id) = tree.find_node_by_path(path) {
+                    let contents_only = *action == CleanupActionKind::RecycleContents;
+                    prune_values_for_node(&tree, full_mut, id, contents_only);
+                    prune_values_for_node(&tree, vis_mut, id, contents_only);
+                    if !contents_only && self.selected_node == Some(id) {
+                        self.selected_node = Some(self.view_root);
+                    }
+                    self.explorer
+                        .multi
+                        .retain(|&m| !tree.path_of(m).starts_with(path));
+                }
+            }
+            if tree.free_id != space_core::model::NONE
+                && let Some(d) = self
+                    .drives
+                    .iter()
+                    .find(|d| crate::app::workspace::same_scope(&d.root, &tree.root_path))
+            {
+                let free_idx = tree.free_id as usize;
+                if free_idx < vis_mut.size.len() {
+                    let old_free = vis_mut.size[free_idx];
+                    vis_mut.size[free_idx] = d.avail;
+                    let r = tree.root as usize;
+                    if r < vis_mut.size.len() {
+                        vis_mut.size[r] = vis_mut.size[r]
+                            .saturating_sub(old_free)
+                            .saturating_add(d.avail);
+                    }
+                }
+            }
+            for item in &mut self.cleanup_items {
+                if (item.node as usize) < full_mut.size.len() {
+                    item.bytes = full_mut.size[item.node as usize];
+                }
+            }
+            self.scans
+                .sync_after_cleanup(&tree, full, vals, &self.cleanup_items);
+        }
+        self.dup_groups.retain_mut(|g| {
+            g.nodes.retain(|&id| {
+                let p = tree.path_of(id);
+                !cleaned.iter().any(|(cp, _)| p.starts_with(cp))
+            });
+            g.nodes.len() >= 2
+        });
+        self.ranking_cache = None;
+        self.explorer.list_key = None;
+        self.vals_ver = self.vals_ver.wrapping_add(1);
     }
 }

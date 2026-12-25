@@ -113,7 +113,8 @@ impl SpaceCleanerApp {
                 backups,
                 drives,
             } => {
-                self.after_cleanup(drives, backups);
+                let restored = result.as_ref().is_ok_and(|msg| msg.starts_with("已恢复"));
+                self.after_cleanup(restored, drives, backups);
                 self.set_notice(result.unwrap_or_else(|e| format!("备份操作失败：{e}")));
             }
             AsyncAiMsg::JunctionOpDone {
@@ -123,7 +124,8 @@ impl SpaceCleanerApp {
             } => {
                 self.junctions = junctions;
                 let backups = self.backups.clone();
-                self.after_cleanup(drives, backups);
+                let restored = result.is_ok();
+                self.after_cleanup(restored, drives, backups);
                 self.set_notice(result.unwrap_or_else(|e| format!("软链接迁回失败：{e}")));
             }
             AsyncAiMsg::RecycleListed(epoch, result) => self.recycle.install(epoch, result),
@@ -136,13 +138,7 @@ impl SpaceCleanerApp {
             } => self.finish_recycle(result, entry, permanent, drives, delta),
             AsyncAiMsg::CleanupDone(report, drives, backups) => {
                 let impact = self.impact.record(&report, &drives);
-                let mut ok = 0;
-                for outcome in &report.outcomes {
-                    if outcome.ok {
-                        ok += 1;
-                        self.cleanup_items.retain(|i| i.path != outcome.path);
-                    }
-                }
+                let ok = report.outcomes.iter().filter(|o| o.ok).count();
                 let measurement = match (Self::recycled_bytes(&report), Self::measured_net(&report))
                 {
                     (Some(bytes), _) => {
@@ -159,7 +155,10 @@ impl SpaceCleanerApp {
                 self.cleanup_history.insert(0, report);
                 self.cleanup_history.truncate(20);
                 let save = write_private("cleanup.dat", &self.cleanup_history);
-                self.after_cleanup(drives, backups);
+                self.after_cleanup(false, drives, backups);
+                if let Some(last) = self.cleanup_history.first().cloned() {
+                    self.prune_cleaned_in_memory(&last.outcomes);
+                }
                 self.set_notice(msg);
                 if let Err(e) = save.and(impact) {
                     self.set_notice(format!("清理记录保存失败：{e}"));

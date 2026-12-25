@@ -326,6 +326,33 @@ impl ScanCache {
             .filter(|s| Arc::ptr_eq(&s.tree, tree))?;
         Some((scan.protected_count, scan.candidates.clone()))
     }
+    pub(in crate::app) fn sync_after_cleanup(
+        &mut self,
+        tree: &Arc<Tree>,
+        full: &Arc<Values>,
+        visible: &Arc<Values>,
+        live_items: &[SelectableCleanupItem],
+    ) {
+        if let Some(scan) = self.current.as_mut().filter(|s| Arc::ptr_eq(&s.tree, tree)) {
+            scan.full = full.clone();
+            scan.visible = visible.clone();
+            scan.candidates = Arc::new(
+                scan.candidates
+                    .iter()
+                    .filter_map(|c| {
+                        live_items
+                            .iter()
+                            .find(|live| live.path == c.path)
+                            .map(|live| {
+                                let mut copy = c.clone();
+                                copy.bytes = live.bytes;
+                                copy
+                            })
+                    })
+                    .collect(),
+            );
+        }
+    }
     pub(super) fn finish_background(&mut self, scan: CompletedScan, tx: Sender<AsyncAiMsg>) {
         if self.timestamp(&scan.entry.scan.tree.root_path).is_some() {
             return;
