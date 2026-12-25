@@ -13,7 +13,7 @@ mod settings;
 mod trends;
 use crate::app::{
     ActiveField, CleanupPage, Confirmation, ContextMenuState, DUP_MIN_PRESETS, DetailPreset,
-    MainTab, SpaceCleanerApp, SplitterKind,
+    MainTab, SettingsTab, SpaceCleanerApp, SplitterKind,
 };
 use crate::markdown::render_markdown;
 use crate::theme::{AppleTheme, ThemeMode};

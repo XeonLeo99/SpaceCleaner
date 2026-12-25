@@ -19,6 +19,62 @@ pub enum Density {
     Comfortable,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PromptProfile {
+    #[default]
+    Balanced,
+    Aggressive,
+    Developer,
+    Custom,
+}
+
+impl PromptProfile {
+    pub const ALL: [Self; 4] = [
+        Self::Balanced,
+        Self::Aggressive,
+        Self::Developer,
+        Self::Custom,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Balanced => "均衡安全",
+            Self::Aggressive => "C 盘激进瘦身",
+            Self::Developer => "开发者专精",
+            Self::Custom => "自定义",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::Balanced => {
+                "稳妥优先：聚焦可再生临时文件与常规缓存，重要目录与不确定项人工核对。"
+            }
+            Self::Aggressive => {
+                "空间优先：重点识别大体积软件缓存、模型与日志，积极推荐跨盘建软链接（move_junction）。"
+            }
+            Self::Developer => {
+                "保工程环境：保留源码、已装 SDK、WSL 与 Docker 核心数据，聚焦清理冗余构建缓存。"
+            }
+            Self::Custom => {
+                "使用上方自定义的「系统角色与策略」Prompt 覆盖风格（仍自动保留安全红线与 JSON 动作协议）。"
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PromptConfig {
+    pub profile: PromptProfile,
+    /// 自定义系统提示词；Custom 模式替换默认角色，其余模式作为补充策略。
+    pub system_custom: String,
+    /// 自定义清理中心「AI 深度体检」提示词；留空则使用默认深度体检指令。
+    pub audit_prompt: String,
+    /// 长期附带的个人偏好或保留清单。
+    pub extra_context: String,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -32,6 +88,7 @@ pub struct Preferences {
     pub ignored: Vec<PathBuf>,
     pub budgets: BTreeMap<String, (f64, f64)>,
     pub tariffs: BTreeMap<String, crate::provider::ModelPricing>,
+    pub prompt: PromptConfig,
 }
 
 /// Only user-approved structured defaults, never the question or a list of files.

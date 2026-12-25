@@ -131,7 +131,6 @@ impl SpaceCleanerApp {
                         )
                         .when(self.show_inspector, |el| el.text_color(t.accent)),
                     )
-                    .child(ghost("settings", "设置", t, cx, |a, _| a.open_settings()))
                     .when(wide, |el| {
                         el.child(ghost(
                             "theme",
@@ -159,12 +158,11 @@ impl SpaceCleanerApp {
     pub(crate) fn render_sidebar(&self, t: AppleTheme, cx: &mut Context<Self>) -> impl IntoElement {
         let compact = self.sidebar_width < 210.;
         let mut pane = scroll("disks")
-            .flex_none()
-            .w(px(self.sidebar_width))
+            .flex_1()
+            .min_h_0()
+            .w_full()
             .gap(px(t.spacing + 1.))
-            .h_full()
             .p(px(10.))
-            .bg(t.sidebar_bg)
             .child(section_title("本地磁盘", t));
         for (i, d) in self.drives.iter().enumerate() {
             use crate::app::workspace::same_scope;
@@ -356,7 +354,8 @@ impl SpaceCleanerApp {
                 .text_center(),
             );
         }
-        pane.child(section_title("视图细节", t).pt(px(6.)))
+        pane = pane
+            .child(section_title("视图细节", t).pt(px(6.)))
             .child(modes)
             .child(
                 ghost(
@@ -387,7 +386,66 @@ impl SpaceCleanerApp {
                     el.text_color(t.success)
                 })
                 .when(!self.elevated, |el| el.text_color(t.accent)),
+            );
+
+        let gear_footer = row()
+            .flex_nowrap()
+            .justify_between()
+            .w_full()
+            .px(px(8.))
+            .py(px(6.))
+            .border_t_1()
+            .border_color(t.border)
+            .child(
+                ghost(
+                    "sidebar-settings-gear",
+                    if compact {
+                        "⚙  设置"
+                    } else {
+                        "⚙  设置与 Prompt"
+                    },
+                    t,
+                    cx,
+                    |a, _| a.toggle_settings(),
+                )
+                .text_sm()
+                .when(!self.show_settings, |el| el.text_color(t.text))
+                .when(self.show_settings, |el| {
+                    el.bg(t.accent_soft)
+                        .text_color(t.accent)
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                })
+                .tooltip(tooltip(
+                    "弹出设置页（AI 模型 · Prompt 自定义 · 外观与保护规则）".into(),
+                    t,
+                )),
             )
+            .when(!compact, |el| {
+                el.child(
+                    link_btn("sidebar-prompt-quick", "✦ 提示词", t, cx, |a, _| {
+                        if a.show_settings && a.settings_tab == SettingsTab::Prompt {
+                            a.close_settings();
+                        } else {
+                            a.open_settings_tab(SettingsTab::Prompt);
+                        }
+                    })
+                    .when(
+                        self.show_settings && self.settings_tab == SettingsTab::Prompt,
+                        |b| b.bg(t.accent_soft).font_weight(gpui::FontWeight::SEMIBOLD),
+                    )
+                    .tooltip(tooltip("直达 AI Prompt 与深度体检指令自定义".into(), t)),
+                )
+            });
+
+        div()
+            .flex_none()
+            .w(px(self.sidebar_width))
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(t.sidebar_bg)
+            .child(pane)
+            .child(gear_footer)
     }
     pub(crate) fn render_nav_bar(&self, t: AppleTheme, cx: &mut Context<Self>) -> Div {
         let tree = self.tree.as_ref().unwrap();
@@ -653,6 +711,21 @@ impl SpaceCleanerApp {
             .bg(t.toolbar_bg)
             .border_t_1()
             .border_color(t.border)
+            .when(!self.show_sidebar, |el| {
+                el.child(
+                    ghost("status-settings-gear", "⚙ 设置", t, cx, |a, _| {
+                        a.toggle_settings()
+                    })
+                    .px(px(6.))
+                    .when(self.show_settings, |b| {
+                        b.bg(t.accent_soft).text_color(t.accent)
+                    })
+                    .tooltip(tooltip(
+                        "弹出设置页（AI 模型 · Prompt 自定义 · 外观与规则）".into(),
+                        t,
+                    )),
+                )
+            })
             .child(label(message, t).flex_1());
         if self.cleanup_busy {
             let p = &self.cleanup_progress;

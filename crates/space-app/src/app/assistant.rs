@@ -40,6 +40,8 @@ pub(crate) struct Report {
     pub selected: Vec<PathBuf>,
     #[serde(default)]
     pub only_safe: bool,
+    #[serde(default)]
+    pub is_audit: bool,
     #[serde(skip)]
     allowed: Option<HashSet<PathBuf>>,
     #[serde(skip)]
@@ -452,6 +454,10 @@ impl SpaceCleanerApp {
                 || (matches!(intent, Intent::Retry) && prev.is_some_and(|r| r.chat)),
             path,
             single,
+            is_audit: (matches!(intent, Intent::Diagnose)
+                && question
+                    == space_ai::client::effective_audit_prompt(&self.persisted.prefs.prompt))
+                || (matches!(intent, Intent::Retry) && prev.is_some_and(|r| r.is_audit)),
             question,
             goal,
             context,

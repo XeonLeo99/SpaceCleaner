@@ -1,6 +1,6 @@
 //! Local prompt composition, privacy aliases and response allowlisting. No network I/O.
 use super::*;
-use space_ai::client::{CHAT_PROMPT, system_prompt};
+use space_ai::client::{chat_prompt_with, system_prompt_with};
 
 fn alias_paths(
     data: &mut Value,
@@ -375,9 +375,9 @@ pub(super) fn prepare(
     }
     Prompt {
         system: if report.chat {
-            CHAT_PROMPT.into()
+            chat_prompt_with(&prefs.prompt)
         } else {
-            system_prompt(report.single)
+            system_prompt_with(report.single, &prefs.prompt)
         },
         content,
         paths,

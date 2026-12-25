@@ -99,6 +99,15 @@ impl DetailPreset {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum SettingsTab {
+    #[default]
+    AiService,
+    Prompt,
+    Preferences,
+    Rules,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ActiveField {
     None,
@@ -114,6 +123,9 @@ pub(crate) enum ActiveField {
     InputPrice,
     OutputPrice,
     CachePrice,
+    SystemPrompt,
+    AuditPrompt,
+    ExtraContext,
 }
 
 #[derive(Clone, Debug)]
@@ -284,6 +296,8 @@ pub struct SpaceCleanerApp {
     pub(crate) tab: MainTab,
     pub(crate) show_inspector: bool,
     pub(crate) show_settings: bool,
+    pub(crate) settings_tab: SettingsTab,
+    pub(crate) prompt_draft: space_ai::store::PromptConfig,
     pub(crate) show_model_picker: bool,
     pub(crate) settings_feedback: Option<(bool, String)>,
     pub(crate) active_scan: Option<ActiveScan>,
@@ -486,6 +500,8 @@ impl SpaceCleanerApp {
             tab: MainTab::Treemap,
             show_inspector: true,
             show_settings: false,
+            settings_tab: SettingsTab::AiService,
+            prompt_draft: persisted.prefs.prompt.clone(),
             show_model_picker: false,
             settings_feedback: None,
             active_scan: None,

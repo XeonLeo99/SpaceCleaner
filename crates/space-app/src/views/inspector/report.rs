@@ -8,7 +8,7 @@ impl SpaceCleanerApp {
         let mut pane = column().gap(px(t.spacing + 4.));
         let current = target.node.is_some() && self.active_scan.is_none() && !self.stale_tree;
         let path = r.path.display().to_string();
-        let is_smart_audit = r.question.starts_with("请结合本地扫描与规则分类");
+        let is_smart_audit = r.is_audit || r.question.starts_with("请结合本地扫描与规则分类");
         let display_title = if is_smart_audit {
             "✦ AI 深度清理体检".to_owned()
         } else {

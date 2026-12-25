@@ -61,6 +61,9 @@ impl SpaceCleanerApp {
             ActiveField::InputPrice => Some(&mut self.prices[0]),
             ActiveField::OutputPrice => Some(&mut self.prices[1]),
             ActiveField::CachePrice => Some(&mut self.prices[2]),
+            ActiveField::SystemPrompt => Some(&mut self.prompt_draft.system_custom),
+            ActiveField::AuditPrompt => Some(&mut self.prompt_draft.audit_prompt),
+            ActiveField::ExtraContext => Some(&mut self.prompt_draft.extra_context),
         }
     }
     fn buffer(&self, f: ActiveField) -> &str {
@@ -78,6 +81,9 @@ impl SpaceCleanerApp {
             ActiveField::InputPrice => &self.prices[0],
             ActiveField::OutputPrice => &self.prices[1],
             ActiveField::CachePrice => &self.prices[2],
+            ActiveField::SystemPrompt => &self.prompt_draft.system_custom,
+            ActiveField::AuditPrompt => &self.prompt_draft.audit_prompt,
+            ActiveField::ExtraContext => &self.prompt_draft.extra_context,
         }
     }
     fn selection(&self) -> Range<usize> {
@@ -203,6 +209,149 @@ impl SpaceCleanerApp {
                         let _ =
                             line.paint(origin, px(18.), gpui::TextAlign::Left, None, window, cx);
                         painted.replace(Some((line, origin.x)));
+                    },
+                )
+                .size_full(),
+            )
+    }
+
+    /// Multi-line soft-wrapping editor for longer prompt & rule text inputs.
+    pub(crate) fn prompt_field(
+        &self,
+        f: ActiveField,
+        hint: &'static str,
+        height: f32,
+        t: AppleTheme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let active = self.active_field == f;
+        let raw = self.buffer(f);
+        let shown = if raw.is_empty() {
+            hint.to_owned()
+        } else {
+            raw.to_owned()
+        };
+        let color = if raw.is_empty() {
+            t.text_tertiary
+        } else {
+            t.text
+        };
+        let selection = self.selection();
+        let (a, b, caret) = (
+            selection.start.min(raw.len()),
+            selection.end.min(raw.len()),
+            self.edit.caret.min(raw.len()),
+        );
+        let entity = cx.entity();
+        let handle = self.focus_handle.clone();
+        let layout = Rc::new(RefCell::new(None::<(gpui::WrappedLine, Point<Pixels>)>));
+        let painted = layout.clone();
+        div()
+            .id(gpui::SharedString::from(format!("prompt-field-{f:?}")))
+            .h(px(height))
+            .w_full()
+            .min_w_0()
+            .px(px(10.))
+            .py(px(7.))
+            .overflow_hidden()
+            .bg(if active { t.card_bg } else { t.card_muted })
+            .rounded(px(9.))
+            .border_1()
+            .border_color(if active { t.accent } else { t.border })
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |app, ev: &MouseDownEvent, w, cx| {
+                    cx.stop_propagation();
+                    let anchor = app.edit.anchor;
+                    app.focus_field(f, w, cx);
+                    let text = app.buffer(f);
+                    if let Some((line, origin)) = layout.borrow().as_ref() {
+                        let i = line
+                            .closest_index_for_position(ev.position - *origin, px(18.))
+                            .unwrap_or_else(|i| i)
+                            .min(text.len());
+                        let i = text.floor_char_boundary(i);
+                        app.edit.caret = i;
+                        app.edit.anchor = if active && ev.modifiers.shift {
+                            anchor
+                        } else {
+                            i
+                        };
+                    }
+                }),
+            )
+            .child(
+                gpui::canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, cx| {
+                        let wrap = (bounds.size.width - px(2.)).max(px(60.));
+                        let run = gpui::TextRun {
+                            len: shown.len(),
+                            font: gpui::font("Microsoft YaHei UI"),
+                            color: color.into(),
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        let Some(line) = window
+                            .text_system()
+                            .shape_text(shown.into(), px(12.), &[run], Some(wrap), None)
+                            .ok()
+                            .and_then(|v| v.into_iter().next())
+                        else {
+                            return;
+                        };
+                        let mut origin = bounds.origin;
+                        let line_h = px(18.);
+                        if active {
+                            let cpos = line.position_for_index(caret, line_h).unwrap_or_default();
+                            let bottom_overflow =
+                                (cpos.y + line_h - bounds.size.height).max(px(0.));
+                            origin.y -= bottom_overflow;
+                            if a < b {
+                                let mut starts = Vec::with_capacity(line.wrap_boundaries.len() + 1);
+                                starts.push(0usize);
+                                for wb in &line.wrap_boundaries {
+                                    let ix = line.unwrapped_layout.runs[wb.run_ix].glyphs
+                                        [wb.glyph_ix]
+                                        .index;
+                                    starts.push(ix);
+                                }
+                                for (row_idx, &rs) in starts.iter().enumerate() {
+                                    let re = starts.get(row_idx + 1).copied().unwrap_or(line.len());
+                                    let sa = a.max(rs);
+                                    let sb = b.min(re);
+                                    if sa < sb {
+                                        let x0 = line.unwrapped_layout.x_for_index(sa)
+                                            - line.unwrapped_layout.x_for_index(rs);
+                                        let x1 = line.unwrapped_layout.x_for_index(sb)
+                                            - line.unwrapped_layout.x_for_index(rs);
+                                        let rect = Bounds::new(
+                                            point(
+                                                origin.x + x0,
+                                                origin.y + px(row_idx as f32 * 18.),
+                                            ),
+                                            size((x1 - x0).max(px(2.)), px(17.)),
+                                        );
+                                        window.paint_quad(gpui::fill(rect, t.accent_soft));
+                                    }
+                                }
+                            } else {
+                                let rect = Bounds::new(
+                                    point(origin.x + cpos.x, origin.y + cpos.y),
+                                    size(px(1.5), px(17.)),
+                                );
+                                window.paint_quad(gpui::fill(rect, t.accent));
+                            }
+                            let pos = Bounds::new(
+                                point(origin.x + cpos.x, origin.y + cpos.y),
+                                size(px(1.), px(18.)),
+                            );
+                            window.handle_input(&handle, ElementInputHandler::new(pos, entity), cx);
+                        }
+                        let _ = line.paint(origin, line_h, gpui::TextAlign::Left, None, window, cx);
+                        painted.replace(Some((line, origin)));
                     },
                 )
                 .size_full(),

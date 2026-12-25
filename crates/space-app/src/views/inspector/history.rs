@@ -23,7 +23,8 @@ impl SpaceCleanerApp {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&path_str)
                 .to_owned();
-            let question = if r.question.starts_with("请结合本地扫描与规则分类") {
+            let question = if r.is_audit || r.question.starts_with("请结合本地扫描与规则分类")
+            {
                 "✦ AI 深度清理体检".to_owned()
             } else {
                 r.question.clone()

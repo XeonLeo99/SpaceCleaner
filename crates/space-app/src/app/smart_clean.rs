@@ -264,8 +264,8 @@ impl SpaceCleanerApp {
         }
         let scope = self.view_root;
         let single = self.tree.as_ref().is_some_and(|t| scope != t.root);
-        let question = "请结合本地扫描与规则分类，对【系统临时垃圾 / 应用缓存 / 开发构建缓存 / 大文件】做一次深度清理体检：说明哪些可放心清理、哪些建议保留；对于会持续在 C 盘增长的目录（如开发工具、AI 模型、软件缓存/数据），给出通过「迁移至其他盘并建软链接（move_junction）」彻底防止回写 C 盘的建议。";
-        self.request(scope, single, question.into(), assistant::Intent::Diagnose);
+        let question = space_ai::client::effective_audit_prompt(&self.persisted.prefs.prompt);
+        self.request(scope, single, question, assistant::Intent::Diagnose);
     }
 
     pub(crate) fn toggle_clean_group_open(&mut self, group: CleanGroup) {

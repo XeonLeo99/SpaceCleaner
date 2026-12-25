@@ -75,14 +75,39 @@ impl SpaceCleanerApp {
         self.active_discovered_label = None;
         self.draft = self.persisted.provider.clone();
         self.api_key_draft = self.saved_key.clone();
+        self.prompt_draft = self.persisted.prefs.prompt.clone();
     }
     pub(crate) fn open_settings(&mut self) {
+        self.open_settings_tab(SettingsTab::AiService);
+    }
+    pub(crate) fn open_settings_tab(&mut self, tab: SettingsTab) {
         self.close_settings();
         self.show_quota = false;
         self.context_menu = None;
         self.show_settings = true;
+        self.settings_tab = tab;
         self.draft_preset = self.persisted.active_preset_idx;
         self.load_draft(self.persisted.provider.clone(), self.saved_key.clone());
+        self.prompt_draft = self.persisted.prefs.prompt.clone();
+    }
+    pub(crate) fn toggle_settings(&mut self) {
+        if self.show_settings {
+            self.close_settings();
+        } else {
+            self.open_settings_tab(self.settings_tab);
+        }
+    }
+    pub(crate) fn save_prompt_settings(&mut self) {
+        let mut cfg = self.persisted.clone();
+        cfg.prefs.prompt = self.prompt_draft.clone();
+        if let Err(e) = save_config(&cfg) {
+            self.set_settings_notice(true, format!("Prompt 保存失败：{e}"));
+            return;
+        }
+        self.persisted = cfg;
+        self.invalidate_analysis();
+        self.set_settings_notice(false, "Prompt 配置已保存并立即生效");
+        self.set_notice("Prompt 配置已保存");
     }
     pub(crate) fn load_draft(&mut self, provider: ProviderConfig, key: String) {
         self.cancel_provider_requests();
@@ -134,6 +159,7 @@ impl SpaceCleanerApp {
         cfg.active_preset_idx = self.draft_preset;
         cfg.provider = provider;
         cfg.provider.budget_limit = Some(budget);
+        cfg.prefs.prompt = self.prompt_draft.clone();
         if cfg.provider.pricing.enabled {
             let Some(rate) =
                 space_ai::provider::ModelPricing::parse(self.prices.each_ref().map(String::as_str))
@@ -202,6 +228,38 @@ impl SpaceCleanerApp {
             ));
         });
     }
+    pub(crate) fn add_policy_folder(&self, protect: bool, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(if protect {
+                "选择永久保护的目录".into()
+            } else {
+                "选择要忽略的目录".into()
+            }),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |app, cx| {
+                    let list = if protect {
+                        &mut app.persisted.prefs.protected
+                    } else {
+                        &mut app.persisted.prefs.ignored
+                    };
+                    if !overlaps(&path, list) {
+                        list.push(path);
+                        app.reset_policy();
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     pub(crate) fn trigger_balance_refresh(&mut self) {
         self.balance_epoch += 1;
         let epoch = self.balance_epoch;
