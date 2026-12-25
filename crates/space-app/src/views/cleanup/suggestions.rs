@@ -234,6 +234,34 @@ impl SpaceCleanerApp {
             if let Some(tree) = &self.tree {
                 pane = pane.child(note(format!("本次仅处理：{}", tree.root_path.display()), t));
             }
+            if count == 0 {
+                pane = pane.child(
+                    card(t)
+                        .child(heading("待清理队列暂无已选项目", t))
+                        .child(note(
+                            "刚执行的清理已就地完成并同步记录到清理历史，不会打断当前操作视角。",
+                            t,
+                        ))
+                        .child(
+                            row()
+                                .gap(px(8.))
+                                .child(btn(
+                                    "pending-back-suggestions",
+                                    "返回清理建议",
+                                    t,
+                                    cx,
+                                    |a, _| a.center(CleanupPage::Suggestions),
+                                ))
+                                .child(link_btn(
+                                    "pending-view-history",
+                                    "查看清理记录 →",
+                                    t,
+                                    cx,
+                                    |a, _| a.center(CleanupPage::History),
+                                )),
+                        ),
+                );
+            }
         } else {
             if self.ai_only && !self.assistant.dismissed.is_empty() {
                 pane = pane.child(btn(

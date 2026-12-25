@@ -86,20 +86,22 @@ impl SpaceCleanerApp {
                         } else {
                             "并行遍历"
                         };
-                        self.status_notice = Some(format!(
-                            "{} · {} 个文件 · {mode_tag} · {elapsed:.2}s{}",
-                            target.display(),
-                            space_core::model::format_count(
-                                self.full_values.as_ref().unwrap().files[self.view_root as usize]
-                                    .into()
-                            ),
-                            if self.scan_errors.total == 0 {
-                                String::new()
-                            } else {
-                                format!(" · {}", self.scan_errors)
-                            }
-                        ));
-                        self.toast_until = None;
+                        if self.toast_until.is_none() {
+                            self.status_notice = Some(format!(
+                                "{} · {} 个文件 · {mode_tag} · {elapsed:.2}s{}",
+                                target.display(),
+                                space_core::model::format_count(
+                                    self.full_values.as_ref().unwrap().files
+                                        [self.view_root as usize]
+                                        .into()
+                                ),
+                                if self.scan_errors.total == 0 {
+                                    String::new()
+                                } else {
+                                    format!(" · {}", self.scan_errors)
+                                }
+                            ));
+                        }
                         if let Some(question) = plan_question {
                             self.local_message(&question, true);
                         } else if analyze {

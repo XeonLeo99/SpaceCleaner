@@ -159,7 +159,6 @@ impl SpaceCleanerApp {
                 self.cleanup_history.insert(0, report);
                 self.cleanup_history.truncate(20);
                 let save = write_private("cleanup.dat", &self.cleanup_history);
-                self.center(CleanupPage::History);
                 self.after_cleanup(drives, backups);
                 self.set_notice(msg);
                 if let Err(e) = save.and(impact) {
