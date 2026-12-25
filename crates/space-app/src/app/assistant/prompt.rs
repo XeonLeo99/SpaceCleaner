@@ -290,7 +290,7 @@ pub(super) fn prepare(
         }
 
         let mut tree_matches: Vec<(usize, u64, PathBuf)> = Vec::new();
-        for &nid in tree.subtree(id) {
+        for nid in tree.subtree(id) {
             if nid == id || vals.size[nid as usize] == 0 {
                 continue;
             }
