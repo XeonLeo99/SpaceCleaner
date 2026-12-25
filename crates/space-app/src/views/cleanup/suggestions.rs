@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::SelectableCleanupItem;
 use crate::app::smart_clean::{CleanGroup, SuspectedDuplicateInfo, compute_suspected_duplicates};
 
 impl SpaceCleanerApp {
