@@ -243,6 +243,7 @@ impl SpaceCleanerApp {
             let press_bg = t.text.opacity(0.11);
             pane = pane.child(
                 column()
+                    .id(SharedString::from(format!("drive-card-{i}")))
                     .gap(px(t.spacing))
                     .p(px(t.spacing + 3.))
                     .rounded(px(10.))

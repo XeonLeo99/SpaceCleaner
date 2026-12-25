@@ -23,7 +23,7 @@ use gpui::{
 use space_ai::cleaner::{
     BackupManifest, CleanupActionKind, CleanupBatchReport, CleanupJobItem, CleanupProgress,
     JunctionManifest, OfficialCmd, RecycleEntry, delete_backup, execute_scanned_batch,
-    junction_is_active, list_backups, list_junctions, restore_backup, restore_junction,
+    list_backups, list_junctions, restore_backup, restore_junction,
 };
 use space_ai::client::{
     AiAnalysisResult, RemoteBalanceResult, fetch_remote_models, query_remote_balance,

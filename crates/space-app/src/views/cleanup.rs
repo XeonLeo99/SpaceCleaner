@@ -595,7 +595,6 @@ impl SpaceCleanerApp {
                         )
                     };
                     if !self.ai_only && !self.cleanup_items.is_empty() {
-                        use crate::app::smart_clean::CleanGroup;
                         let safe_items: Vec<_> = self
                             .cleanup_items
                             .iter()
