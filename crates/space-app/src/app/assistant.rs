@@ -72,6 +72,13 @@ impl Report {
         }
         (s.action == "manual" && (item.manual_file() || item.focused_review())
             || (s.action == "backup_clean" && item.action == CleanupActionKind::BackupAndClean)
+            || (s.action == "move_junction"
+                && matches!(
+                    item.action,
+                    CleanupActionKind::BackupAndClean
+                        | CleanupActionKind::PurgeBuildCache
+                        | CleanupActionKind::MoveAndJunction
+                ))
             || (s.action == "clear_build_cache"
                 && item.action == CleanupActionKind::PurgeBuildCache))
             .then_some(rank)

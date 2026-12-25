@@ -6,6 +6,7 @@ pub(super) fn action_label(action: CleanupActionKind) -> &'static str {
         CleanupActionKind::RecycleBin => "移入回收站",
         CleanupActionKind::RecycleContents => "仅内容移入回收站",
         CleanupActionKind::BackupAndClean => "转存到其他盘 · 总占用不变",
+        CleanupActionKind::MoveAndJunction => "迁移并建软链接 · 彻底释放本盘且防回写",
         CleanupActionKind::PurgeBuildCache => "永久清除缓存 · 不留备份",
         CleanupActionKind::Official(cmd) => cmd.label(),
     }
@@ -26,6 +27,7 @@ impl SpaceCleanerApp {
             match action {
                 CleanupActionKind::PurgeBuildCache => "清除缓存…",
                 CleanupActionKind::BackupAndClean => "转存到其他盘…",
+                CleanupActionKind::MoveAndJunction => "迁移并建软链接…",
                 CleanupActionKind::Official(_) => "执行清理…",
                 CleanupActionKind::RecycleBin | CleanupActionKind::RecycleContents => "移入回收站…",
             }
@@ -199,6 +201,90 @@ impl SpaceCleanerApp {
                         );
                     }
                     pane = pane.child(summary);
+                }
+                if !self.junctions.is_empty() {
+                    pane = pane.child(btn(
+                        "junctions-toggle",
+                        format!(
+                            "{} 跨盘软链接迁移记录 · {} 份",
+                            if self.show_junctions { "▾" } else { "▸" },
+                            self.junctions.len()
+                        ),
+                        t,
+                        cx,
+                        |a, _| a.show_junctions = !a.show_junctions,
+                    ));
+                }
+                for (idx, j) in self
+                    .junctions
+                    .iter()
+                    .enumerate()
+                    .filter(|_| self.show_junctions)
+                {
+                    let active = space_ai::cleaner::junction_is_active(j);
+                    let target_dir = PathBuf::from(&j.target_path);
+                    pane = pane.child(
+                        card(t)
+                            .child(
+                                row()
+                                    .justify_between()
+                                    .child(heading(
+                                        format!("{} · {}", j.id, format_bytes(j.size_bytes)),
+                                        t,
+                                    ))
+                                    .child(
+                                        label(
+                                            if active {
+                                                "● 软链接生效中"
+                                            } else {
+                                                "○ 链接已变更"
+                                            },
+                                            t,
+                                        )
+                                        .text_color(if active { t.success } else { t.warning }),
+                                    ),
+                            )
+                            .child(note(
+                                format!(
+                                    "{} · {}",
+                                    super::inspector::age(j.created_secs),
+                                    j.original_path
+                                ),
+                                t,
+                            ))
+                            .child(
+                                label(format!("实际存储：{}", j.target_path), t)
+                                    .text_ellipsis_middle(),
+                            )
+                            .child(
+                                row()
+                                    .child(btn(
+                                        format!("open-jn-{idx}"),
+                                        "打开目标盘目录",
+                                        t,
+                                        cx,
+                                        move |_, _| {
+                                            let _ = open_in_explorer(&target_dir);
+                                        },
+                                    ))
+                                    .when(!locked, |r| {
+                                        r.child(
+                                            btn(
+                                                format!("restore-jn-{idx}"),
+                                                "迁回原盘并解除链接",
+                                                t,
+                                                cx,
+                                                move |a, _| {
+                                                    a.confirmation = Some(Confirmation::Junction {
+                                                        manifest: a.junctions[idx].clone(),
+                                                    })
+                                                },
+                                            )
+                                            .text_color(t.accent),
+                                        )
+                                    }),
+                            ),
+                    );
                 }
                 if !self.backups.is_empty() {
                     pane = pane.child(btn(
@@ -416,17 +502,23 @@ impl SpaceCleanerApp {
                                 "结合传统电脑管家分类勾选与 AI 风险研判：系统红线永不误删，执行前统一弹窗二次确认。",
                                 t,
                             ));
-                        if ai_confirmed > 0 {
+                        let has_ai_report = self
+                            .assistant
+                            .current
+                            .as_ref()
+                            .is_some_and(|r| !r.local_only && !r.answer.trim().is_empty());
+                        if ai_confirmed > 0 || has_ai_report {
+                            let status_msg = if ai_confirmed > 0 {
+                                format!(
+                                    "✦ AI + 本地规则已完成双重核验：{ai_confirmed} 项可放心清理"
+                                )
+                            } else {
+                                "✦ AI 深度体检报告已就绪，点击右侧查看具体分析与软链接建议".into()
+                            };
                             hero = hero.child(
                                 row()
                                     .justify_between()
-                                    .child(
-                                        note(
-                                            format!("✦ AI + 本地规则已完成双重核验：{ai_confirmed} 项可放心清理"),
-                                            t,
-                                        )
-                                        .text_color(t.accent),
-                                    )
+                                    .child(note(status_msg, t).text_color(t.accent))
                                     .child(link_btn(
                                         "smart-view-ai",
                                         "查看 AI 报告 →",
@@ -434,7 +526,19 @@ impl SpaceCleanerApp {
                                         cx,
                                         |a, _| {
                                             a.show_inspector = true;
-                                            a.show_result = true;
+                                            a.insights.dialogue.open = false;
+                                            if a.analysis_target.is_some()
+                                                && a.assistant.current.is_some()
+                                            {
+                                                a.assistant.history_open = false;
+                                                a.show_result = true;
+                                                a.assistant.expanded = true;
+                                            } else if !a.assistant.history.is_empty() {
+                                                a.open_report(0);
+                                            } else {
+                                                a.assistant.history_open = false;
+                                                a.ai_smart_clean();
+                                            }
                                         },
                                     )),
                             );
@@ -744,6 +848,22 @@ impl SpaceCleanerApp {
                             }
                             if !pending {
                                 buttons = buttons.child(self.direct_button(idx, t, cx));
+                                if !self.scans.restored
+                                    && item.action != CleanupActionKind::MoveAndJunction
+                                    && self.can_junction_relocate(item.node)
+                                {
+                                    let j_node = item.node;
+                                    buttons = buttons.child(
+                                        btn(
+                                            format!("junction-item-{idx}"),
+                                            "🔗 迁至他盘+软链接…",
+                                            t,
+                                            cx,
+                                            move |a, _| a.review_junction_node(j_node),
+                                        )
+                                        .text_color(t.accent),
+                                    );
+                                }
                             }
                             if pending || !self.ai_only {
                                 buttons = buttons.child(Self::pending_button(
@@ -887,7 +1007,25 @@ impl SpaceCleanerApp {
                         body=body.child(note("包含已下载的依赖包。下次构建需要联网；如果仓库不再提供这些包，项目可能无法构建。",t).text_color(t.warning));
                     }
                 }
-                if plan.backup > 0 {
+                let junctions: Vec<_> = jobs
+                    .iter()
+                    .filter(|j| j.action == CleanupActionKind::MoveAndJunction)
+                    .collect();
+                if !junctions.is_empty() {
+                    if junctions.len() == jobs.len() {
+                        confirm_label = "确认迁移并建软链接";
+                    }
+                    body = body.child(
+                        card(t)
+                            .bg(t.accent_soft)
+                            .child(heading("跨盘迁移 + NTFS 系统软链接（Junction）", t))
+                            .child(note(
+                                "将目录完整迁移到空间充足的另一块 NTFS 磁盘（SpaceCleanerMoved），并在原路径建立系统软链接：原盘立即腾出空间，软件后续新生成的缓存会自动落到目标盘。随时可在「清理记录 → 跨盘软链接迁移记录」无损迁回。",
+                                t,
+                            )),
+                    );
+                }
+                if plan.backup > 0 && junctions.is_empty() {
                     body = body.child(note(
                         "其他盘空间不足时会保留原文件。转存后可在「清理记录 → 跨盘转存记录」还原。",
                         t,
@@ -969,6 +1107,24 @@ impl SpaceCleanerApp {
                     "还原这个项目？".into()
                 }
             }
+            Confirmation::Junction { manifest } => {
+                confirm_label = "确认迁回原盘";
+                body = body
+                    .child(heading(
+                        format!("原路径：{}", manifest.original_path),
+                        t,
+                    ))
+                    .child(note(format!("目标盘存储：{}", manifest.target_path), t))
+                    .child(note(
+                        format!("数据大小：{}", format_bytes(manifest.size_bytes)),
+                        t,
+                    ))
+                    .child(note(
+                        "将先解除原路径软链接并把数据完整拷回原盘，完成后删除目标盘副本。请确保相关软件已关闭且原盘有足够可用空间。",
+                        t,
+                    ));
+                "确认迁回原盘并解除软链接？".into()
+            }
             Confirmation::Backup { manifest, restore } => {
                 body = body.child(note(manifest.backup_dir.clone(), t)).children(
                     manifest
@@ -1025,8 +1181,8 @@ impl SpaceCleanerApp {
                                     Confirmation::Recycle {
                                         permanent: false,
                                         ..
-                                    }
-                                ),
+                                    } | Confirmation::Junction { .. }
+                                ) && confirm_label != "确认迁移并建软链接",
                                 |el| el.bg(t.danger),
                             ),
                         ),

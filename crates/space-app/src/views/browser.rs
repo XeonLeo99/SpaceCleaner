@@ -963,11 +963,28 @@ impl SpaceCleanerApp {
             popup.child(note("已保护或忽略 · 设置中管理", t).px(px(8.)).py(px(4.)))
         } else if let Some(reason) = check_hard_redline(&path) {
             popup.child(note(reason, t).text_color(t.danger).px(px(8.)).py(px(4.)))
-        } else if id != tree.root && (!n.is_dir() || classify_path(&path).is_some()) {
-            popup
-                .child(div().h(px(1.)).w_full().my(px(2.)).bg(t.border))
-                .child(self.queue_button(id, &path, t, cx).w_full())
         } else {
+            let can_clean = id != tree.root && (!n.is_dir() || classify_path(&path).is_some());
+            let can_junction = !self.scans.restored && self.can_junction_relocate(id);
+            if can_clean || can_junction {
+                popup = popup.child(div().h(px(1.)).w_full().my(px(2.)).bg(t.border));
+            }
+            if can_clean {
+                popup = popup.child(self.queue_button(id, &path, t, cx).w_full());
+            }
+            if can_junction {
+                popup = popup.child(
+                    ghost(
+                        "ctx-junction",
+                        "🔗 跨盘迁移（建软链接）…",
+                        t,
+                        cx,
+                        move |a, _| a.review_junction_node(id),
+                    )
+                    .w_full()
+                    .text_color(t.accent),
+                );
+            }
             popup
         }
     }

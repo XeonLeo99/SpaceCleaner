@@ -16,7 +16,9 @@ impl ReviewGroup {
         match item.action {
             CleanupActionKind::PurgeBuildCache if item.rebuildable() => Self::Rebuild,
             CleanupActionKind::PurgeBuildCache => Self::Download,
-            CleanupActionKind::BackupAndClean => Self::Transfer,
+            CleanupActionKind::MoveAndJunction | CleanupActionKind::BackupAndClean => {
+                Self::Transfer
+            }
             _ if item.manual_file() => Self::File,
             _ => Self::Other,
         }

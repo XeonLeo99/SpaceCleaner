@@ -612,6 +612,18 @@ impl SpaceCleanerApp {
         {
             tools = tools.child(self.queue_button(id, &path, t, cx));
         }
+        if !self.scans.restored && self.can_junction_relocate(id) {
+            tools = tools.child(
+                btn(
+                    format!("sel-junction-{id}"),
+                    "🔗 迁移并建软链接…",
+                    t,
+                    cx,
+                    move |a, _| a.review_junction_node(id),
+                )
+                .text_color(t.accent),
+            );
+        }
         if root {
             tools = tools.child(ghost("scan-report", "导出报告", t, cx, |a, cx| {
                 a.export_scan(cx)
@@ -727,6 +739,21 @@ impl SpaceCleanerApp {
         }
         let mut actions = row().gap(px(4.));
         actions = actions.child(self.direct_button(idx, t, cx));
+        if !self.scans.restored
+            && item.action != CleanupActionKind::MoveAndJunction
+            && self.can_junction_relocate(node)
+        {
+            actions = actions.child(
+                btn(
+                    format!("sug-junction-{idx}"),
+                    "🔗 迁移软链接…",
+                    t,
+                    cx,
+                    move |a, _| a.review_junction_node(node),
+                )
+                .text_color(t.accent),
+            );
+        }
         actions = actions.child(
             ghost(format!("open-{idx}"), "定位", t, cx, move |a, _| {
                 a.ctx_open_folder(node)

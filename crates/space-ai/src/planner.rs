@@ -192,7 +192,8 @@ fn priority(item: &Candidate) -> (usize, u8, Reverse<u64>, usize) {
         CleanupActionKind::Official(_) | CleanupActionKind::PurgeBuildCache => 0,
         CleanupActionKind::RecycleContents => 1,
         CleanupActionKind::RecycleBin => 2,
-        CleanupActionKind::BackupAndClean => 3,
+        CleanupActionKind::MoveAndJunction => 3,
+        CleanupActionKind::BackupAndClean => 4,
     };
     (risk(item.tier), effect, Reverse(item.bytes), item.index)
 }
@@ -275,7 +276,9 @@ pub fn alternative(candidates: &[Candidate], options: &Constraints, previous: &[
             CleanupActionKind::RecycleBin | CleanupActionKind::RecycleContents => {
                 &mut result.recyclable
             }
-            CleanupActionKind::BackupAndClean => &mut result.backup,
+            CleanupActionKind::MoveAndJunction | CleanupActionKind::BackupAndClean => {
+                &mut result.backup
+            }
         };
         *bucket = bucket.saturating_add(item.bytes);
     }

@@ -22,7 +22,8 @@ use gpui::{
 };
 use space_ai::cleaner::{
     BackupManifest, CleanupActionKind, CleanupBatchReport, CleanupJobItem, CleanupProgress,
-    OfficialCmd, RecycleEntry, delete_backup, execute_scanned_batch, list_backups, restore_backup,
+    JunctionManifest, OfficialCmd, RecycleEntry, delete_backup, execute_scanned_batch,
+    junction_is_active, list_backups, list_junctions, restore_backup, restore_junction,
 };
 use space_ai::client::{
     AiAnalysisResult, RemoteBalanceResult, fetch_remote_models, query_remote_balance,
@@ -197,6 +198,11 @@ pub(crate) enum AsyncAiMsg {
         backups: Vec<BackupManifest>,
         drives: Vec<DriveInfo>,
     },
+    JunctionOpDone {
+        result: Result<String, String>,
+        junctions: Vec<JunctionManifest>,
+        drives: Vec<DriveInfo>,
+    },
     RecycleListed(u64, Result<(Vec<RecycleEntry>, usize), String>),
     RecycleOpDone {
         result: Result<(), String>,
@@ -327,8 +333,10 @@ pub struct SpaceCleanerApp {
     pub(crate) cleanup_busy: bool,
     pub(crate) running_blockers: Vec<String>,
     pub(crate) backups: Vec<BackupManifest>,
+    pub(crate) junctions: Vec<JunctionManifest>,
     pub(crate) recycle: recycle::RecycleState,
     pub(crate) show_transfers: bool,
+    pub(crate) show_junctions: bool,
 }
 
 pub(crate) const DUP_MIN_PRESETS: &[(u64, &str)] = &[
@@ -391,6 +399,7 @@ impl SpaceCleanerApp {
             },
         );
         let backups = list_backups();
+        let junctions = list_junctions();
         let (async_tx, async_rx) = mpsc::channel();
 
         let (left, right) = persisted.panel_widths.unwrap_or((200., 360.));
@@ -526,8 +535,10 @@ impl SpaceCleanerApp {
             cleanup_busy: false,
             running_blockers: Vec::new(),
             backups,
+            junctions,
             recycle: Default::default(),
             show_transfers: false,
+            show_junctions: false,
         };
 
         cx.spawn(async move |this, cx| {

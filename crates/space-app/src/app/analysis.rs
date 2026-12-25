@@ -116,6 +116,16 @@ impl SpaceCleanerApp {
                 self.after_cleanup(drives, backups);
                 self.set_notice(result.unwrap_or_else(|e| format!("备份操作失败：{e}")));
             }
+            AsyncAiMsg::JunctionOpDone {
+                result,
+                junctions,
+                drives,
+            } => {
+                self.junctions = junctions;
+                let backups = self.backups.clone();
+                self.after_cleanup(drives, backups);
+                self.set_notice(result.unwrap_or_else(|e| format!("软链接迁回失败：{e}")));
+            }
             AsyncAiMsg::RecycleListed(epoch, result) => self.recycle.install(epoch, result),
             AsyncAiMsg::RecycleOpDone {
                 result,

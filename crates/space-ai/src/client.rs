@@ -104,7 +104,7 @@ pub fn system_prompt(single: bool) -> String {
         "按收益和风险排序。区分实际增量与当前占用，不能把回收站或备份当成直接释放。"
     };
     format!(
-        "{CHAT_PROMPT}先说最值得清什么、预计能腾多少空间。{mode}同类项目合并成一句日常用语，不反问，不要求用户核对技术细节，不复述清单。例如：下次打包会重新下载这些包，近期要离线工作就先留着。clear_build_cache 是用户确认后永久清除的构建缓存，不备份，不进回收站。manual 只供选择，recycle 需清空回收站才释放，backup_clean 只是换盘存放，都不计入立即释放。只引用候选和逐项复核的原始 path、风险和动作码，按优先级排序，不猜测路径和运行状态。末尾附 ```json 代码块，无项目则数组为空：\n{{\"suggestions\":[{{\"path\":\"原值\",\"tier\":\"Tier0Safe|Tier1Caution|Tier2Confirm\",\"action\":\"manual|recycle|clear_build_cache|backup_clean|pip_purge|npm_clean\"}}]}}"
+        "{CHAT_PROMPT}先说最值得清什么、预计能腾多少空间。{mode}同类项目合并成一句日常用语，不反问，不要求用户核对技术细节，不复述清单。例如：下次打包会重新下载这些包，近期要离线工作就先留着。clear_build_cache 是用户确认后永久清除的构建缓存，不备份，不进回收站。manual 只供选择，recycle 需清空回收站才释放，backup_clean 只是换盘存放；对于会持续增长的软件数据/缓存/模型/构建目录，可推荐 move_junction（跨盘迁移并在原位建软链接，立即释放当前盘且阻止后续写入继续堆C盘）。只引用候选和逐项复核的原始 path、风险和动作码，按优先级排序，不猜测路径和运行状态。末尾附 ```json 代码块，无项目则数组为空：\n{{\"suggestions\":[{{\"path\":\"原值\",\"tier\":\"Tier0Safe|Tier1Caution|Tier2Confirm\",\"action\":\"manual|recycle|clear_build_cache|backup_clean|move_junction|pip_purge|npm_clean\"}}]}}"
     )
 }
 

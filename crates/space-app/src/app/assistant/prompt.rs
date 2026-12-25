@@ -134,6 +134,7 @@ pub(super) fn prepare(
                 match c.action {
                     CleanupActionKind::RecycleBin | CleanupActionKind::RecycleContents => "recycle",
                     CleanupActionKind::BackupAndClean => "backup_clean",
+                    CleanupActionKind::MoveAndJunction => "move_junction",
                     CleanupActionKind::PurgeBuildCache => "clear_build_cache",
                     CleanupActionKind::Official(OfficialCmd::PipCachePurge) => "pip_purge",
                     CleanupActionKind::Official(OfficialCmd::NpmCacheClean) => "npm_clean",

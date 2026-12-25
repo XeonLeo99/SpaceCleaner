@@ -17,6 +17,9 @@ pub(crate) enum Confirmation {
         manifest: BackupManifest,
         restore: bool,
     },
+    Junction {
+        manifest: JunctionManifest,
+    },
     Command(OfficialCmd),
     Recycle {
         entry: space_ai::cleaner::RecycleEntry,
@@ -672,6 +675,108 @@ impl SpaceCleanerApp {
         }
     }
 
+    pub(crate) fn has_other_ntfs_drive(&self, path: &Path) -> bool {
+        let Some(src_letter) = path.to_string_lossy().chars().next() else {
+            return false;
+        };
+        if !path
+            .to_string_lossy()
+            .as_bytes()
+            .get(1)
+            .is_some_and(|&b| b == b':')
+        {
+            return false;
+        }
+        let src_ntfs = self.drives.iter().any(|d| {
+            d.letter.eq_ignore_ascii_case(&src_letter) && d.fs_name.eq_ignore_ascii_case("NTFS")
+        });
+        src_ntfs
+            && self.drives.iter().any(|d| {
+                !d.letter.eq_ignore_ascii_case(&src_letter)
+                    && d.fs_name.eq_ignore_ascii_case("NTFS")
+            })
+    }
+
+    pub(crate) fn can_junction_relocate(&self, id: u32) -> bool {
+        let Some(tree) = &self.tree else {
+            return false;
+        };
+        let Some(vals) = &self.full_values else {
+            return false;
+        };
+        let Some(node) = tree.nodes.get(id as usize) else {
+            return false;
+        };
+        if id == tree.root || !node.is_dir() || node.is_pseudo() || vals.size[id as usize] == 0 {
+            return false;
+        }
+        let path = tree.path_of(id);
+        !self.blocked(&path)
+            && space_ai::rules::check_junction_eligible(&path).is_ok()
+            && self.has_other_ntfs_drive(&path)
+    }
+
+    pub(crate) fn review_junction_node(&mut self, id: u32) {
+        self.context_menu = None;
+        if self.ai_progress.is_some() {
+            self.set_notice("请先完成当前分析");
+            return;
+        }
+        if self.scans.restored {
+            self.set_notice("这是缓存的扫描结果，请先按 F5 刷新后复核目录");
+            return;
+        }
+        if self.active_dupes.is_some() {
+            self.set_notice("查重仍在进行，请等待副本核验完成");
+            return;
+        }
+        if self.cleanup_busy || self.active_scan.is_some() || self.stale_tree {
+            return;
+        }
+        let (Some(tree), Some(vals)) = (&self.tree, &self.full_values) else {
+            return;
+        };
+        let path = tree.path_of(id);
+        if id == tree.root || !tree.nodes[id as usize].is_dir() || self.blocked(&path) {
+            self.set_notice("该目录受保护或不支持跨盘软链接迁移");
+            return;
+        }
+        if let Err(reason) = space_ai::rules::check_junction_eligible(&path) {
+            self.set_notice(reason);
+            return;
+        }
+        if !self.has_other_ntfs_drive(&path) {
+            self.set_notice("需要至少另一块 NTFS 磁盘才能迁移并建立系统软链接");
+            return;
+        }
+        let n = &tree.nodes[id as usize];
+        let identity = match file_identity(&path) {
+            Ok(id) => id,
+            Err(e) => {
+                self.set_notice(format!("无法核对目录身份或目录已是软链接：{e}"));
+                return;
+            }
+        };
+        let job = CleanupJobItem {
+            title: format!("{} · 跨盘软链接", n.name()),
+            path,
+            estimated_bytes: vals.size[id as usize],
+            action: CleanupActionKind::MoveAndJunction,
+            scanned: Some(space_ai::cleaner::ScannedTarget {
+                is_dir: true,
+                modified: n.mtime,
+                len: n.apparent,
+                identity: Some(identity),
+            }),
+        };
+        if let Err(e) = validate_jobs(tree, std::slice::from_ref(&job), &self.dup_groups) {
+            self.set_notice(e);
+            return;
+        }
+        self.running_blockers = space_ai::cleaner::job_blockers(std::slice::from_ref(&job));
+        self.confirmation = Some(Confirmation::Jobs(vec![job]));
+    }
+
     pub(crate) fn review_by_index(&mut self, idx: usize) {
         self.context_menu = None;
         if self.ai_progress.is_some() {
@@ -876,12 +981,38 @@ impl SpaceCleanerApp {
             )],
             Confirmation::Command(c) => vec![c.label().into()],
             Confirmation::Backup { manifest, .. } => vec![manifest.id.clone()],
+            Confirmation::Junction { manifest } => vec![format!("软链接迁回 · {}", manifest.id)],
         };
         if let Err(e) = write_private("operation.pending", &intent) {
             self.set_notice(format!("无法记录文件操作，已停止：{e}"));
             return;
         }
         let jobs = match action {
+            Confirmation::Junction { manifest } => {
+                if overlaps(
+                    Path::new(&manifest.original_path),
+                    &self.persisted.prefs.protected,
+                ) {
+                    let _ = std::fs::remove_file(log);
+                    self.set_notice("原路径已被加入保护范围");
+                    return;
+                }
+                self.cleanup_busy = true;
+                self.cleanup_progress = Default::default();
+                let progress = self.cleanup_progress.clone();
+                self.set_notice("正在将数据迁回原盘并解除软链接…");
+                std::thread::spawn(move || {
+                    let result = restore_junction(&manifest, &progress)
+                        .map(|bytes| format!("已迁回原盘并解除软链接（{}）", format_bytes(bytes)))
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(AsyncAiMsg::JunctionOpDone {
+                        result,
+                        drives: list_windows_drives(),
+                        junctions: list_junctions(),
+                    });
+                });
+                return;
+            }
             Confirmation::Backup { manifest, restore } => {
                 if restore
                     && manifest.items.iter().any(|i| {
@@ -984,18 +1115,37 @@ impl SpaceCleanerApp {
                     return;
                 }
                 for job in &jobs {
-                    if self.blocked(&job.path)
-                        || !self
-                            .cleanup_items
-                            .iter()
-                            .position(|i| Path::new(&i.path) == job.path)
-                            .is_some_and(|idx| self.retention_allows(idx))
-                        || !tree
-                            .find_node_by_path(&job.path)
-                            .and_then(|id| candidate(tree, vals, id, true))
-                            .is_some_and(|c| {
-                                c.action == job.action && c.bytes == job.estimated_bytes
-                            })
+                    if self.blocked(&job.path) {
+                        let _ = std::fs::remove_file(log);
+                        self.set_notice("路径已受保护或被忽略，请重新扫描");
+                        return;
+                    }
+                    if let Some(idx) = self
+                        .cleanup_items
+                        .iter()
+                        .position(|i| Path::new(&i.path) == job.path)
+                        && !self.retention_allows(idx)
+                    {
+                        let _ = std::fs::remove_file(log);
+                        self.set_notice("路径受当前保留条件限制，请重新核对");
+                        return;
+                    }
+                    if job.action == CleanupActionKind::MoveAndJunction {
+                        let valid_dir = tree.find_node_by_path(&job.path).is_some_and(|id| {
+                            id != tree.root
+                                && tree.nodes[id as usize].is_dir()
+                                && vals.size[id as usize] == job.estimated_bytes
+                        }) && space_ai::rules::check_junction_eligible(&job.path)
+                            .is_ok();
+                        if !valid_dir {
+                            let _ = std::fs::remove_file(log);
+                            self.set_notice("目录已变化或不符合跨盘软链接条件，请重新扫描");
+                            return;
+                        }
+                    } else if !tree
+                        .find_node_by_path(&job.path)
+                        .and_then(|id| candidate(tree, vals, id, true))
+                        .is_some_and(|c| c.action == job.action && c.bytes == job.estimated_bytes)
                     {
                         let _ = std::fs::remove_file(log);
                         self.set_notice("清理规则或目标已改变，请重新扫描");
@@ -1030,6 +1180,7 @@ impl SpaceCleanerApp {
         self.insights.plan = None;
         self.drives = drives;
         self.backups = backups;
+        self.junctions = list_junctions();
         self.cleanup_busy = false;
         self.close_pending = false;
         let _ =

@@ -79,6 +79,9 @@ impl Parent {
                 "Windows 内核崩溃堆栈系统日志（禁止删除）"
             }
             "spacecleanerbackups" => "清理备份，请从备份管理操作",
+            "spacecleanermoved" => {
+                "跨盘软链接迁移存储目录，请通过「清理记录 → 跨盘软链接迁移」还原"
+            }
             "program files" => "已安装应用程序主目录",
             "program files (x86)" => "已安装 32 位应用程序主目录",
             "driverstore" => "Windows 现役驱动仓库",
@@ -135,6 +138,43 @@ impl Parent {
 /// Unbypassable redline check. Also rejects parent traversal (`..`) segments.
 pub fn check_hard_redline(path: &Path) -> Option<&'static str> {
     Parent::at(&path.to_string_lossy().to_lowercase()).err()
+}
+
+/// Validates that a directory is safe for cross-drive move + NTFS junction relocation.
+pub fn check_junction_eligible(path: &Path) -> Result<(), &'static str> {
+    if let Some(reason) = check_hard_redline(path) {
+        return Err(reason);
+    }
+    let s = path.to_string_lossy().replace('/', "\\");
+    let bytes = s.as_bytes();
+    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+        return Err("仅支持固定盘符路径的跨盘软链接迁移");
+    }
+    let parts: Vec<&str> = s[2..]
+        .split('\\')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.len() < 2 {
+        return Err("禁止对盘符根目录或顶层系统目录建立软链接");
+    }
+    if let Some(last) = parts.last().map(|p| p.to_ascii_lowercase())
+        && matches!(
+            last.as_str(),
+            "users"
+                | "public"
+                | "default"
+                | "appdata"
+                | "local"
+                | "roaming"
+                | "locallow"
+                | "programdata"
+                | "windows"
+        )
+    {
+        return Err("不能直接迁移用户配置或系统父级目录，请选择具体子目录");
+    }
+    Ok(())
 }
 
 pub fn classify_path(path: &Path) -> Option<RuleMatch> {
@@ -1189,5 +1229,21 @@ mod tests {
         assert!(check_hard_redline(Path::new(r"C:\hiberfil.sys")).is_some());
         assert!(check_hard_redline(Path::new(r"D:\swapfile.sys")).is_some());
         assert!(check_hard_redline(Path::new(r"D:\Temp\pagefile.sys")).is_none());
+    }
+
+    #[test]
+    fn junction_eligibility_blocks_system_roots_and_allows_app_subfolders() {
+        assert!(check_junction_eligible(Path::new(r"C:\")).is_err());
+        assert!(check_junction_eligible(Path::new(r"C:\Users")).is_err());
+        assert!(check_junction_eligible(Path::new(r"C:\Users\alice\AppData")).is_err());
+        assert!(check_junction_eligible(Path::new(r"C:\Users\alice\AppData\Local")).is_err());
+        assert!(check_junction_eligible(Path::new(r"C:\Windows\Temp")).is_err());
+        assert!(check_junction_eligible(Path::new(r"D:\SpaceCleanerMoved\link_1")).is_err());
+        assert!(check_junction_eligible(Path::new(r"C:\Users\alice\.cargo")).is_ok());
+        assert!(check_junction_eligible(Path::new(r"C:\Users\alice\.ollama\models")).is_ok());
+        assert!(
+            check_junction_eligible(Path::new(r"C:\Users\alice\AppData\Local\Google\Chrome"))
+                .is_ok()
+        );
     }
 }
