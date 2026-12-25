@@ -111,7 +111,7 @@ fn pill_shadow(t: AppleTheme) -> Vec<gpui::BoxShadow> {
             .inset(),
     ]
 }
-/// Secondary button: soft neutral surface, NO harsh dark stroke.
+/// Secondary button: crisp neutral surface with distinct hover/press feedback.
 fn btn(
     id: impl Into<SharedString>,
     text: impl Into<SharedString>,
@@ -119,21 +119,27 @@ fn btn(
     cx: &mut Context<SpaceCleanerApp>,
     action: impl Fn(&mut SpaceCleanerApp, &mut Context<SpaceCleanerApp>) + 'static,
 ) -> Stateful<Div> {
+    let dark = t.mode == ThemeMode::Dark;
+    let hover_bg = t.text.opacity(if dark { 0.14 } else { 0.085 });
+    let active_bg = t.text.opacity(if dark { 0.22 } else { 0.15 });
+    let hover_border = t.border_strong;
     div()
         .id(id.into())
         .min_w_0()
         .max_w_full()
         .flex_shrink_0()
-        .px(px(4. + t.spacing))
-        .py(px(t.spacing - 0.5))
+        .px(px(5. + t.spacing))
+        .py(px(t.spacing))
         .rounded(px(8.))
         .bg(t.button_bg)
+        .border_1()
+        .border_color(t.border)
         .text_xs()
         .text_color(t.text)
         .truncate()
         .cursor_pointer()
-        .hover(|s| s.opacity(0.88))
-        .active(|s| s.opacity(0.75))
+        .hover(move |s| s.bg(hover_bg).border_color(hover_border))
+        .active(move |s| s.bg(active_bg))
         .on_click(cx.listener(move |app, _, _, cx| {
             cx.stop_propagation();
             app.active_field = ActiveField::None;
@@ -150,15 +156,16 @@ fn ghost(
     cx: &mut Context<SpaceCleanerApp>,
     action: impl Fn(&mut SpaceCleanerApp, &mut Context<SpaceCleanerApp>) + 'static,
 ) -> Stateful<Div> {
-    let hover_bg = t.text.opacity(0.055);
-    let active_bg = t.text.opacity(0.095);
+    let dark = t.mode == ThemeMode::Dark;
+    let hover_bg = t.text.opacity(if dark { 0.09 } else { 0.06 });
+    let active_bg = t.text.opacity(if dark { 0.16 } else { 0.12 });
     let hover_fg = t.text;
     div()
         .id(id.into())
         .min_w_0()
         .max_w_full()
         .flex_shrink_0()
-        .px(px(3. + t.spacing))
+        .px(px(4. + t.spacing))
         .py(px(t.spacing - 0.5))
         .rounded(px(7.))
         .bg(gpui::rgba(0))
@@ -167,7 +174,7 @@ fn ghost(
         .truncate()
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
-        .active(move |s| s.bg(active_bg))
+        .active(move |s| s.bg(active_bg).text_color(hover_fg))
         .on_click(cx.listener(move |app, _, _, cx| {
             cx.stop_propagation();
             app.active_field = ActiveField::None;
@@ -184,13 +191,15 @@ fn link_btn(
     cx: &mut Context<SpaceCleanerApp>,
     action: impl Fn(&mut SpaceCleanerApp, &mut Context<SpaceCleanerApp>) + 'static,
 ) -> Stateful<Div> {
+    let dark = t.mode == ThemeMode::Dark;
     let hover_bg = t.accent_soft;
+    let active_bg = t.accent.opacity(if dark { 0.28 } else { 0.18 });
     div()
         .id(id.into())
         .min_w_0()
         .max_w_full()
         .flex_shrink_0()
-        .px(px(2. + t.spacing))
+        .px(px(3. + t.spacing))
         .py(px(t.spacing - 1.))
         .rounded(px(7.))
         .bg(gpui::rgba(0))
@@ -199,6 +208,7 @@ fn link_btn(
         .truncate()
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
+        .active(move |s| s.bg(active_bg))
         .on_click(cx.listener(move |app, _, _, cx| {
             cx.stop_propagation();
             app.active_field = ActiveField::None;
@@ -216,7 +226,7 @@ fn seg_track(t: AppleTheme) -> Div {
         .rounded(px(9.))
         .bg(t.card_muted)
 }
-/// Authentic Apple Segmented Control item: unselected is 100% transparent; selected floats cleanly.
+/// Authentic Apple Segmented Control item: unselected is transparent until hovered/pressed.
 fn seg_item(
     id: impl Into<SharedString>,
     text: impl Into<SharedString>,
@@ -225,6 +235,9 @@ fn seg_item(
     cx: &mut Context<SpaceCleanerApp>,
     action: impl Fn(&mut SpaceCleanerApp, &mut Context<SpaceCleanerApp>) + 'static,
 ) -> Stateful<Div> {
+    let dark = t.mode == ThemeMode::Dark;
+    let hover_bg = t.text.opacity(if dark { 0.08 } else { 0.05 });
+    let press_bg = t.accent_soft;
     let hover_fg = t.text;
     div()
         .id(id.into())
@@ -245,7 +258,20 @@ fn seg_item(
         .text_color(if active { t.text } else { t.text_secondary })
         .truncate()
         .cursor_pointer()
-        .hover(move |s| s.text_color(hover_fg))
+        .hover(move |s| {
+            if active {
+                s.text_color(hover_fg)
+            } else {
+                s.bg(hover_bg).text_color(hover_fg)
+            }
+        })
+        .active(move |s| {
+            if active {
+                s.opacity(0.86)
+            } else {
+                s.bg(press_bg).text_color(hover_fg)
+            }
+        })
         .on_click(cx.listener(move |app, _, _, cx| {
             cx.stop_propagation();
             app.active_field = ActiveField::None;
@@ -255,9 +281,23 @@ fn seg_item(
         .child(text.into())
 }
 fn primary(b: Stateful<Div>, t: AppleTheme) -> Stateful<Div> {
+    let dark = t.mode == ThemeMode::Dark;
+    let hover_bg = if dark {
+        gpui::rgb(0x2894ff)
+    } else {
+        gpui::rgb(0x0064c8)
+    };
+    let active_bg = if dark {
+        gpui::rgb(0x006ce0)
+    } else {
+        gpui::rgb(0x004ea0)
+    };
     b.bg(t.primary_bg)
+        .border_color(gpui::rgba(0))
         .text_color(gpui::rgb(0xffffff))
         .font_weight(gpui::FontWeight::SEMIBOLD)
+        .hover(move |s| s.bg(hover_bg).border_color(gpui::rgba(0)))
+        .active(move |s| s.bg(active_bg))
 }
 fn scroll(id: impl Into<SharedString>) -> Stateful<Div> {
     div()

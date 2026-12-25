@@ -13,6 +13,144 @@ pub(super) fn action_label(action: CleanupActionKind) -> &'static str {
 }
 
 impl SpaceCleanerApp {
+    fn cleanup_item_row(
+        &self,
+        idx: usize,
+        pending: bool,
+        locked: bool,
+        t: AppleTheme,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let item = &self.cleanup_items[idx];
+        let path = PathBuf::from(&item.path);
+        let dark = t.mode == ThemeMode::Dark;
+        let selected_bg = t.accent.opacity(if dark { 0.20 } else { 0.10 });
+        let hover_bg = if item.selected {
+            selected_bg
+        } else {
+            t.text.opacity(if dark { 0.045 } else { 0.028 })
+        };
+        let mut item_row = column()
+            .id(SharedString::from(format!("clean-row-{idx}")))
+            .relative()
+            .w_full()
+            .gap(px(t.spacing))
+            .px(px(14.))
+            .py(px(10.))
+            .bg(if item.selected {
+                selected_bg
+            } else {
+                gpui::rgba(0)
+            })
+            .hover(move |s| s.bg(hover_bg))
+            .when(item.selected, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top(px(6.))
+                        .bottom(px(6.))
+                        .w(px(3.))
+                        .rounded_r(px(3.))
+                        .bg(t.accent),
+                )
+            })
+            .child(
+                row()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        row()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(6.))
+                            .child(badge(item.tier, t))
+                            .child(heading(item.title.clone(), t).truncate()),
+                    )
+                    .child(
+                        label(format_bytes(item.bytes), t)
+                            .flex_shrink_0()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(if item.selected { t.accent } else { t.text }),
+                    ),
+            )
+            .child(
+                label(item.path.clone(), t)
+                    .text_ellipsis_middle()
+                    .id(SharedString::from(format!("full-path-{idx}")))
+                    .tooltip(tooltip(item.path.clone(), t)),
+            )
+            .child(note(item.side_effect.clone(), t))
+            .child(
+                note(
+                    format!("{} · {}", item.source, action_label(item.action)),
+                    t,
+                )
+                .text_color(t.accent),
+            );
+        if self.ai_manual.contains(&item.node) {
+            item_row = item_row
+                .child(note("模型与本地规则有分歧，已关闭快捷清理。", t).text_color(t.warning));
+        }
+        let mut buttons = row().gap(px(4.)).child(ghost(
+            format!("clean-open-{idx}"),
+            "定位",
+            t,
+            cx,
+            move |_, _| {
+                let _ = open_in_explorer(&path);
+            },
+        ));
+        if !locked {
+            let p = PathBuf::from(&item.path);
+            buttons = buttons.child(ghost(
+                format!("ignore-{idx}"),
+                "忽略",
+                t,
+                cx,
+                move |a, _| a.exclude_path(p.clone(), false),
+            ));
+            if !pending && self.ai_only {
+                buttons = buttons.child(ghost(
+                    format!("keep-review-{idx}"),
+                    "本次保留",
+                    t,
+                    cx,
+                    move |a, _| a.dismiss_finding(idx),
+                ));
+            }
+            if !pending {
+                buttons = buttons.child(self.direct_button(idx, t, cx));
+                if !self.scans.restored
+                    && item.action != CleanupActionKind::MoveAndJunction
+                    && self.can_junction_relocate(item.node)
+                {
+                    let j_node = item.node;
+                    buttons = buttons.child(
+                        btn(
+                            format!("junction-item-{idx}"),
+                            "🔗 迁至他盘+软链接…",
+                            t,
+                            cx,
+                            move |a, _| a.review_junction_node(j_node),
+                        )
+                        .text_color(t.accent),
+                    );
+                }
+            }
+            if pending || !self.ai_only {
+                buttons = buttons.child(Self::pending_button(
+                    format!("select-{idx}"),
+                    item.selected,
+                    t,
+                    cx,
+                    move |a| a.toggle_pending(idx),
+                ));
+            }
+        }
+        item_row.child(buttons)
+    }
+
     pub(super) fn direct_button(
         &self,
         idx: usize,
@@ -590,133 +728,87 @@ impl SpaceCleanerApp {
                             hero = hero.child(actions);
                         }
                         pane = pane.child(hero);
-
-                        let mut groups = group_list(t);
-                        let mut shown_groups = 0usize;
-                        for (g_idx, group) in CleanGroup::ALL.into_iter().enumerate() {
-                            let (g_count, g_bytes, sel_count, sel_bytes) = self.group_stats(group);
-                            if g_count == 0 {
-                                continue;
-                            }
-                            let is_first = shown_groups == 0;
-                            shown_groups += 1;
-                            let active_filter = self.smart_group == Some(group);
-                            let all_picked = sel_count == g_count;
-                            let hover_bg = t.text.opacity(0.035);
-                            groups = groups.child(
-                                row()
-                                    .id(SharedString::from(format!("clean-group-{g_idx}")))
-                                    .flex_nowrap()
-                                    .w_full()
-                                    .px(px(12.))
-                                    .py(px(9.))
-                                    .gap(px(10.))
-                                    .when(!is_first, |el| el.border_t_1().border_color(t.border))
-                                    .bg(if active_filter {
-                                        t.accent_soft
-                                    } else {
-                                        gpui::rgba(0)
-                                    })
-                                    .cursor_pointer()
-                                    .hover(move |el| el.bg(hover_bg))
-                                    .on_click(cx.listener(move |a, _, _, cx| {
-                                        a.smart_group = if a.smart_group == Some(group) {
-                                            None
-                                        } else {
-                                            Some(group)
-                                        };
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        column()
-                                            .flex_1()
-                                            .gap(px(2.))
-                                            .child(
-                                                row()
-                                                    .gap(px(6.))
-                                                    .child(heading(group.title(), t))
-                                                    .child(label(
-                                                        format!(
-                                                            "{g_count} 项 · {}",
-                                                            format_bytes(g_bytes)
-                                                        ),
-                                                        t,
-                                                    ))
-                                                    .when(sel_count > 0, |r| {
-                                                        r.child(
-                                                            label(
-                                                                format!(
-                                                                    "已选 {sel_count} 项 ({})",
-                                                                    format_bytes(sel_bytes)
-                                                                ),
-                                                                t,
-                                                            )
-                                                            .text_color(t.accent),
-                                                        )
-                                                    }),
-                                            )
-                                            .child(note(group.subtitle(), t)),
-                                    )
-                                    .when(!locked, |r| {
-                                        r.child(
-                                            btn(
-                                                format!("toggle-group-{g_idx}"),
-                                                if all_picked {
-                                                    "✓ 已全选"
-                                                } else if sel_count > 0 {
-                                                    "补全勾选"
-                                                } else {
-                                                    "勾选此类"
-                                                },
-                                                t,
-                                                cx,
-                                                move |a, _| a.toggle_clean_group(group),
-                                            )
-                                            .when(all_picked, |b| primary(b, t)),
-                                        )
-                                    }),
-                            );
-                        }
-                        if shown_groups > 0 {
-                            pane = pane
-                                .child(
-                                    row()
-                                        .justify_between()
-                                        .child(section_title(
-                                            "分类一键勾选 · 点击分类可筛选下方明细",
-                                            t,
-                                        ))
-                                        .when(self.smart_group.is_some(), |r| {
-                                            r.child(link_btn(
-                                                "clear-group-filter",
-                                                "显示全部分类",
-                                                t,
-                                                cx,
-                                                |a, _| a.smart_group = None,
-                                            ))
-                                        }),
-                                )
-                                .child(groups);
-                        }
                     }
-                    pane =
-                        pane.child(row().justify_between().child(note(summary, t)).child(ghost(
-                            "low-only",
-                            if self.low_only {
-                                "查看全部"
-                            } else {
-                                "只看低风险"
-                            },
-                            t,
-                            cx,
-                            |a, _| {
-                                a.low_only = !a.low_only;
-                                a.ai_only = false;
-                            },
-                        )));
+                    let all_open = !self.low_only
+                        && crate::app::smart_clean::CleanGroup::ALL
+                            .into_iter()
+                            .filter(|&g| self.group_stats(g).0 > 0)
+                            .all(|g| self.open_clean_groups.contains(&g));
+                    let toolbar = row().justify_between().child(note(summary, t)).child(
+                        row()
+                            .gap(px(4.))
+                            .when(!self.ai_only && !self.cleanup_items.is_empty(), |r| {
+                                r.child(ghost(
+                                    "toggle-all-groups",
+                                    if all_open {
+                                        "▾ 全部收起"
+                                    } else {
+                                        "▸ 展开全部明细"
+                                    },
+                                    t,
+                                    cx,
+                                    move |a, _| a.set_all_clean_groups_open(!all_open),
+                                ))
+                            })
+                            .child(
+                                ghost(
+                                    "low-only",
+                                    if self.low_only {
+                                        "✓ 只看低风险"
+                                    } else {
+                                        "只看低风险"
+                                    },
+                                    t,
+                                    cx,
+                                    |a, _| {
+                                        a.low_only = !a.low_only;
+                                        a.ai_only = false;
+                                        a.set_notice(if a.low_only {
+                                            "已筛选：只显示低风险安全清理项"
+                                        } else {
+                                            "已显示全部分类"
+                                        });
+                                    },
+                                )
+                                .when(self.low_only, |el| {
+                                    el.bg(t.accent_soft).text_color(t.accent)
+                                }),
+                            ),
+                    );
+                    pane = pane.child(toolbar);
                 }
                 if self.tree.is_none() {
-                    pane = pane.child(note("请选择磁盘或文件夹开始扫描。", t));
+                    let empty_card = card(t)
+                        .shadow(pill_shadow(t))
+                        .child(heading("尚未扫描任何磁盘", t))
+                        .child(note(
+                            "点击下方任意磁盘即可开始扫描，并体验“分类一键清理 + AI 深度体检”。",
+                            t,
+                        ));
+                    let mut drive_btns = row().gap(px(6.));
+                    for (i, d) in self.drives.iter().enumerate() {
+                        let diag_root = d.root.clone();
+                        let scan_root = d.root.clone();
+                        drive_btns = drive_btns
+                            .child(primary(
+                                btn(
+                                    format!("empty-ai-{i}"),
+                                    format!("✦ 扫描 {}: 并体检", d.letter),
+                                    t,
+                                    cx,
+                                    move |a, _| a.open_scope(diag_root.clone(), true),
+                                ),
+                                t,
+                            ))
+                            .child(btn(
+                                format!("empty-scan-{i}"),
+                                format!("仅扫描 {}:", d.letter),
+                                t,
+                                cx,
+                                move |a, _| a.open_scope(scan_root.clone(), false),
+                            ));
+                    }
+                    pane = pane.child(empty_card.child(drive_btns));
                 } else if !pending
                     && self.low_only
                     && !self
@@ -744,139 +836,189 @@ impl SpaceCleanerApp {
                         },
                         t,
                     ));
-                }
-                for tier in [
-                    RiskTier::Tier0Safe,
-                    RiskTier::Tier1Caution,
-                    RiskTier::Tier2Confirm,
-                ] {
-                    if !pending && self.low_only && tier != RiskTier::Tier0Safe {
-                        continue;
-                    }
-                    let rows: Vec<_> = self
-                        .cleanup_items
-                        .iter()
-                        .enumerate()
-                        .filter(|(idx, i)| {
-                            i.tier == tier
-                                && if pending {
-                                    i.selected
-                                } else {
-                                    (self.smart_group.is_none()
-                                        || self.smart_group
-                                            == Some(crate::app::smart_clean::CleanGroup::of(i)))
-                                        && (!self.ai_only
-                                            || if self.low_only {
-                                                self.ai_matches.contains(&i.path)
-                                            } else {
-                                                self.assistant.local_review.contains(idx)
-                                            })
-                                }
-                        })
-                        .collect();
-                    if rows.is_empty() {
-                        continue;
-                    }
-                    pane = pane.child(row().child(badge(tier, t)).child(note(
-                        format!(
-                            "{} 项 · 约 {}",
-                            rows.len(),
-                            format_bytes(rows.iter().map(|(_, i)| i.bytes).sum())
-                        ),
-                        t,
-                    )));
-                    for (idx, item) in rows {
-                        let path = PathBuf::from(&item.path);
-                        let mut item_card = card(t)
-                            .relative()
-                            .gap(px(t.spacing))
-                            .when(item.selected, |el| {
-                                el.bg(t.accent_soft).border_color(t.accent)
+                } else if !pending && !self.ai_only {
+                    // Accordion category cards: clicking any category expands/collapses its items inline.
+                    use crate::app::smart_clean::CleanGroup;
+                    let dark = t.mode == ThemeMode::Dark;
+                    let hdr_hover = t.text.opacity(if dark { 0.06 } else { 0.035 });
+                    let hdr_press = t.text.opacity(if dark { 0.11 } else { 0.07 });
+                    for (g_idx, group) in CleanGroup::ALL.into_iter().enumerate() {
+                        let items: Vec<(usize, &crate::app::SelectableCleanupItem)> = self
+                            .cleanup_items
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, i)| {
+                                CleanGroup::of(i) == group
+                                    && (!self.low_only || i.tier == RiskTier::Tier0Safe)
                             })
+                            .collect();
+                        if items.is_empty() {
+                            continue;
+                        }
+                        let (g_count, g_bytes, sel_count, sel_bytes) = if self.low_only {
+                            let c = items.len();
+                            let b: u64 = items.iter().map(|(_, i)| i.bytes).sum();
+                            let sc = items.iter().filter(|(_, i)| i.selected).count();
+                            let sb: u64 = items
+                                .iter()
+                                .filter(|(_, i)| i.selected)
+                                .map(|(_, i)| i.bytes)
+                                .sum();
+                            (c, b, sc, sb)
+                        } else {
+                            self.group_stats(group)
+                        };
+                        let is_open = self.low_only || self.open_clean_groups.contains(&group);
+                        let all_picked = sel_count == g_count && g_count > 0;
+
+                        let mut group_card = card(t)
+                            .p(px(0.))
+                            .gap(px(0.))
+                            .shadow(pill_shadow(t))
+                            .border_color(if is_open {
+                                t.accent.opacity(0.42)
+                            } else {
+                                t.border
+                            });
+
+                        let header = row()
+                            .id(SharedString::from(format!("acc-group-{g_idx}")))
+                            .flex_nowrap()
+                            .w_full()
+                            .px(px(14.))
+                            .py(px(11.))
+                            .gap(px(10.))
+                            .bg(if is_open {
+                                t.accent.opacity(if dark { 0.09 } else { 0.045 })
+                            } else {
+                                gpui::rgba(0)
+                            })
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hdr_hover))
+                            .active(move |s| s.bg(hdr_press))
+                            .on_click(cx.listener(move |a, _, _, cx| {
+                                a.toggle_clean_group_open(group);
+                                cx.notify();
+                            }))
                             .child(
-                                row()
-                                    .justify_between()
-                                    .child(heading(item.title.clone(), t))
-                                    .child(label(format_bytes(item.bytes), t)),
+                                div()
+                                    .w(px(22.))
+                                    .h(px(22.))
+                                    .flex_shrink_0()
+                                    .rounded(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(if is_open { t.accent_soft } else { t.card_muted })
+                                    .text_xs()
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(if is_open { t.accent } else { t.text_secondary })
+                                    .child(if is_open { "▾" } else { "▸" }),
                             )
                             .child(
-                                label(item.path.clone(), t)
-                                    .text_ellipsis_middle()
-                                    .id(SharedString::from(format!("full-path-{idx}")))
-                                    .tooltip(tooltip(item.path.clone(), t)),
+                                column()
+                                    .flex_1()
+                                    .gap(px(2.))
+                                    .child(
+                                        row()
+                                            .gap(px(6.))
+                                            .child(heading(group.title(), t))
+                                            .child(label(
+                                                format!("{g_count} 项 · {}", format_bytes(g_bytes)),
+                                                t,
+                                            ))
+                                            .when(sel_count > 0, |r| {
+                                                r.child(
+                                                    label(
+                                                        format!(
+                                                            "已选 {sel_count} 项 ({})",
+                                                            format_bytes(sel_bytes)
+                                                        ),
+                                                        t,
+                                                    )
+                                                    .px(px(6.))
+                                                    .py(px(1.))
+                                                    .rounded(px(5.))
+                                                    .bg(t.accent_soft)
+                                                    .text_color(t.accent),
+                                                )
+                                            }),
+                                    )
+                                    .child(note(group.subtitle(), t)),
                             )
-                            .child(note(item.side_effect.clone(), t))
-                            .child(
-                                note(
-                                    format!("{} · {}", item.source, action_label(item.action)),
-                                    t,
+                            .when(!locked, |r| {
+                                r.child(
+                                    btn(
+                                        format!("toggle-group-{g_idx}"),
+                                        if all_picked {
+                                            "✓ 已全选"
+                                        } else if sel_count > 0 {
+                                            "补全勾选"
+                                        } else {
+                                            "勾选此类"
+                                        },
+                                        t,
+                                        cx,
+                                        move |a, _| a.toggle_clean_group(group),
+                                    )
+                                    .when(all_picked, |b| primary(b, t)),
                                 )
-                                .text_color(t.accent),
-                            );
-                        if self.ai_manual.contains(&item.node) {
-                            item_card = item_card.child(
-                                note("模型与本地规则有分歧，已关闭快捷清理。", t)
-                                    .text_color(t.warning),
-                            );
+                            });
+                        group_card = group_card.child(header);
+                        if is_open {
+                            for (idx, _) in items {
+                                group_card = group_card.child(
+                                    self.cleanup_item_row(idx, pending, locked, t, cx)
+                                        .border_t_1()
+                                        .border_color(t.border),
+                                );
+                            }
                         }
-                        let mut buttons = row().gap(px(4.)).child(ghost(
-                            format!("clean-open-{idx}"),
-                            "定位",
+                        pane = pane.child(group_card);
+                    }
+                } else {
+                    for tier in [
+                        RiskTier::Tier0Safe,
+                        RiskTier::Tier1Caution,
+                        RiskTier::Tier2Confirm,
+                    ] {
+                        if !pending && self.low_only && tier != RiskTier::Tier0Safe {
+                            continue;
+                        }
+                        let rows: Vec<_> = self
+                            .cleanup_items
+                            .iter()
+                            .enumerate()
+                            .filter(|(idx, i)| {
+                                i.tier == tier
+                                    && if pending {
+                                        i.selected
+                                    } else if self.low_only {
+                                        self.ai_matches.contains(&i.path)
+                                    } else {
+                                        self.assistant.local_review.contains(idx)
+                                    }
+                            })
+                            .collect();
+                        if rows.is_empty() {
+                            continue;
+                        }
+                        pane = pane.child(row().child(badge(tier, t)).child(note(
+                            format!(
+                                "{} 项 · 约 {}",
+                                rows.len(),
+                                format_bytes(rows.iter().map(|(_, i)| i.bytes).sum())
+                            ),
                             t,
-                            cx,
-                            move |_, _| {
-                                let _ = open_in_explorer(&path);
-                            },
-                        ));
-                        if !locked {
-                            let p = PathBuf::from(&item.path);
-                            buttons = buttons.child(ghost(
-                                format!("ignore-{idx}"),
-                                "忽略",
-                                t,
-                                cx,
-                                move |a, _| a.exclude_path(p.clone(), false),
-                            ));
-                            if !pending && self.ai_only {
-                                buttons = buttons.child(ghost(
-                                    format!("keep-review-{idx}"),
-                                    "本次保留",
-                                    t,
-                                    cx,
-                                    move |a, _| a.dismiss_finding(idx),
-                                ));
-                            }
-                            if !pending {
-                                buttons = buttons.child(self.direct_button(idx, t, cx));
-                                if !self.scans.restored
-                                    && item.action != CleanupActionKind::MoveAndJunction
-                                    && self.can_junction_relocate(item.node)
-                                {
-                                    let j_node = item.node;
-                                    buttons = buttons.child(
-                                        btn(
-                                            format!("junction-item-{idx}"),
-                                            "🔗 迁至他盘+软链接…",
-                                            t,
-                                            cx,
-                                            move |a, _| a.review_junction_node(j_node),
-                                        )
-                                        .text_color(t.accent),
-                                    );
-                                }
-                            }
-                            if pending || !self.ai_only {
-                                buttons = buttons.child(Self::pending_button(
-                                    format!("select-{idx}"),
-                                    item.selected,
-                                    t,
-                                    cx,
-                                    move |a| a.toggle_pending(idx),
-                                ));
-                            }
+                        )));
+                        let mut tier_list = group_list(t);
+                        for (row_i, (idx, _)) in rows.into_iter().enumerate() {
+                            tier_list = tier_list.child(
+                                self.cleanup_item_row(idx, pending, locked, t, cx)
+                                    .when(row_i > 0, |el| el.border_t_1().border_color(t.border)),
+                            );
                         }
-                        item_card = item_card.child(buttons);
-                        pane = pane.child(item_card);
+                        pane = pane.child(tier_list);
                     }
                 }
                 if !pending

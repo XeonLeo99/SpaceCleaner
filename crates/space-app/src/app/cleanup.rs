@@ -388,6 +388,17 @@ impl SpaceCleanerApp {
                 self.insights.invalidated.push(old.path);
             }
         }
+        let has_open_items = self
+            .open_clean_groups
+            .iter()
+            .any(|&g| self.group_stats(g).0 > 0);
+        if !has_open_items
+            && let Some(first) = smart_clean::CleanGroup::ALL
+                .into_iter()
+                .find(|&g| self.group_stats(g).0 > 0)
+        {
+            self.open_clean_groups.insert(first);
+        }
     }
 
     // Local eligibility does not depend on a provider emitting JSON. A model

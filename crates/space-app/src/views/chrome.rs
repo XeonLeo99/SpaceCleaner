@@ -239,7 +239,8 @@ impl SpaceCleanerApp {
                 .justify_between()
                 .child(label(format!("可用 {}", format_bytes(d.avail)), t).flex_shrink_0())
                 .child(label(format!("共 {}", format_bytes(d.total)), t).flex_shrink_0());
-            let hover_bg = t.text.opacity(0.045);
+            let hover_bg = t.text.opacity(0.055);
+            let press_bg = t.text.opacity(0.11);
             pane = pane.child(
                 column()
                     .gap(px(t.spacing))
@@ -247,7 +248,10 @@ impl SpaceCleanerApp {
                     .rounded(px(10.))
                     .bg(if current { t.card_bg } else { gpui::rgba(0) })
                     .when(current, |el| el.shadow(pill_shadow(t)))
-                    .when(!current, |el| el.hover(move |s| s.bg(hover_bg)))
+                    .when(!current, |el| {
+                        el.hover(move |s| s.bg(hover_bg))
+                            .active(move |s| s.bg(press_bg))
+                    })
                     .when(low, |el| el.border_1().border_color(t.danger_soft))
                     .child(
                         column()
@@ -676,7 +680,20 @@ impl SpaceCleanerApp {
     pub(crate) fn render_toast(&self, t: AppleTheme, cx: &mut Context<Self>) -> Div {
         row()
             .flex_nowrap()
-            .child(label(self.status_notice.clone().unwrap_or_default(), t).flex_shrink_1())
+            .gap(px(8.))
+            .child(
+                div()
+                    .w(px(7.))
+                    .h(px(7.))
+                    .rounded(px(999.))
+                    .bg(t.accent)
+                    .flex_shrink_0(),
+            )
+            .child(
+                label(self.status_notice.clone().unwrap_or_default(), t)
+                    .flex_shrink_1()
+                    .text_color(t.text),
+            )
             .when(self.undo_pending.is_some(), |el| {
                 el.child(
                     btn("undo-pending", "撤销", t, cx, |a, _| {
@@ -697,7 +714,9 @@ impl SpaceCleanerApp {
             .px(px(14.))
             .py(px(8.))
             .bg(t.card_bg)
-            .rounded(px(9.))
+            .border_1()
+            .border_color(t.accent.opacity(0.38))
+            .rounded(px(10.))
             .shadow_md()
     }
 }
