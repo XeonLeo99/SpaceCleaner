@@ -158,6 +158,12 @@ pub fn check_junction_eligible(path: &Path) -> Result<(), &'static str> {
     if parts.len() < 2 {
         return Err("禁止对盘符根目录或顶层系统目录建立软链接");
     }
+    if parts
+        .first()
+        .is_some_and(|p| p.eq_ignore_ascii_case("windows"))
+    {
+        return Err("禁止对 Windows 系统目录及其子目录建立跨盘软链接");
+    }
     if let Some(last) = parts.last().map(|p| p.to_ascii_lowercase())
         && matches!(
             last.as_str(),
