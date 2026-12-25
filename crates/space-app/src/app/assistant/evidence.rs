@@ -526,7 +526,7 @@ mod tests {
         report.evidence = Some(Arc::new(proof));
         let mut prefs = space_ai::store::Preferences::default();
         prefs.protected = blocked.into();
-        let prompt = prepare(&tree, &vals, 1, &report, vec![], &prefs, &[]);
+        let prompt = prepare(&tree, &vals, 1, &report, vec![], &prefs, &[], &[]);
         assert!(prompt.content.contains("逐项复核") && prompt.content.contains("manual"));
         assert!(!prompt.content.contains("Tier0Safe") && !prompt.content.contains("secret.tmp"));
         let item = report.evidence.as_ref().unwrap().candidates[0].clone();
@@ -589,7 +589,16 @@ mod tests {
         );
         assert!(c.rebuildable());
         report.evidence = Some(Arc::new(proof));
-        let prompt = prepare(&tree, &vals, 0, &report, vec![], &Default::default(), &[]);
+        let prompt = prepare(
+            &tree,
+            &vals,
+            0,
+            &report,
+            vec![],
+            &Default::default(),
+            &[],
+            &[],
+        );
         assert!(
             prompt.content.contains("可直接重建") && prompt.content.contains("clear_build_cache")
         );
@@ -771,7 +780,16 @@ mod tests {
         assert_eq!(proof.sources[0].recent, 3 << 20);
         assert_eq!(proof.sources[0].delta, Some(2 << 20));
         report.evidence = Some(Arc::new(proof));
-        let prompt = prepare(&tree, &vals, 0, &report, changes, &Default::default(), &[]);
+        let prompt = prepare(
+            &tree,
+            &vals,
+            0,
+            &report,
+            changes,
+            &Default::default(),
+            &[],
+            &[],
+        );
         assert!(
             prompt.content.contains("动作码")
                 && prompt.content.contains("变化B")
