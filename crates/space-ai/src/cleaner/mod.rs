@@ -28,7 +28,9 @@ pub use backup::{
 pub use junction::{
     JunctionManifest, find_ntfs_destination, junction_is_active, list_junctions, restore_junction,
 };
-pub use recycle_bin::{RecycleEntry, apply_recycle_item, list_recycle_bin, safe_recycle_path};
+pub use recycle_bin::{
+    RecycleEntry, apply_recycle_item, apply_recycle_items, list_recycle_bin, safe_recycle_path,
+};
 
 #[derive(Default)]
 pub struct CleanupProgress {

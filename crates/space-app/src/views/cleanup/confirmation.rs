@@ -130,34 +130,69 @@ impl SpaceCleanerApp {
                     ));
                 "执行维护命令？".into()
             }
-            Confirmation::Recycle { entry, permanent } => {
-                body = body
-                    .child(heading(entry.name.clone(), t))
-                    .child(note(entry.original_path.clone(), t))
-                    .child(note(
-                        format!(
-                            "原始大小 {}",
-                            entry
-                                .size
-                                .map(format_bytes)
-                                .unwrap_or_else(|| "未知".into())
-                        ),
-                        t,
-                    ));
+            Confirmation::Recycle { entries, permanent } => {
+                let total_bytes: u64 = entries.iter().filter_map(|e| e.size).sum();
+                let partial = entries.iter().any(|e| e.size.is_none());
                 if *permanent {
-                    confirm_label = "确认彻底删除";
+                    confirm_label = if entries.len() == 1 {
+                        "确认彻底删除"
+                    } else {
+                        "确认彻底删除所选项目"
+                    };
                     body = body.child(
-                        note("此操作会从 Windows 回收站永久删除该项目，无法恢复。", t)
-                            .text_color(t.danger),
+                        note(
+                            format!(
+                                "此操作会从 Windows 回收站永久删除所选 {} 个项目，无法恢复。",
+                                entries.len()
+                            ),
+                            t,
+                        )
+                        .text_color(t.danger),
                     );
-                    "彻底删除这个项目？".into()
                 } else {
-                    confirm_label = "确认还原";
+                    confirm_label = if entries.len() == 1 {
+                        "确认还原"
+                    } else {
+                        "确认还原所选项目"
+                    };
                     body = body.child(note(
                         "将恢复到原位置。遇到同名文件时保留原文件，不覆盖。",
                         t,
                     ));
-                    "还原这个项目？".into()
+                }
+                if entries.len() > 1 {
+                    body = body.child(note(
+                        format!(
+                            "合计 {} 项 · {}{}",
+                            entries.len(),
+                            if partial { "已知大小 " } else { "" },
+                            format_bytes(total_bytes)
+                        ),
+                        t,
+                    ));
+                }
+                for entry in entries {
+                    body = body.child(
+                        card(t)
+                            .child(heading(entry.name.clone(), t))
+                            .child(note(entry.original_path.clone(), t))
+                            .child(note(
+                                format!(
+                                    "原始大小 {}",
+                                    entry
+                                        .size
+                                        .map(format_bytes)
+                                        .unwrap_or_else(|| "未知".into())
+                                ),
+                                t,
+                            )),
+                    );
+                }
+                match (*permanent, entries.len()) {
+                    (true, 1) => "彻底删除这个项目？".into(),
+                    (true, n) => format!("彻底删除这 {n} 个项目？"),
+                    (false, 1) => "还原这个项目？".into(),
+                    (false, n) => format!("还原这 {n} 个项目？"),
                 }
             }
             Confirmation::Junction { manifest } => {
@@ -237,8 +272,11 @@ impl SpaceCleanerApp {
             modal(t)
                 .h_full()
                 .max_h(px(
-                    if matches!(confirmation, Confirmation::Recycle { .. }) {
-                        252.
+                    if matches!(
+                        confirmation,
+                        Confirmation::Recycle { entries, .. } if entries.len() == 1
+                    ) {
+                        292.
                     } else {
                         530.
                     },

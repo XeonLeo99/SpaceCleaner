@@ -204,10 +204,10 @@ impl SpaceCleanerApp {
                 .iter()
                 .map(|j| j.path.display().to_string())
                 .collect::<Vec<_>>(),
-            Confirmation::Recycle { entry, permanent } => vec![format!(
-                "回收站 · {} · {}",
+            Confirmation::Recycle { entries, permanent } => vec![format!(
+                "回收站 · {} · {} 项",
                 if *permanent { "彻底删除" } else { "还原" },
-                entry.name
+                entries.len()
             )],
             Confirmation::Command(c) => vec![c.label().into()],
             Confirmation::Backup { manifest, .. } => vec![manifest.id.clone()],
@@ -278,38 +278,55 @@ impl SpaceCleanerApp {
                 });
                 return;
             }
-            Confirmation::Recycle { entry, permanent } => {
-                if self.recycle.loading
-                    || !self.recycle.entries.contains(&entry)
-                    || self.recycle_protected(&entry, permanent)
-                {
+            Confirmation::Recycle { entries, permanent } => {
+                let all_valid = !entries.is_empty()
+                    && entries.iter().all(|entry| {
+                        self.recycle.entries.contains(entry)
+                            && !self.recycle_protected(entry, permanent)
+                    });
+                if self.recycle.loading || !all_valid {
                     let _ = std::fs::remove_file(log);
-                    self.set_notice("项目已变化或受到保护，请刷新回收站");
+                    self.set_notice("所选项目已变化或受到保护，请刷新回收站");
                     return;
                 }
                 self.cleanup_busy = true;
                 self.cleanup_progress = Default::default();
-                self.cleanup_progress.total.store(1, Relaxed);
+                self.cleanup_progress.total.store(entries.len(), Relaxed);
                 self.recycle.working = true;
                 self.recycle.feedback = None;
-                self.set_notice(if permanent {
-                    "正在彻底删除…"
-                } else {
-                    "正在还原…"
+                let count = entries.len();
+                self.set_notice(match (permanent, count) {
+                    (true, 1) => "正在彻底删除…".into(),
+                    (true, n) => format!("正在彻底删除选中的 {n} 个项目…"),
+                    (false, 1) => "正在还原…".into(),
+                    (false, n) => format!("正在还原选中的 {n} 个项目…"),
                 });
                 std::thread::spawn(move || {
-                    let root = Path::new(&entry.original_path).ancestors().last();
-                    let available = || {
-                        root.and_then(space_core::model::query_fs_space)
-                            .map(|space| i128::from(space.avail))
+                    let mut roots: Vec<PathBuf> = entries
+                        .iter()
+                        .filter_map(|e| Path::new(&e.original_path).ancestors().last())
+                        .map(PathBuf::from)
+                        .collect();
+                    roots.sort();
+                    roots.dedup();
+                    let total_avail = || -> Option<i128> {
+                        if roots.is_empty() {
+                            return None;
+                        }
+                        let mut sum = 0i128;
+                        for r in &roots {
+                            sum += i128::from(space_core::model::query_fs_space(r)?.avail);
+                        }
+                        Some(sum)
                     };
-                    let before = available();
-                    let result = space_ai::cleaner::apply_recycle_item(&entry, permanent)
+                    let before = total_avail();
+                    let result = space_ai::cleaner::apply_recycle_items(&entries, permanent)
+                        .map(|_| ())
                         .map_err(|e| format!("{e:#}"));
-                    let delta = before.zip(available()).map(|(a, b)| b - a);
+                    let delta = before.zip(total_avail()).map(|(a, b)| b - a);
                     let _ = tx.send(AsyncAiMsg::RecycleOpDone {
                         result,
-                        entry,
+                        entries,
                         permanent,
                         drives: list_windows_drives(),
                         delta,

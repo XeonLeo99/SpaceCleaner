@@ -24,7 +24,7 @@ pub(crate) enum Confirmation {
     },
     Command(OfficialCmd),
     Recycle {
-        entry: space_ai::cleaner::RecycleEntry,
+        entries: Vec<space_ai::cleaner::RecycleEntry>,
         permanent: bool,
     },
 }

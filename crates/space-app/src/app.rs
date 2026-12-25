@@ -218,7 +218,7 @@ pub(crate) enum AsyncAiMsg {
     RecycleListed(u64, Result<(Vec<RecycleEntry>, usize), String>),
     RecycleOpDone {
         result: Result<(), String>,
-        entry: RecycleEntry,
+        entries: Vec<RecycleEntry>,
         permanent: bool,
         drives: Vec<DriveInfo>,
         delta: Option<i128>,

@@ -4,6 +4,7 @@ use super::*;
 #[derive(Default)]
 pub(crate) struct RecycleState {
     pub entries: Vec<RecycleEntry>,
+    pub selected: HashSet<String>,
     pub loading: bool,
     pub working: bool,
     pub error: Option<String>,
@@ -19,6 +20,7 @@ impl RecycleState {
     pub(super) fn invalidate(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
         self.entries = Vec::new();
+        self.selected.clear();
         self.loading = false;
         self.loaded = false;
         self.feedback = None;
@@ -47,6 +49,7 @@ impl RecycleState {
         }
         self.loading = false;
         self.loaded = true;
+        self.selected.clear();
         match result {
             Ok((entries, skipped)) => {
                 self.entries = entries;
@@ -55,6 +58,27 @@ impl RecycleState {
             }
             Err(e) => self.error = Some(e),
         }
+    }
+    pub(crate) fn is_selected(&self, id: &str) -> bool {
+        self.selected.contains(id)
+    }
+    pub(crate) fn clear_selection(&mut self) {
+        self.selected.clear();
+    }
+    pub(crate) fn selected_summary(&self) -> (usize, u64, bool) {
+        let mut count = 0usize;
+        let mut bytes = 0u64;
+        let mut partial = false;
+        for e in &self.entries {
+            if self.selected.contains(&e.id) {
+                count += 1;
+                match e.size {
+                    Some(sz) => bytes = bytes.saturating_add(sz),
+                    None => partial = true,
+                }
+            }
+        }
+        (count, bytes, partial)
     }
 }
 
@@ -65,6 +89,7 @@ impl SpaceCleanerApp {
         }
         self.recycle.loading = true;
         self.recycle.entries = Vec::new();
+        self.recycle.selected.clear();
         self.recycle.error = None;
         self.recycle.epoch = self.recycle.epoch.wrapping_add(1);
         let epoch = self.recycle.epoch;
@@ -79,6 +104,52 @@ impl SpaceCleanerApp {
         !p.is_absolute()
             || overlaps(p, &self.persisted.prefs.protected)
             || (permanent && overlaps(p, &self.persisted.prefs.ignored))
+    }
+    pub(crate) fn recycle_selectable_ids(&self) -> Vec<String> {
+        self.recycle
+            .entries
+            .iter()
+            .filter(|e| !self.recycle_protected(e, false))
+            .map(|e| e.id.clone())
+            .collect()
+    }
+    pub(crate) fn recycle_all_selected(&self) -> bool {
+        let selectable = self.recycle_selectable_ids();
+        !selectable.is_empty()
+            && selectable
+                .iter()
+                .all(|id| self.recycle.selected.contains(id))
+    }
+    pub(crate) fn toggle_recycle_select(&mut self, id: String, epoch: u64) {
+        if self.cleanup_busy || self.recycle.loading || self.recycle.epoch != epoch {
+            return;
+        }
+        let Some(entry) = self.recycle.entries.iter().find(|e| e.id == id) else {
+            return;
+        };
+        if self.recycle_protected(entry, false) {
+            return;
+        }
+        if !self.recycle.selected.remove(&id) {
+            self.recycle.selected.insert(id);
+        }
+    }
+    pub(crate) fn toggle_recycle_select_all(&mut self, epoch: u64) {
+        if self.cleanup_busy || self.recycle.loading || self.recycle.epoch != epoch {
+            return;
+        }
+        let selectable = self.recycle_selectable_ids();
+        if selectable.is_empty() {
+            return;
+        }
+        if selectable
+            .iter()
+            .all(|id| self.recycle.selected.contains(id))
+        {
+            self.recycle.selected.clear();
+        } else {
+            self.recycle.selected = selectable.into_iter().collect();
+        }
     }
     pub(crate) fn review_recycle(&mut self, idx: usize, epoch: u64, permanent: bool) {
         if self.cleanup_busy
@@ -97,14 +168,42 @@ impl SpaceCleanerApp {
             return;
         }
         self.confirmation = Some(Confirmation::Recycle {
-            entry: entry.clone(),
+            entries: vec![entry.clone()],
             permanent,
         });
+    }
+    pub(crate) fn review_selected_recycle(&mut self, epoch: u64, permanent: bool) {
+        if self.cleanup_busy
+            || self.active_scan.is_some()
+            || self.recycle.loading
+            || self.recycle.epoch != epoch
+            || self.confirmation.is_some()
+        {
+            return;
+        }
+        let entries: Vec<RecycleEntry> = self
+            .recycle
+            .entries
+            .iter()
+            .filter(|e| {
+                self.recycle.selected.contains(&e.id) && !self.recycle_protected(e, permanent)
+            })
+            .cloned()
+            .collect();
+        if entries.is_empty() {
+            self.set_notice(if self.recycle.selected.is_empty() {
+                "请先勾选要处理的回收站项目"
+            } else {
+                "所选项目原路径受保护、已忽略或未知，无法彻底删除"
+            });
+            return;
+        }
+        self.confirmation = Some(Confirmation::Recycle { entries, permanent });
     }
     pub(super) fn finish_recycle(
         &mut self,
         result: Result<(), String>,
-        entry: RecycleEntry,
+        entries: Vec<RecycleEntry>,
         permanent: bool,
         drives: Vec<DriveInfo>,
         delta: Option<i128>,
@@ -116,6 +215,11 @@ impl SpaceCleanerApp {
         let _ =
             std::fs::remove_file(space_core::elevation::app_data_dir().join("operation.pending"));
         let ok = result.is_ok();
+        let subject = if entries.len() == 1 {
+            entries[0].name.clone()
+        } else {
+            format!("{} 个项目", entries.len())
+        };
         let msg = match result {
             Ok(()) if permanent => {
                 let change = match delta {
@@ -123,9 +227,9 @@ impl SpaceCleanerApp {
                     Some(_) => " · 暂未测到可用空间增加".to_string(),
                     None => String::new(),
                 };
-                format!("已彻底删除：{}{change}", entry.name)
+                format!("已彻底删除：{subject}{change}")
             }
-            Ok(()) => format!("已还原：{}", entry.name),
+            Ok(()) => format!("已还原：{subject}"),
             Err(err) => format!("未能确认操作完成：{err}"),
         };
         self.recycle.invalidate();
@@ -137,10 +241,11 @@ impl SpaceCleanerApp {
         if !self.quit_when_done {
             self.reload_recycle_bin();
             if !permanent
-                && self
-                    .tree
-                    .as_ref()
-                    .is_some_and(|tree| overlaps(&tree.root_path, &[entry.original_path.into()]))
+                && self.tree.as_ref().is_some_and(|tree| {
+                    entries.iter().any(|entry| {
+                        overlaps(&tree.root_path, &[entry.original_path.clone().into()])
+                    })
+                })
             {
                 self.stale_tree = true;
                 self.rescan();
@@ -185,5 +290,36 @@ mod tests {
         state.sort(true);
         assert_eq!(state.entries[0].id, "older");
         assert_ne!(epoch, state.epoch);
+    }
+    #[test]
+    fn recycle_selection_tracks_ids_across_sorts_and_invalidations() {
+        let mut state = RecycleState {
+            loading: true,
+            ..Default::default()
+        };
+        let e = state.epoch;
+        state.install(
+            e,
+            Ok((
+                vec![
+                    entry("a", Some(100), 1),
+                    entry("b", Some(500), 2),
+                    entry("c", None, 3),
+                ],
+                0,
+            )),
+        );
+        state.selected.insert("a".into());
+        state.selected.insert("c".into());
+        state.sort(true);
+        assert_eq!(state.entries[0].id, "b");
+        assert!(state.is_selected("a") && state.is_selected("c") && !state.is_selected("b"));
+        let (count, bytes, partial) = state.selected_summary();
+        assert_eq!((count, bytes, partial), (2, 100, true));
+        state.clear_selection();
+        assert_eq!(state.selected_summary(), (0, 0, false));
+        state.selected.insert("b".into());
+        state.invalidate();
+        assert!(state.selected.is_empty());
     }
 }

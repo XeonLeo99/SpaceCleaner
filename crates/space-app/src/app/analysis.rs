@@ -131,11 +131,11 @@ impl SpaceCleanerApp {
             AsyncAiMsg::RecycleListed(epoch, result) => self.recycle.install(epoch, result),
             AsyncAiMsg::RecycleOpDone {
                 result,
-                entry,
+                entries,
                 permanent,
                 drives,
                 delta,
-            } => self.finish_recycle(result, entry, permanent, drives, delta),
+            } => self.finish_recycle(result, entries, permanent, drives, delta),
             AsyncAiMsg::CleanupDone(report, drives, backups) => {
                 let impact = self.impact.record(&report, &drives);
                 let ok = report.outcomes.iter().filter(|o| o.ok).count();

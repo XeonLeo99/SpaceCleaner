@@ -246,16 +246,17 @@ mod shell_bin {
         Ok(result)
     }
 
-    fn find(id: &str) -> Result<(IShellItem, RecycleEntry)> {
-        let wanted = format!("pidl:{}", hex_encode(&decode_id(id)?));
+    fn index_bin() -> Result<std::collections::HashMap<String, (IShellItem, RecycleEntry)>> {
         let bin = bin()?;
+        let mut map = std::collections::HashMap::new();
         for item in items(&bin)? {
-            if identity(&item).is_ok_and(|key| key == wanted) {
-                let entry = properties(&item, wanted)?;
-                return Ok((item, entry));
+            if let Ok(key) = identity(&item)
+                && let Ok(entry) = properties(&item, key.clone())
+            {
+                map.insert(key, (item, entry));
             }
         }
-        bail!("回收站项目已不存在或标识不匹配")
+        Ok(map)
     }
 
     pub(super) fn list() -> Result<(Vec<RecycleEntry>, usize)> {
@@ -274,9 +275,29 @@ mod shell_bin {
     }
 
     pub(super) fn apply(expected: &RecycleEntry, permanent: bool) -> Result<()> {
+        apply_batch(std::slice::from_ref(expected), permanent)?;
+        Ok(())
+    }
+
+    pub(super) fn apply_batch(expected: &[RecycleEntry], permanent: bool) -> Result<usize> {
+        anyhow::ensure!(!expected.is_empty(), "请先选择要处理的回收站项目");
         let _apartment = initialize()?;
-        let (item, entry) = find(&expected.id)?;
-        anyhow::ensure!(&entry == expected, "回收站项目已变化，请刷新后重试");
+        let live = index_bin()?;
+        let mut targets = Vec::with_capacity(expected.len());
+        let mut expected_keys = std::collections::HashSet::with_capacity(expected.len());
+        for want in expected {
+            let wanted = format!("pidl:{}", hex_encode(&decode_id(&want.id)?));
+            anyhow::ensure!(expected_keys.insert(wanted.clone()), "存在重复的回收站项目");
+            let (item, entry) = live
+                .get(&wanted)
+                .ok_or_else(|| anyhow::anyhow!("回收站项目已不存在或标识不匹配：{}", want.name))?;
+            anyhow::ensure!(
+                entry == want,
+                "回收站项目已变化，请刷新后重试：{}",
+                want.name
+            );
+            targets.push((item, entry));
+        }
         let operation: IFileOperation = unsafe {
             windows::Win32::System::Com::CoCreateInstance(
                 &windows::Win32::UI::Shell::FileOperation,
@@ -295,21 +316,26 @@ mod shell_bin {
             )
         }
         .context("配置回收站操作失败")?;
-        if permanent {
-            // Delete only the live virtual Shell item, never its original path.
-            unsafe { operation.DeleteItem(&item, None) }.context("无法彻底删除此项目")?;
-        } else {
-            let original = Path::new(&entry.original_path);
-            anyhow::ensure!(
-                original.is_absolute(),
-                "找不到原位置，请在 Windows 回收站中还原"
-            );
-            let parent = original.parent().context("缺少原目录")?;
-            let destination: IShellItem =
-                unsafe { SHCreateItemFromParsingName(&HSTRING::from(parent), None) }
-                    .context("原目录已移动或不存在，请先恢复该目录")?;
-            unsafe { operation.MoveItem(&item, &destination, &HSTRING::from(&entry.name), None) }
+        for &(item, entry) in &targets {
+            if permanent {
+                // Delete only the live virtual Shell item, never its original path.
+                unsafe { operation.DeleteItem(item, None) }.context("无法彻底删除此项目")?;
+            } else {
+                let original = Path::new(&entry.original_path);
+                anyhow::ensure!(
+                    original.is_absolute(),
+                    "找不到原位置，请在 Windows 回收站中还原：{}",
+                    entry.name
+                );
+                let parent = original.parent().context("缺少原目录")?;
+                let destination: IShellItem =
+                    unsafe { SHCreateItemFromParsingName(&HSTRING::from(parent), None) }
+                        .with_context(|| format!("原目录已移动或不存在：{}", parent.display()))?;
+                unsafe {
+                    operation.MoveItem(item, &destination, &HSTRING::from(&entry.name), None)
+                }
                 .context("无法还原此项目")?;
+            }
         }
         unsafe { operation.PerformOperations() }.context("Windows 未完成回收站操作")?;
         anyhow::ensure!(
@@ -318,11 +344,11 @@ mod shell_bin {
         );
         for other in items(&bin()?)? {
             anyhow::ensure!(
-                identity(&other)? != entry.id,
-                "该项目仍在回收站中，请刷新后重试"
+                !expected_keys.contains(&identity(&other)?),
+                "仍有项目留在回收站中，请刷新后重试"
             );
         }
-        Ok(())
+        Ok(targets.len())
     }
 }
 
@@ -347,6 +373,19 @@ pub fn apply_recycle_item(entry: &RecycleEntry, permanent: bool) -> Result<()> {
     #[cfg(not(windows))]
     {
         let _ = (entry, permanent);
+        bail!("仅支持 Windows 回收站")
+    }
+}
+
+/// Revalidate a batch of selected Shell snapshots and restore or purge them in one Shell operation.
+pub fn apply_recycle_items(entries: &[RecycleEntry], permanent: bool) -> Result<usize> {
+    #[cfg(windows)]
+    {
+        shell_bin::apply_batch(entries, permanent)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (entries, permanent);
         bail!("仅支持 Windows 回收站")
     }
 }
