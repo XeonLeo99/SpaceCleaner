@@ -1104,7 +1104,7 @@ impl SpaceCleanerApp {
         }
 
         // Collect deletable individual files not already displayed in `diagnosis_sources`.
-        let mut already_shown: HashSet<u32> = HashSet::new();
+        let mut already_shown: std::collections::HashSet<u32> = std::collections::HashSet::new();
         if !r.chat
             && let Some(ev) = &r.evidence
         {
