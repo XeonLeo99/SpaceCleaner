@@ -813,8 +813,18 @@ impl SpaceCleanerApp {
             if let Some(e) = report.evidence.clone() {
                 self.merge_local_findings(id, &e);
             }
+            // Auto-expand categories touched by AI findings in Cleanup Center.
+            for item in &self.cleanup_items {
+                let touched = self.ai_matches.iter().any(|p| p == &item.path)
+                    || self.ai_manual.contains(&item.node)
+                    || self.explorer.ai.contains(&item.node);
+                if touched {
+                    self.open_clean_groups
+                        .insert(smart_clean::CleanGroup::of(item));
+                }
+            }
         }
-        self.assistant.expanded = self.assistant.current.as_ref().is_some_and(|r| !r.chat);
+        self.assistant.expanded = true;
     }
     pub(crate) fn open_report(&mut self, idx: usize) {
         if self.ai_progress.is_some() {

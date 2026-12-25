@@ -35,9 +35,13 @@ pub fn protect_secret(plaintext: &str) -> Result<String> {
         )
     };
     if ok == 0 {
-        bail!("DPAPI CryptProtectData 失败: {}", std::io::Error::last_os_error());
+        bail!(
+            "DPAPI CryptProtectData 失败: {}",
+            std::io::Error::last_os_error()
+        );
     }
-    let encrypted = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
+    let encrypted =
+        unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
     let hex = encode_hex(encrypted);
     unsafe {
         LocalFree(out_blob.pbData as _);
@@ -80,7 +84,10 @@ pub fn unprotect_secret(stored: &str) -> Result<String> {
         )
     };
     if ok == 0 {
-        bail!("DPAPI CryptUnprotectData 失败: {}", std::io::Error::last_os_error());
+        bail!(
+            "DPAPI CryptUnprotectData 失败: {}",
+            std::io::Error::last_os_error()
+        );
     }
     let plain = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
     let result = String::from_utf8(plain.to_vec())?;

@@ -337,6 +337,7 @@ pub struct SpaceCleanerApp {
     pub(crate) recycle: recycle::RecycleState,
     pub(crate) show_transfers: bool,
     pub(crate) show_junctions: bool,
+    pub(crate) show_official_tools: bool,
 }
 
 pub(crate) const DUP_MIN_PRESETS: &[(u64, &str)] = &[
@@ -539,6 +540,7 @@ impl SpaceCleanerApp {
             recycle: Default::default(),
             show_transfers: false,
             show_junctions: false,
+            show_official_tools: false,
         };
 
         cx.spawn(async move |this, cx| {

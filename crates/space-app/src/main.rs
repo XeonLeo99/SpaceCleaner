@@ -15,8 +15,8 @@ fn bring_process_window_to_front() {
     use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
-        SW_SHOWNORMAL, SetForegroundWindow, ShowWindow,
+        BringWindowToTop, EnumWindows, GetWindowThreadProcessId, IsWindowVisible, SW_SHOWNORMAL,
+        SetForegroundWindow, ShowWindow,
     };
 
     unsafe extern "system" fn activate_owned_wnd(hwnd: HWND, lparam: LPARAM) -> BOOL {

@@ -58,8 +58,8 @@ pub fn relaunch_as_admin(working_dir: Option<&Path>) -> std::io::Result<()> {
     let verb: Vec<u16> = "runas\0".encode_utf16().collect();
     let file: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
     let params: Vec<u16> = "--elevated\0".encode_utf16().collect();
-    let dir_wide: Option<Vec<u16>> = working_dir
-        .map(|p| p.as_os_str().encode_wide().chain(Some(0)).collect());
+    let dir_wide: Option<Vec<u16>> =
+        working_dir.map(|p| p.as_os_str().encode_wide().chain(Some(0)).collect());
     let dir_ptr = dir_wide.as_ref().map_or(null(), |v| v.as_ptr());
 
     let res = unsafe {

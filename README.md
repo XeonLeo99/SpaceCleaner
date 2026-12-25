@@ -78,3 +78,7 @@ cargo build --locked --release -p space-app
 cargo test --locked --release -p space-app
 .\target\release\space-cleaner.exe
 ```
+
+## 开源协议
+
+本项目基于 **MIT-NC（MIT Non-Commercial）** 协议开源，仅限学习、个人及非商业用途，详情见 [LICENSE](LICENSE)。

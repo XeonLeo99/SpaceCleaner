@@ -287,6 +287,89 @@ impl SpaceCleanerApp {
             self.set_notice("已收起分类明细");
         }
     }
+
+    pub(crate) fn ai_recommendation(
+        &self,
+        item: &SelectableCleanupItem,
+    ) -> Option<(&'static str, bool)> {
+        let report = self.assistant.current.as_ref()?;
+        if report.local_only {
+            return None;
+        }
+        if self.ai_manual.contains(&item.node) {
+            return Some(("⚠ AI 有分歧 · 建议人工核对", false));
+        }
+        if report.hits.iter().any(|h| {
+            h.action == "move_junction"
+                && std::path::Path::new(&h.path) == std::path::Path::new(&item.path)
+        }) {
+            return Some(("🔗 AI 建议迁移软链接", true));
+        }
+        if self.ai_matches.iter().any(|p| p == &item.path) {
+            return Some(("✦ AI 推荐安全清理", true));
+        }
+        if self.assistant.local_review.iter().any(|&i| {
+            self.cleanup_items
+                .get(i)
+                .is_some_and(|c| c.node == item.node)
+        }) {
+            return Some(("✦ AI 已纳入复核", false));
+        }
+        None
+    }
+
+    pub(crate) fn adopt_ai_recommendations(&mut self) {
+        if self.cleanup_busy || self.active_scan.is_some() || self.stale_tree {
+            return;
+        }
+        let mut indices: Vec<(usize, u64)> = self
+            .cleanup_items
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| {
+                !i.selected
+                    && i.tier == RiskTier::Tier0Safe
+                    && !self.ai_manual.contains(&i.node)
+                    && self.ai_matches.iter().any(|p| p == &i.path)
+            })
+            .map(|(idx, i)| (idx, i.bytes))
+            .collect();
+        if indices.is_empty() {
+            let already = self
+                .cleanup_items
+                .iter()
+                .filter(|i| i.selected && self.ai_matches.iter().any(|p| p == &i.path))
+                .count();
+            if already > 0 {
+                self.set_notice("AI 推荐的低风险安全清理项均已勾选");
+            } else {
+                self.set_notice(
+                    "当前 AI 报告没有可直接自动勾选的 Tier0 低风险项，请参考各条目上的 AI 标注",
+                );
+            }
+            return;
+        }
+        indices.sort_by_key(|&(_, bytes)| Reverse(bytes));
+        let mut added = 0usize;
+        let mut bytes_added = 0u64;
+        for (idx, bytes) in indices {
+            let g = CleanGroup::of(&self.cleanup_items[idx]);
+            if self.set_pending_item(idx, true).is_ok() {
+                added += 1;
+                bytes_added = bytes_added.saturating_add(bytes);
+                self.open_clean_groups.insert(g);
+            }
+        }
+        self.undo_pending = None;
+        if added > 0 {
+            self.set_notice(format!(
+                "已采纳 AI 推荐的 {added} 项低风险项目（约 {}）",
+                format_bytes(bytes_added)
+            ));
+        } else {
+            self.set_notice("AI 推荐项目当前受保留条件或重叠限制跳过");
+        }
+    }
 }
 
 #[cfg(test)]

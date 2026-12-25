@@ -9,7 +9,7 @@ members = [
 [workspace.package]
 version = "0.4.0-beta.8"
 edition = "2024"
-license = "MIT"
+license-file = "LICENSE"
 
 [workspace.dependencies]
 anyhow = "1.0"
