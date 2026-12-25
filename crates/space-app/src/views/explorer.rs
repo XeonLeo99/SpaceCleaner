@@ -44,6 +44,10 @@ impl SpaceCleanerApp {
         let e = &self.explorer;
         let tree = self.tree.as_ref().unwrap();
         let vals = self.vals.as_ref().unwrap();
+        let wide = self.center_width();
+        let show_kind = wide >= 560.;
+        let show_age = wide >= 720.;
+        let show_bar = wide >= 500.;
         let mut list = scroll(format!("directory-{}-{:?}", self.view_root, e.group))
             .p(px(0.))
             .gap(px(0.));
@@ -56,49 +60,129 @@ impl SpaceCleanerApp {
         {
             ids.insert(0, id);
         }
-        let mut title = row().flex_nowrap().child(
-            label(
-                if let Some((_, n)) = e.group {
-                    format!("聚合项目 · {n} 项")
-                } else {
-                    format!("名称 · {} 项", e.rows.len())
-                },
-                t,
+
+        let header = row()
+            .flex_nowrap()
+            .w_full()
+            .px(px(12.))
+            .py(px(7.))
+            .gap(px(10.))
+            .bg(t.toolbar_bg)
+            .border_b_1()
+            .border_color(t.border_strong)
+            .child(
+                row()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(6.))
+                    .child(
+                        label(
+                            if let Some((_, n)) = e.group {
+                                format!("聚合小项 · {n} 项")
+                            } else {
+                                format!("名称 · {} 项", e.rows.len())
+                            },
+                            t,
+                        )
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(t.text_tertiary),
+                    )
+                    .when(e.group.is_some(), |r| {
+                        r.child(
+                            link_btn("exit-group", "返回全部子项", t, cx, |a, _| {
+                                a.explorer.group = None
+                            })
+                            .py(px(1.)),
+                        )
+                    }),
             )
-            .flex_1(),
-        );
-        if e.group.is_some() {
-            title = title.child(btn("exit-group", "全部子项", t, cx, |a, _| {
-                a.explorer.group = None
-            }));
-        }
-        title = title
-            .child(label(
-                if e.logical {
-                    "逻辑大小"
-                } else {
-                    "磁盘占用"
-                },
-                t,
-            ))
-            .child(label("占比", t).w(px(50.)).text_right());
-        for id in ids {
+            .when(show_kind, |r| {
+                r.child(
+                    label("类型 / 项数", t)
+                        .w(px(78.))
+                        .text_right()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(t.text_tertiary),
+                )
+            })
+            .when(show_age, |r| {
+                r.child(
+                    label("修改时间", t)
+                        .w(px(74.))
+                        .text_right()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(t.text_tertiary),
+                )
+            })
+            .child(
+                label(if e.logical { "逻辑大小" } else { "磁盘占用" }, t)
+                    .w(px(86.))
+                    .text_right()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(t.text_tertiary),
+            )
+            .child(
+                label("占比", t)
+                    .w(px(if show_bar { 126. } else { 56. }))
+                    .text_right()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(t.text_tertiary),
+            );
+
+        let root_total = vals.size[self.view_root as usize].max(1) as f64;
+        let hover_bg = t.text.opacity(0.045);
+        let zebra_bg = t.text.opacity(0.018);
+
+        for (row_idx, id) in ids.iter().copied().enumerate() {
             let n = &tree.nodes[id as usize];
             let path = tree.path_of(id);
             let bytes = vals.size[id as usize];
-            let pct = 100. * bytes as f64 / vals.size[self.view_root as usize].max(1) as f64;
-            let chosen = selected == Some(id) || e.multi.contains(&id);
+            let ratio = (bytes as f64 / root_total).clamp(0.0, 1.0) as f32;
+            let pct = ratio * 100.0;
+            let multi_picked = e.multi.contains(&id);
+            let chosen = selected == Some(id) || multi_picked;
             let dir = n.is_dir();
+            let redline = check_hard_redline(&path).is_some();
+            let kind_text = if dir {
+                format!("{} 项", format_count(vals.files[id as usize].into()))
+            } else {
+                n.lname()
+                    .rsplit_once('.')
+                    .map(|(_, ext)| ext.to_ascii_uppercase())
+                    .filter(|s| !s.is_empty() && s.len() <= 6)
+                    .unwrap_or_else(|| "文件".into())
+            };
+            let bar_color = if redline {
+                t.text_tertiary
+            } else if pct >= 35.0 {
+                t.danger
+            } else if pct >= 12.0 {
+                t.warning
+            } else {
+                t.accent
+            };
+            let row_bg = if chosen {
+                t.accent_soft
+            } else if row_idx % 2 == 1 {
+                zebra_bg
+            } else {
+                gpui::rgba(0)
+            };
+
             list = list.child(
                 row()
                     .id(SharedString::from(format!("child-{id}")))
                     .flex_nowrap()
-                    .px(px(5.))
-                    .py(px(t.spacing))
-                    .rounded(px(4.))
-                    .bg(if chosen { t.accent_soft } else { t.window_bg })
+                    .w_full()
+                    .px(px(12.))
+                    .py(px((t.spacing + 2.0).max(6.0)))
+                    .gap(px(10.))
+                    .border_b_1()
+                    .border_color(t.border)
+                    .when(chosen, |el| el.border_l_2().border_color(t.accent))
+                    .bg(row_bg)
                     .cursor_pointer()
-                    .hover(|el| el.bg(t.card_muted))
+                    .hover(move |el| el.bg(hover_bg))
                     .tooltip(tooltip(path.display().to_string(), t))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -123,33 +207,139 @@ impl SpaceCleanerApp {
                         }),
                     )
                     .child(
-                        label(
-                            format!(
-                                "{} {}",
-                                if e.multi.contains(&id) {
-                                    "✓"
-                                } else if dir {
-                                    "▸"
-                                } else {
-                                    "·"
-                                },
-                                n.name()
-                            ),
-                            t,
-                        )
-                        .text_color(if chosen { t.accent } else { t.text })
-                        .flex_1()
-                        .text_ellipsis_middle(),
+                        row()
+                            .flex_1()
+                            .min_w_0()
+                            .flex_nowrap()
+                            .gap(px(7.))
+                            .child(
+                                div()
+                                    .w(px(16.))
+                                    .h(px(16.))
+                                    .rounded(px(4.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_xs()
+                                    .bg(if multi_picked {
+                                        t.accent
+                                    } else if dir {
+                                        t.accent_soft
+                                    } else {
+                                        t.card_muted
+                                    })
+                                    .text_color(if multi_picked {
+                                        gpui::rgb(0xffffff)
+                                    } else if dir {
+                                        t.accent
+                                    } else {
+                                        t.text_tertiary
+                                    })
+                                    .child(if multi_picked {
+                                        "✓"
+                                    } else if dir {
+                                        "▸"
+                                    } else {
+                                        "·"
+                                    }),
+                            )
+                            .child(
+                                label(n.name().to_owned(), t)
+                                    .flex_1()
+                                    .font_weight(if dir {
+                                        gpui::FontWeight::SEMIBOLD
+                                    } else {
+                                        gpui::FontWeight::NORMAL
+                                    })
+                                    .text_color(if chosen { t.accent } else { t.text })
+                                    .text_ellipsis_middle(),
+                            )
+                            .when(redline, |r| {
+                                r.child(
+                                    label("保护", t)
+                                        .flex_shrink_0()
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(t.danger_soft)
+                                        .text_color(t.danger),
+                                )
+                            }),
                     )
-                    .child(label(format_bytes(bytes), t).flex_shrink_0())
-                    .child(label(format!("{pct:.1}%"), t).w(px(50.)).text_right()),
+                    .when(show_kind, |r| {
+                        r.child(
+                            label(kind_text, t)
+                                .w(px(78.))
+                                .text_right()
+                                .flex_shrink_0()
+                                .text_color(t.text_tertiary),
+                        )
+                    })
+                    .when(show_age, |r| {
+                        r.child(
+                            label(super::inspector::age(n.mtime), t)
+                                .w(px(74.))
+                                .text_right()
+                                .flex_shrink_0()
+                                .text_color(t.text_tertiary),
+                        )
+                    })
+                    .child(
+                        label(format_bytes(bytes), t)
+                            .w(px(86.))
+                            .text_right()
+                            .flex_shrink_0()
+                            .when(pct >= 5.0, |el| el.font_weight(gpui::FontWeight::SEMIBOLD))
+                            .text_color(t.text),
+                    )
+                    .child(
+                        row()
+                            .flex_nowrap()
+                            .justify_end()
+                            .gap(px(8.))
+                            .w(px(if show_bar { 126. } else { 56. }))
+                            .flex_shrink_0()
+                            .when(show_bar, |r| {
+                                r.child(div().w(px(62.)).child(meter(ratio, bar_color, t)))
+                            })
+                            .child(
+                                label(format!("{pct:.1}%"), t)
+                                    .w(px(52.))
+                                    .text_right()
+                                    .text_color(t.text_secondary),
+                            ),
+                    ),
             );
         }
         if e.rows.len() > e.limit {
-            list = list.child(btn("more-children", "显示更多", t, cx, |a, _| {
-                a.explorer.limit += 100
-            }));
+            list = list.child(
+                div()
+                    .w_full()
+                    .py(px(8.))
+                    .px(px(12.))
+                    .flex()
+                    .justify_center()
+                    .child(link_btn(
+                        "more-children",
+                        format!(
+                            "加载更多（已显示 {} / {} 项）",
+                            e.limit.min(e.rows.len()),
+                            e.rows.len()
+                        ),
+                        t,
+                        cx,
+                        |a, _| a.explorer.limit += 100,
+                    )),
+            );
         }
+        let table = group_list(t)
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .shadow(pill_shadow(t))
+            .child(header)
+            .child(list);
+
         let height = e
             .split_height
             .unwrap_or(self.viewport.1 * 0.28)
@@ -157,18 +347,19 @@ impl SpaceCleanerApp {
         column()
             .flex_1()
             .min_h_0()
-            .gap(px(2.))
+            .gap(px(0.))
             .when(e.mode == Mode::Mixed, |el| {
                 el.flex_none().h(px(height)).max_h(relative(0.68)).child(
                     div()
                         .id("mix-divider")
                         .flex_shrink_0()
-                        .h(px(5.))
+                        .h(px(10.))
                         .w_full()
-                        .rounded(px(3.))
-                        .bg(t.border)
-                        .hover(|el| el.bg(t.accent_soft))
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .cursor(CursorStyle::ResizeRow)
+                        .hover(|el| el.bg(t.accent_soft))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |a, ev: &MouseDownEvent, _, cx| {
@@ -179,11 +370,17 @@ impl SpaceCleanerApp {
                                 }
                                 cx.notify();
                             }),
+                        )
+                        .child(
+                            div()
+                                .w(px(36.))
+                                .h(px(3.))
+                                .rounded(px(999.))
+                                .bg(t.border_strong),
                         ),
                 )
             })
-            .child(title)
-            .child(list)
+            .child(table)
             .into_any_element()
     }
 }

@@ -861,8 +861,10 @@ impl SpaceCleanerApp {
             pane = pane
                 .child(render_markdown(&r.answer, t, self.inspector_width - 28.))
                 .child(note(r.meta.clone(), t));
-            if current {
-                pane = pane.child(self.quick_cleanup_actions(r, t, cx));
+            if current
+                && let Some(actions) = self.quick_cleanup_actions(r, t, cx)
+            {
+                pane = pane.child(actions);
             }
             let answer = r.answer.clone();
             pane = pane.child(
@@ -882,17 +884,21 @@ impl SpaceCleanerApp {
                     }),
             );
             if !r.context.is_empty() {
-                pane = pane.child(btn(
-                    "chat-history",
-                    if s.expanded {
-                        "▾ 收起对话"
-                    } else {
-                        "▸ 查看对话"
-                    },
-                    t,
-                    cx,
-                    |a, _| a.assistant.expanded = !a.assistant.expanded,
-                ));
+                pane = pane.child(
+                    ghost(
+                        "chat-history",
+                        if s.expanded {
+                            "▾ 收起对话"
+                        } else {
+                            "▸ 查看对话"
+                        },
+                        t,
+                        cx,
+                        |a, _| a.assistant.expanded = !a.assistant.expanded,
+                    )
+                    .px(px(4.))
+                    .text_color(t.accent),
+                );
                 if s.expanded {
                     for (question, answer) in &r.context {
                         pane = pane
@@ -984,8 +990,13 @@ impl SpaceCleanerApp {
                     }
                 }
             }
-            if current && quick.is_empty() && s.local_review.is_empty() && s.dismissed.is_empty() {
-                pane = pane.child(self.quick_cleanup_actions(r, t, cx));
+            if current
+                && quick.is_empty()
+                && s.local_review.is_empty()
+                && s.dismissed.is_empty()
+                && let Some(actions) = self.quick_cleanup_actions(r, t, cx)
+            {
+                pane = pane.child(actions);
             }
             if current {
                 if self.ai_blocked_redlines > 0 {
@@ -1004,45 +1015,60 @@ impl SpaceCleanerApp {
                 }
             }
             let text = r.answer.clone();
-            pane = pane
-                .child(note(r.meta.clone(), t))
-                .when(!text.is_empty(), |el| {
-                    el.child(ghost(
-                        "copy-report",
-                        "复制分析结果",
-                        t,
-                        cx,
-                        move |a, cx| {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
-                            a.set_notice("已复制分析结果");
-                        },
-                    ))
-                });
+            let local_only = r.local_only;
+            return pane.child(note(r.meta.clone(), t)).when(
+                !text.is_empty() || current,
+                |el| {
+                    el.child(
+                        row()
+                            .gap(px(2.))
+                            .when(!text.is_empty(), |row_el| {
+                                row_el.child(ghost("copy-report", "复制结果", t, cx, move |a, cx| {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                        text.clone(),
+                                    ));
+                                    a.set_notice("已复制分析结果");
+                                }))
+                            })
+                            .when(current, |row_el| {
+                                row_el.child(link_btn(
+                                    "retry",
+                                    if local_only {
+                                        "✦ 补充 AI 解读"
+                                    } else {
+                                        "重新分析"
+                                    },
+                                    t,
+                                    cx,
+                                    move |a, _| {
+                                        if local_only {
+                                            if let Some(target) = &a.analysis_target
+                                                && let Some(id) = target.node
+                                            {
+                                                a.analyze(id, target.single);
+                                            }
+                                        } else {
+                                            a.retry_analysis()
+                                        }
+                                    },
+                                ))
+                            }),
+                    )
+                },
+            );
         }
         let local_only = r.local_only;
         pane.when(current, |el| {
             el.child(link_btn(
-                "retry",
+                "retry-chat",
                 if local_only {
                     "✦ 补充 AI 解读"
-                } else if r.chat {
-                    "重新回答"
                 } else {
-                    "重新分析"
+                    "重新回答"
                 },
                 t,
                 cx,
-                move |a, _| {
-                    if local_only {
-                        if let Some(target) = &a.analysis_target
-                            && let Some(id) = target.node
-                        {
-                            a.analyze(id, target.single);
-                        }
-                    } else {
-                        a.retry_analysis()
-                    }
-                },
+                move |a, _| a.retry_analysis(),
             ))
         })
     }
@@ -1052,25 +1078,21 @@ impl SpaceCleanerApp {
         r: &crate::app::assistant::Report,
         t: AppleTheme,
         cx: &mut Context<Self>,
-    ) -> Div {
-        let Some(tree) = &self.tree else {
-            return column();
-        };
-        let Some(vals) = &self.full_values else {
-            return column();
-        };
+    ) -> Option<Div> {
+        let tree = self.tree.as_ref()?;
+        let vals = self.full_values.as_ref()?;
         let target_id = self
             .analysis_target
             .as_ref()
             .and_then(|tgt| tgt.node)
-            .or_else(|| tree.find_node_by_path(&r.path));
-        let Some(scope_id) = target_id else {
-            return column();
-        };
+            .or_else(|| tree.find_node_by_path(&r.path))?;
+        let scope_id = target_id;
 
         let mut body = column().gap(px(t.spacing + 1.));
+        let mut has_content = false;
         let scoped = self.scoped_candidates(&r.path);
         if !scoped.is_empty() {
+            has_content = true;
             body = body.child(section_title(
                 format!("范围内的快捷清理（{} 项）", scoped.len()),
                 t,
@@ -1078,12 +1100,26 @@ impl SpaceCleanerApp {
             for &idx in scoped.iter().take(4) {
                 body = body.child(self.suggestion_row(idx, t, cx));
             }
-            return body;
+            return has_content.then_some(body);
         }
 
-        // Collect deletable individual files from AI hits, target file, or largest files under scope.
+        // Collect deletable individual files not already displayed in `diagnosis_sources`.
+        let mut already_shown: HashSet<u32> = HashSet::new();
+        if !r.chat
+            && let Some(ev) = &r.evidence
+        {
+            for src in &ev.sources {
+                already_shown.insert(src.node);
+                if let Some(fid) = src.largest {
+                    already_shown.insert(fid);
+                }
+            }
+        }
         let mut files: Vec<u32> = Vec::new();
         let push_file = |files: &mut Vec<u32>, fid: u32| {
+            if already_shown.contains(&fid) {
+                return;
+            }
             let n = &tree.nodes[fid as usize];
             if fid == tree.root || n.is_dir() || n.is_pseudo() || vals.size[fid as usize] == 0 {
                 return;
@@ -1106,14 +1142,7 @@ impl SpaceCleanerApp {
                 push_file(&mut files, fid);
             }
         }
-        if let Some(ev) = &r.evidence {
-            for src in &ev.sources {
-                if let Some(fid) = src.largest {
-                    push_file(&mut files, fid);
-                }
-            }
-        }
-        if files.is_empty() && tree.nodes[scope_id as usize].is_dir() {
+        if files.is_empty() && r.chat && tree.nodes[scope_id as usize].is_dir() {
             for (fid, bytes) in
                 tree.top_largest_files(scope_id, space_core::model::SizeMode::OnDisk, 5)
             {
@@ -1124,6 +1153,7 @@ impl SpaceCleanerApp {
         }
 
         if !files.is_empty() {
+            has_content = true;
             body = body.child(section_title("快捷删除（先核对后移入回收站）", t));
             let mut list = group_list(t);
             for (i, &fid) in files.iter().take(4).enumerate() {
@@ -1188,7 +1218,9 @@ impl SpaceCleanerApp {
             body = body.child(list);
         }
 
-        if tree.nodes[scope_id as usize].is_dir() && check_hard_redline(&r.path).is_none() {
+        if r.chat && tree.nodes[scope_id as usize].is_dir() && check_hard_redline(&r.path).is_none()
+        {
+            has_content = true;
             body = body.child(
                 row()
                     .gap(px(2.))
@@ -1211,6 +1243,6 @@ impl SpaceCleanerApp {
                     })),
             );
         }
-        body
+        has_content.then_some(body)
     }
 }

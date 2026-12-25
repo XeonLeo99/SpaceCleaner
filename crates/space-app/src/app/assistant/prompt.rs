@@ -384,6 +384,15 @@ pub(super) fn prepare(
 }
 
 pub(super) fn remap(answer: &mut AiAnalysisResult, paths: &BTreeMap<String, String>) {
+    // Restore readable local paths in markdown prose strictly client-side after
+    // receiving the response, replacing longest aliases first to avoid prefix collisions.
+    let mut pairs: Vec<(&String, &String)> = paths.iter().collect();
+    pairs.sort_unstable_by(|(a, _), (b, _)| b.len().cmp(&a.len()));
+    for (alias, real) in pairs {
+        if alias != real && answer.summary_markdown.contains(alias.as_str()) {
+            answer.summary_markdown = answer.summary_markdown.replace(alias.as_str(), real);
+        }
+    }
     answer.suggestions.retain_mut(|s| {
         let Some(path) = paths.get(&s.path) else {
             answer.unmatched += 1;

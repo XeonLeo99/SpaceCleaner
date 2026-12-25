@@ -47,6 +47,7 @@ const PROTECTED_NAMES: &[(&str, &str)] = &[
 
 #[derive(Default, Clone, Copy)]
 enum Parent {
+    DriveRoot,
     Windows,
     ProgramData,
     ProgramDataMicrosoft,
@@ -65,6 +66,18 @@ impl Parent {
             return Ok(self);
         }
         let reason = match name {
+            "pagefile.sys" if matches!(self, Self::DriveRoot) => {
+                "Windows 虚拟内存分页文件（请通过系统高级属性调整，禁止删除）"
+            }
+            "hiberfil.sys" if matches!(self, Self::DriveRoot) => {
+                "Windows 休眠系统文件（请通过 powercfg 管理，禁止删除）"
+            }
+            "swapfile.sys" if matches!(self, Self::DriveRoot) => {
+                "Windows UWP 内存交换文件（系统锁定，禁止删除）"
+            }
+            "dumpstack.log.tmp" if matches!(self, Self::DriveRoot) => {
+                "Windows 内核崩溃堆栈系统日志（禁止删除）"
+            }
             "spacecleanerbackups" => "清理备份，请从备份管理操作",
             "program files" => "已安装应用程序主目录",
             "program files (x86)" => "已安装 32 位应用程序主目录",
@@ -110,14 +123,12 @@ impl Parent {
     }
 
     fn at(lower: &str) -> Result<Self, &'static str> {
-        let parts = if lower.as_bytes().get(1) == Some(&b':') {
-            &lower[2..]
+        let (start, parts) = if lower.as_bytes().get(1) == Some(&b':') {
+            (Self::DriveRoot, &lower[2..])
         } else {
-            lower
+            (Self::Other, lower)
         };
-        parts
-            .split(['/', '\\'])
-            .try_fold(Self::Other, Self::descend)
+        parts.split(['/', '\\']).try_fold(start, Self::descend)
     }
 }
 
@@ -1174,5 +1185,9 @@ mod tests {
             knowledge::summarize(&tree, &vals, tree.root)[0].low_risk_bytes,
             60 << 20
         );
+        assert!(check_hard_redline(Path::new(r"C:\pagefile.sys")).is_some());
+        assert!(check_hard_redline(Path::new(r"C:\hiberfil.sys")).is_some());
+        assert!(check_hard_redline(Path::new(r"D:\swapfile.sys")).is_some());
+        assert!(check_hard_redline(Path::new(r"D:\Temp\pagefile.sys")).is_none());
     }
 }

@@ -45,7 +45,7 @@ impl SpaceCleanerApp {
             self.inspector_width = r;
         }
     }
-    fn center_width(&self) -> f32 {
+    pub(super) fn center_width(&self) -> f32 {
         self.viewport.0
             - if self.show_sidebar {
                 self.sidebar_width + 5.

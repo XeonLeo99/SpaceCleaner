@@ -248,7 +248,7 @@ impl SpaceCleanerApp {
                     },
                     t,
                 ))
-                .child(btn("diagnosis-scan", "重新扫描", t, cx, |a, _| {
+                .child(link_btn("diagnosis-scan", "重新扫描", t, cx, |a, _| {
                     a.rescan()
                 }));
         }
@@ -296,26 +296,26 @@ impl SpaceCleanerApp {
         );
         let preview = summary.clone();
         body = body.child(
-            btn(
-                "copy-checks",
-                "复制脱敏筛选统计",
-                t,
-                cx,
-                move |a, cx| {
-                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(summary.clone()));
-                    a.set_notice("已复制统计，不含路径、文件名或对话");
-                },
-            )
-            .tooltip(tooltip(preview, t)),
+            row().child(
+                ghost(
+                    "copy-checks",
+                    "复制脱敏筛选统计",
+                    t,
+                    cx,
+                    move |a, cx| {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(summary.clone()));
+                        a.set_notice("已复制统计，不含路径、文件名或对话");
+                    },
+                )
+                .px(px(6.))
+                .text_color(t.text_tertiary)
+                .tooltip(tooltip(preview, t)),
+            ),
         );
         if proof.restricted > 0 || self.assistant.filtered > 0 {
-            body = body.child(btn(
-                "edit-constraints",
-                "查看保留条件",
-                t,
-                cx,
-                |a, _| a.show_local_plan(),
-            ));
+            body = body.child(link_btn("edit-constraints", "查看保留条件", t, cx, |a, _| {
+                a.show_local_plan()
+            }));
         }
         for source in &proof.sources {
             let id = source.node;
@@ -327,13 +327,15 @@ impl SpaceCleanerApp {
                     row()
                         .flex_nowrap()
                         .child(
-                            btn(
+                            ghost(
                                 format!("source-{id}"),
                                 node.name().to_owned(),
                                 t,
                                 cx,
                                 move |a, _| a.locate_node(id),
                             )
+                            .px(px(2.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(t.accent)
                             .flex_1()
                             .tooltip(tooltip(full.clone(), t)),
@@ -359,9 +361,9 @@ impl SpaceCleanerApp {
             if registered.is_some()
                 || matches!(node.lname(), "program files" | "program files (x86)")
             {
-                item = item.child(btn(
+                item = item.child(link_btn(
                     format!("manage-apps-{id}"),
-                    "打开 Windows 已安装的应用",
+                    "打开 Windows 已安装的应用 →",
                     t,
                     cx,
                     |a, _| a.manage_apps(),
@@ -467,7 +469,7 @@ impl SpaceCleanerApp {
                         t,
                     ));
                 }
-                let mut tools = row().child(btn(
+                let mut tools = row().gap(px(2.)).child(ghost(
                     format!("rank-scope-{id}"),
                     "查看大文件",
                     t,
@@ -476,7 +478,7 @@ impl SpaceCleanerApp {
                 ));
                 if self.dup_scope == Some(id) && self.active_dupes.is_none() {
                     let bytes = self.dup_groups.iter().map(|g| g.wasted_bytes()).sum();
-                    tools = tools.child(btn(
+                    tools = tools.child(link_btn(
                         format!("checked-{id}"),
                         format!(
                             "查重结果 · {} 组 · {}",
@@ -493,16 +495,13 @@ impl SpaceCleanerApp {
                 } else if self.active_dupes.is_none()
                     && (source.same_size > 0 || empty && source.files > 1)
                 {
-                    tools = tools.child(
-                        btn(
-                            format!("dup-scope-{id}"),
-                            "比对重复文件",
-                            t,
-                            cx,
-                            move |a, _| a.inspect_files(id, true),
-                        )
-                        .text_color(t.accent),
-                    );
+                    tools = tools.child(link_btn(
+                        format!("dup-scope-{id}"),
+                        "比对重复文件",
+                        t,
+                        cx,
+                        move |a, _| a.inspect_files(id, true),
+                    ));
                 }
                 item = item.child(tools);
             } else if empty {
