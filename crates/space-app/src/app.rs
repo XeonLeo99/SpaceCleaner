@@ -595,7 +595,7 @@ impl SpaceCleanerApp {
         self.status_notice = Some(msg.into());
     }
 
-    fn set_settings_notice(&mut self, is_err: bool, msg: impl Into<String>) {
+    pub(crate) fn set_settings_notice(&mut self, is_err: bool, msg: impl Into<String>) {
         let s = msg.into();
         self.hovered_node = None;
         self.settings_feedback = Some((is_err, s.clone()));

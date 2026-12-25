@@ -5,7 +5,7 @@ use space_ai::provider::{AiProtocol, Currency};
 use space_ai::store::{Density, PromptConfig, PromptProfile};
 
 impl SpaceCleanerApp {
-    pub(crate) fn render_settings(&self, t: AppleTheme, cx: &mut Context<Self>) -> Div {
+    pub(crate) fn render_settings(&self, t: AppleTheme, cx: &mut Context<Self>) -> Stateful<Div> {
         let mut tabs = seg_track(t).w_full();
         for (tab, title) in [
             (SettingsTab::AiService, "AI 服务"),
