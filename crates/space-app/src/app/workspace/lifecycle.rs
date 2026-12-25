@@ -2,7 +2,7 @@ use super::super::*;
 use super::*;
 
 impl SpaceCleanerApp {
-    pub(super) fn update_timeline(
+    pub(in crate::app) fn update_timeline(
         &mut self,
         tree: std::sync::Weak<Tree>,
         result: Result<Vec<space_ai::timeline::Sample>, String>,
@@ -38,7 +38,7 @@ impl SpaceCleanerApp {
             self.trends.history_error = scan.history_error.clone();
         }
     }
-    pub(super) fn poll_background_tasks(&mut self, cx: &mut Context<Self>) -> bool {
+    pub(in crate::app) fn poll_background_tasks(&mut self, cx: &mut Context<Self>) -> bool {
         let mut changed = self.cleanup_busy;
         if self
             .toast_until

@@ -1,5 +1,4 @@
 use super::super::*;
-use super::*;
 
 impl SpaceCleanerApp {
     pub(crate) fn open_context_menu(&mut self, node_id: u32, pos_x: f32, pos_y: f32) {
@@ -75,7 +74,7 @@ impl SpaceCleanerApp {
         });
     }
 
-    pub(super) fn handle_root_mouse_move(
+    pub(in crate::app) fn handle_root_mouse_move(
         &mut self,
         ev: &MouseMoveEvent,
         _window: &mut Window,
@@ -101,7 +100,7 @@ impl SpaceCleanerApp {
         }
     }
 
-    pub(super) fn handle_root_mouse_up(
+    pub(in crate::app) fn handle_root_mouse_up(
         &mut self,
         _ev: &MouseUpEvent,
         _window: &mut Window,

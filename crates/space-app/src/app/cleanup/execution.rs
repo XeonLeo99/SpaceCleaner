@@ -1,4 +1,3 @@
-use super::super::*;
 use super::*;
 use space_ai::cleaner::file_identity;
 use std::path::Path;
@@ -21,7 +20,7 @@ impl SpaceCleanerApp {
         self.open_confirmation_for_indices(&[idx]);
     }
 
-    fn dismissed_path(&self, path: &Path) -> bool {
+    pub(super) fn dismissed_path(&self, path: &Path) -> bool {
         self.assistant.dismissed.iter().any(|&(i, _)| {
             self.cleanup_items
                 .get(i)
@@ -106,7 +105,7 @@ impl SpaceCleanerApp {
         self.open_confirmation_for_indices(&indices);
     }
 
-    fn open_confirmation_for_indices(&mut self, indices: &[usize]) {
+    pub(super) fn open_confirmation_for_indices(&mut self, indices: &[usize]) {
         if self.scans.restored {
             self.set_notice("这是缓存的扫描结果，请先按 F5 刷新后复核清理项");
             return;
@@ -402,7 +401,11 @@ impl SpaceCleanerApp {
             ));
         });
     }
-    pub(super) fn after_cleanup(&mut self, drives: Vec<DriveInfo>, backups: Vec<BackupManifest>) {
+    pub(in crate::app) fn after_cleanup(
+        &mut self,
+        drives: Vec<DriveInfo>,
+        backups: Vec<BackupManifest>,
+    ) {
         self.recycle.invalidate();
         self.insights.plan = None;
         self.drives = drives;

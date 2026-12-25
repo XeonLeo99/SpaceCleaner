@@ -1,4 +1,3 @@
-use super::super::*;
 use super::*;
 use space_ai::cleaner::file_identity;
 use std::path::Path;
@@ -66,7 +65,7 @@ impl SpaceCleanerApp {
         self.context_menu = None;
         self.active_field = ActiveField::None;
     }
-    pub(super) fn refresh_candidates(&mut self) {
+    pub(in crate::app) fn refresh_candidates(&mut self) {
         let (Some(tree), Some(vals)) = (&self.tree, &self.full_values) else {
             return;
         };
@@ -120,7 +119,11 @@ impl SpaceCleanerApp {
 
     // Local eligibility does not depend on a provider emitting JSON. A model
     // can endorse an existing action, never create one or lower its risk.
-    pub(super) fn merge_local_findings(&mut self, scope: u32, e: &assistant::evidence::Evidence) {
+    pub(in crate::app) fn merge_local_findings(
+        &mut self,
+        scope: u32,
+        e: &assistant::evidence::Evidence,
+    ) {
         let (Some(tree), Some(vals), Some(report)) =
             (&self.tree, &self.full_values, &self.assistant.current)
         else {

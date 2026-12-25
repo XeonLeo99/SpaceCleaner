@@ -40,7 +40,12 @@ impl SpaceCleanerApp {
                         .tooltip(tooltip(r.path.display().to_string(), t)),
                     ),
             )
-            .child(heading(display_title, t).tooltip(tooltip(r.question.clone(), t)));
+            .child(
+                div()
+                    .id("report-heading")
+                    .tooltip(tooltip(r.question.clone(), t))
+                    .child(heading(display_title, t)),
+            );
 
         if !r.selected.is_empty() {
             pane = pane
