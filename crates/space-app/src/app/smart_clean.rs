@@ -1,5 +1,99 @@
 use super::*;
-use std::cmp::Reverse;
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, HashSet},
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SuspectedDuplicateInfo {
+    pub(crate) cluster_id: usize,
+    pub(crate) cluster_total_bytes: u64,
+    pub(crate) count: usize,
+    pub(crate) extra_bytes: u64,
+    pub(crate) is_newest: bool,
+    pub(crate) keep_idx: usize,
+}
+
+fn is_temp_worktree(path: &str) -> bool {
+    let lower = path.replace('/', "\\").to_lowercase();
+    lower.contains("\\.opencode-tmp\\") || lower.contains("\\temp\\") || lower.contains("\\tmp\\")
+}
+
+/// Detect suspected duplicate build/software caches or identical standalone files
+/// within `cleanup_items` so the UI and AI can group copies and keep the newest one.
+pub(crate) fn compute_suspected_duplicates(
+    items: &[SelectableCleanupItem],
+) -> (Vec<Option<SuspectedDuplicateInfo>>, usize, u64) {
+    let mut info = vec![None; items.len()];
+    let mut buckets: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, item) in items.iter().enumerate() {
+        if item.bytes < (1 << 20) || item.software == "系统" {
+            continue;
+        }
+        let key = if !item.software.is_empty() {
+            format!(
+                "sw:{}:{}:{}",
+                item.software.to_lowercase(),
+                item.title.to_lowercase(),
+                format_bytes(item.bytes)
+            )
+        } else {
+            let name = std::path::Path::new(&item.path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&item.title)
+                .to_lowercase();
+            format!("file:{name}:{}", item.bytes)
+        };
+        buckets.entry(key).or_default().push(idx);
+    }
+
+    let mut cluster_count = 0usize;
+    let mut extra_total = 0u64;
+    let mut clusters: Vec<Vec<usize>> = buckets
+        .into_values()
+        .filter(|indices| indices.len() >= 2)
+        .collect();
+    clusters.sort_by_key(|indices| {
+        Reverse(
+            indices
+                .iter()
+                .map(|&i| items[i].bytes)
+                .fold(0u64, u64::saturating_add),
+        )
+    });
+
+    for (cid, indices) in clusters.into_iter().enumerate() {
+        let Some(&keep_idx) = indices.iter().max_by_key(|&&i| {
+            (
+                !is_temp_worktree(&items[i].path),
+                items[i].modified,
+                Reverse(i),
+            )
+        }) else {
+            continue;
+        };
+        let total_bytes: u64 = indices
+            .iter()
+            .map(|&i| items[i].bytes)
+            .fold(0u64, u64::saturating_add);
+        let extra_bytes = total_bytes.saturating_sub(items[keep_idx].bytes);
+        cluster_count += 1;
+        extra_total = extra_total.saturating_add(extra_bytes);
+        let count = indices.len();
+        for idx in indices {
+            info[idx] = Some(SuspectedDuplicateInfo {
+                cluster_id: cid,
+                cluster_total_bytes: total_bytes,
+                count,
+                extra_bytes,
+                is_newest: idx == keep_idx,
+                keep_idx,
+            });
+        }
+    }
+    (info, cluster_count, extra_total)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) enum CleanGroup {
@@ -370,6 +464,89 @@ impl SpaceCleanerApp {
             self.set_notice("AI 推荐项目当前受保留条件或重叠限制跳过");
         }
     }
+
+    pub(crate) fn group_duplicate_stats(
+        &self,
+        dup_map: &[Option<SuspectedDuplicateInfo>],
+        group: CleanGroup,
+    ) -> (usize, u64) {
+        let mut seen = HashSet::new();
+        let mut extra = 0u64;
+        for (item, dup) in self.cleanup_items.iter().zip(dup_map.iter()) {
+            let Some(d) = dup else {
+                continue;
+            };
+            if CleanGroup::of(item) != group {
+                continue;
+            }
+            if !d.is_newest {
+                extra = extra.saturating_add(item.bytes);
+            }
+            seen.insert(d.cluster_id);
+        }
+        (seen.len(), extra)
+    }
+
+    pub(crate) fn select_duplicate_extras(&mut self, group: Option<CleanGroup>) {
+        if self.cleanup_busy || self.active_scan.is_some() || self.stale_tree {
+            return;
+        }
+        let (dup_map, clusters, _) = compute_suspected_duplicates(&self.cleanup_items);
+        if clusters == 0 {
+            self.set_notice("当前未发现疑似重复缓存或文件副本");
+            return;
+        }
+        let mut indices: Vec<(usize, u64)> = self
+            .cleanup_items
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, item)| {
+                let d = dup_map.get(idx).and_then(|v| v.as_ref())?;
+                if d.is_newest || item.selected {
+                    return None;
+                }
+                if let Some(target_group) = group
+                    && CleanGroup::of(item) != target_group
+                {
+                    return None;
+                }
+                Some((idx, item.bytes))
+            })
+            .collect();
+        if indices.is_empty() {
+            self.set_notice("疑似重复的旧副本已全部勾选（已保留每组最新一份）");
+            return;
+        }
+        indices.sort_by_key(|&(_, bytes)| Reverse(bytes));
+        let mut added = 0usize;
+        let mut bytes_added = 0u64;
+        let mut skipped = 0usize;
+        for (idx, bytes) in indices {
+            let g = CleanGroup::of(&self.cleanup_items[idx]);
+            if self.set_pending_item(idx, true).is_ok() {
+                added += 1;
+                bytes_added = bytes_added.saturating_add(bytes);
+                self.open_clean_groups.insert(g);
+            } else {
+                skipped += 1;
+            }
+        }
+        self.undo_pending = None;
+        if added > 0 {
+            let extra = if skipped > 0 {
+                format!("，跳过 {skipped} 项受限项")
+            } else {
+                String::new()
+            };
+            self.set_notice(format!(
+                "已勾选 {added} 个疑似重复旧副本 · 约 {}{}（已自动保留每组最新一份）",
+                format_bytes(bytes_added),
+                extra
+            ));
+        } else {
+            self.set_notice("疑似重复旧副本受当前保留或安全策略限制，请逐项核对");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -442,5 +619,47 @@ mod tests {
             )),
             CleanGroup::LargeFiles
         );
+    }
+
+    #[test]
+    fn suspected_duplicates_cluster_same_caches_and_keep_newest_non_tmp() {
+        let mib = 1024 * 1024;
+        let mut a = item(
+            "Cargo",
+            r"D:\myapp\space\target\debug\build\gpui\7336\out",
+            "gpui · Cargo 依赖编译缓存",
+            RiskTier::Tier2Confirm,
+            CleanupActionKind::PurgeBuildCache,
+        );
+        a.bytes = 96 * mib;
+        a.modified = 100;
+
+        let mut b = item(
+            "Cargo",
+            r"D:\myapp\space\target\debug\build\gpui\f3c4\out",
+            "gpui · Cargo 依赖编译缓存",
+            RiskTier::Tier2Confirm,
+            CleanupActionKind::PurgeBuildCache,
+        );
+        b.bytes = 96 * mib;
+        b.modified = 200;
+
+        let mut tmp = item(
+            "Cargo",
+            r"D:\myapp\space\.opencode-tmp\target\debug\build\gpui\85fc\out",
+            "gpui · Cargo 依赖编译缓存",
+            RiskTier::Tier2Confirm,
+            CleanupActionKind::PurgeBuildCache,
+        );
+        tmp.bytes = 96 * mib;
+        tmp.modified = 999;
+
+        let (map, clusters, extra) = compute_suspected_duplicates(&[a, b, tmp]);
+        assert_eq!(clusters, 1);
+        assert_eq!(extra, 192 * mib);
+        assert!(!map[0].as_ref().unwrap().is_newest);
+        assert!(map[1].as_ref().unwrap().is_newest);
+        assert!(!map[2].as_ref().unwrap().is_newest);
+        assert_eq!(map[0].as_ref().unwrap().keep_idx, 1);
     }
 }

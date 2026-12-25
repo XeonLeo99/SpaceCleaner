@@ -1,10 +1,11 @@
 use super::*;
-use crate::app::smart_clean::CleanGroup;
+use crate::app::smart_clean::{CleanGroup, SuspectedDuplicateInfo, compute_suspected_duplicates};
 
 impl SpaceCleanerApp {
     fn cleanup_item_row(
         &self,
         idx: usize,
+        dup_info: Option<&SuspectedDuplicateInfo>,
         pending: bool,
         locked: bool,
         t: AppleTheme,
@@ -21,6 +22,8 @@ impl SpaceCleanerApp {
         };
         let ai_hint = self.ai_recommendation(item);
         let suggest_junction = ai_hint.is_some_and(|(msg, _)| msg.contains("软链接"));
+        let modified_hint = (item.modified > 0)
+            .then(|| format!("修改于 {}", crate::views::inspector::age(item.modified)));
         let mut item_row = column()
             .id(SharedString::from(format!("clean-row-{idx}")))
             .relative()
@@ -56,6 +59,30 @@ impl SpaceCleanerApp {
                             .min_w_0()
                             .gap(px(6.))
                             .child(badge(item.tier, t))
+                            .when_some(dup_info, |r, dup| {
+                                let (bg, fg, tag) = if dup.is_newest {
+                                    (
+                                        t.accent_soft,
+                                        t.accent,
+                                        format!("📌 最新 · 共 {} 份", dup.count),
+                                    )
+                                } else {
+                                    (
+                                        t.warning_soft,
+                                        t.warning,
+                                        format!("♻ 疑似重复（{} 份之一）", dup.count),
+                                    )
+                                };
+                                r.child(
+                                    label(tag, t)
+                                        .flex_shrink_0()
+                                        .px(px(6.))
+                                        .py(px(1.5))
+                                        .rounded(px(5.))
+                                        .bg(bg)
+                                        .text_color(fg),
+                                )
+                            })
                             .when_some(ai_hint, |r, (tag, positive)| {
                                 r.child(
                                     label(tag, t)
@@ -86,7 +113,28 @@ impl SpaceCleanerApp {
                     .id(SharedString::from(format!("full-path-{idx}")))
                     .tooltip(tooltip(item.path.clone(), t)),
             )
-            .child(note(item.side_effect.clone(), t))
+            .child(note(
+                match (dup_info, modified_hint.as_deref()) {
+                    (Some(dup), age) if dup.is_newest => format!(
+                        "{}{}同组共 {} 份 · 当前最新（其余可省 {}）",
+                        age.unwrap_or(""),
+                        if age.is_some() { " · " } else { "" },
+                        dup.count,
+                        format_bytes(dup.extra_bytes)
+                    ),
+                    (Some(dup), age) => format!(
+                        "{}{}同组共 {} 份（保留最新可省 {}）· {}",
+                        age.unwrap_or(""),
+                        if age.is_some() { " · " } else { "" },
+                        dup.count,
+                        format_bytes(dup.extra_bytes),
+                        item.side_effect
+                    ),
+                    (None, Some(age)) => format!("{age} · {}", item.side_effect),
+                    (None, None) => item.side_effect.clone(),
+                },
+                t,
+            ))
             .child(
                 note(
                     format!("{} · {}", item.source, action_label(item.action)),
@@ -170,6 +218,8 @@ impl SpaceCleanerApp {
         t: AppleTheme,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let (dup_map, dup_clusters, dup_extra_bytes) =
+            compute_suspected_duplicates(&self.cleanup_items);
         if self.scans.restored && pending && count > 0 {
             pane = pane.child(
                 row()
@@ -272,11 +322,24 @@ impl SpaceCleanerApp {
                     |a, _| a.restore_finding(),
                 ));
             }
-            let summary = if self.ai_only {
+            let summary = if self.dup_only {
+                format!(
+                    "♻ 疑似重复缓存与文件副本 · {} 组 · 保留最新可省 {}",
+                    dup_clusters,
+                    format_bytes(dup_extra_bytes)
+                )
+            } else if self.ai_only {
                 format!(
                     "✦ AI 推荐与复核筛选 · 快捷安全 {} 项 · 人工复核 {} 项",
                     self.ai_matches.len(),
                     self.assistant.local_review.len()
+                )
+            } else if dup_clusters > 0 {
+                format!(
+                    "候选 {} 项 · 含 {dup_clusters} 组疑似重复（可省 {}）· 受保护 {} 处",
+                    self.cleanup_items.len(),
+                    format_bytes(dup_extra_bytes),
+                    self.protected_count
                 )
             } else {
                 format!(
@@ -415,6 +478,53 @@ impl SpaceCleanerApp {
                     }
                     hero = hero.child(ai_bar);
                 }
+                if dup_clusters > 0 && !locked {
+                    let dup_bar = row()
+                        .justify_between()
+                        .p(px(8.))
+                        .rounded(px(8.))
+                        .bg(t.warning_soft)
+                        .child(
+                            note(
+                                format!(
+                                    "♻ 自动识别 {dup_clusters} 组疑似重复缓存/副本 · 保留每组最新可省 {}",
+                                    format_bytes(dup_extra_bytes)
+                                ),
+                                t,
+                            )
+                            .text_color(t.warning),
+                        )
+                        .child(
+                            row()
+                                .gap(px(4.))
+                                .child(
+                                    btn(
+                                        "pick-dup-extras",
+                                        "一键勾选旧重复副本",
+                                        t,
+                                        cx,
+                                        |a, _| a.select_duplicate_extras(None),
+                                    )
+                                    .text_color(t.warning),
+                                )
+                                .child(ghost(
+                                    "filter-dup-banner",
+                                    if self.dup_only {
+                                        "返回全部分类"
+                                    } else {
+                                        "只看重复项 →"
+                                    },
+                                    t,
+                                    cx,
+                                    |a, _| {
+                                        a.dup_only = !a.dup_only;
+                                        a.ai_only = false;
+                                        a.low_only = false;
+                                    },
+                                )),
+                        );
+                    hero = hero.child(dup_bar);
+                }
                 if !locked {
                     let mut actions = row().gap(px(6.));
                     if count > 0 && !self.scans.restored {
@@ -472,18 +582,48 @@ impl SpaceCleanerApp {
             let toolbar = row().justify_between().child(note(summary, t)).child(
                 row()
                     .gap(px(4.))
-                    .when(!self.ai_only && !self.cleanup_items.is_empty(), |r| {
-                        r.child(ghost(
-                            "toggle-all-groups",
-                            if all_open {
-                                "▾ 全部收起"
-                            } else {
-                                "▸ 展开全部明细"
-                            },
-                            t,
-                            cx,
-                            move |a, _| a.set_all_clean_groups_open(!all_open),
-                        ))
+                    .when(
+                        !self.ai_only && !self.dup_only && !self.cleanup_items.is_empty(),
+                        |r| {
+                            r.child(ghost(
+                                "toggle-all-groups",
+                                if all_open {
+                                    "▾ 全部收起"
+                                } else {
+                                    "▸ 展开全部明细"
+                                },
+                                t,
+                                cx,
+                                move |a, _| a.set_all_clean_groups_open(!all_open),
+                            ))
+                        },
+                    )
+                    .when(dup_clusters > 0, |r| {
+                        r.child(
+                            ghost(
+                                "dup-only-filter",
+                                if self.dup_only {
+                                    "✓ 只看疑似重复"
+                                } else {
+                                    "只看疑似重复"
+                                },
+                                t,
+                                cx,
+                                |a, _| {
+                                    a.dup_only = !a.dup_only;
+                                    a.ai_only = false;
+                                    a.low_only = false;
+                                    a.set_notice(if a.dup_only {
+                                        "已筛选：只显示疑似重复的多份缓存与副本"
+                                    } else {
+                                        "已显示全部分类"
+                                    });
+                                },
+                            )
+                            .when(self.dup_only, |el| {
+                                el.bg(t.warning_soft).text_color(t.warning)
+                            }),
+                        )
                     })
                     .when(
                         self.assistant.current.is_some() && !self.cleanup_items.is_empty(),
@@ -500,6 +640,7 @@ impl SpaceCleanerApp {
                                     cx,
                                     |a, _| {
                                         a.ai_only = !a.ai_only;
+                                        a.dup_only = false;
                                         a.set_notice(if a.ai_only {
                                             "已筛选：仅显示 AI 核验与推荐项"
                                         } else {
@@ -524,6 +665,7 @@ impl SpaceCleanerApp {
                             |a, _| {
                                 a.low_only = !a.low_only;
                                 a.ai_only = false;
+                                a.dup_only = false;
                                 a.set_notice(if a.low_only {
                                     "已筛选：只显示低风险安全清理项"
                                 } else {
@@ -598,12 +740,12 @@ impl SpaceCleanerApp {
                 },
                 t,
             ));
-        } else if !pending && !self.ai_only {
+        } else if !pending && !self.ai_only && !self.dup_only {
             let dark = t.mode == ThemeMode::Dark;
             let hdr_hover = t.text.opacity(if dark { 0.06 } else { 0.035 });
             let hdr_press = t.text.opacity(if dark { 0.11 } else { 0.07 });
             for (g_idx, group) in CleanGroup::ALL.into_iter().enumerate() {
-                let items: Vec<(usize, &crate::app::SelectableCleanupItem)> = self
+                let mut items: Vec<(usize, &crate::app::SelectableCleanupItem)> = self
                     .cleanup_items
                     .iter()
                     .enumerate()
@@ -615,6 +757,30 @@ impl SpaceCleanerApp {
                 if items.is_empty() {
                     continue;
                 }
+                items.sort_by_key(|&(idx, item)| {
+                    if let Some(d) = dup_map.get(idx).and_then(|v| v.as_ref()) {
+                        (
+                            0u8,
+                            std::cmp::Reverse(d.cluster_total_bytes),
+                            d.cluster_id,
+                            !d.is_newest,
+                            std::cmp::Reverse(item.bytes),
+                        )
+                    } else {
+                        (
+                            1u8,
+                            std::cmp::Reverse(item.bytes),
+                            0usize,
+                            false,
+                            std::cmp::Reverse(item.bytes),
+                        )
+                    }
+                });
+                let (g_dup_clusters, g_dup_extra) = if self.low_only {
+                    (0, 0)
+                } else {
+                    self.group_duplicate_stats(&dup_map, group)
+                };
                 let (g_count, g_bytes, sel_count, sel_bytes) = if self.low_only {
                     let c = items.len();
                     let b: u64 = items.iter().map(|(_, i)| i.bytes).sum();
@@ -702,12 +868,40 @@ impl SpaceCleanerApp {
                                             .bg(t.accent_soft)
                                             .text_color(t.accent),
                                         )
+                                    })
+                                    .when(g_dup_clusters > 0, |r| {
+                                        r.child(
+                                            label(
+                                                format!(
+                                                    "♻ {g_dup_clusters} 组疑似重复 · 可省 {}",
+                                                    format_bytes(g_dup_extra)
+                                                ),
+                                                t,
+                                            )
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .rounded(px(5.))
+                                            .bg(t.warning_soft)
+                                            .text_color(t.warning),
+                                        )
                                     }),
                             )
                             .child(note(group.subtitle(), t)),
                     )
                     .when(!locked, |r| {
-                        r.child(
+                        r.when(g_dup_clusters > 0, |r| {
+                            r.child(
+                                btn(
+                                    format!("dedup-group-{g_idx}"),
+                                    "去重勾选",
+                                    t,
+                                    cx,
+                                    move |a, _| a.select_duplicate_extras(Some(group)),
+                                )
+                                .text_color(t.warning),
+                            )
+                        })
+                        .child(
                             btn(
                                 format!("toggle-group-{g_idx}"),
                                 if all_picked {
@@ -728,13 +922,61 @@ impl SpaceCleanerApp {
                 if is_open {
                     for (idx, _) in items {
                         group_card = group_card.child(
-                            self.cleanup_item_row(idx, pending, locked, t, cx)
-                                .border_t_1()
-                                .border_color(t.border),
+                            self.cleanup_item_row(
+                                idx,
+                                dup_map.get(idx).and_then(|v| v.as_ref()),
+                                pending,
+                                locked,
+                                t,
+                                cx,
+                            )
+                            .border_t_1()
+                            .border_color(t.border),
                         );
                     }
                 }
                 pane = pane.child(group_card);
+            }
+        } else if !pending && self.dup_only {
+            let mut rows: Vec<_> = self
+                .cleanup_items
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, item)| {
+                    dup_map
+                        .get(idx)
+                        .and_then(|d| d.as_ref())
+                        .map(|d| (idx, item, d))
+                })
+                .collect();
+            rows.sort_by_key(|&(_, item, d)| {
+                (
+                    std::cmp::Reverse(d.cluster_total_bytes),
+                    d.cluster_id,
+                    !d.is_newest,
+                    std::cmp::Reverse(item.bytes),
+                )
+            });
+            if rows.is_empty() {
+                pane = pane.child(note("当前未发现疑似重复的缓存或文件副本", t));
+            } else {
+                let mut cluster_list = group_list(t);
+                let mut last_cid = None;
+                for (row_i, (idx, _, d)) in rows.into_iter().enumerate() {
+                    if last_cid.is_some_and(|prev| prev != d.cluster_id) {
+                        pane = pane.child(cluster_list);
+                        cluster_list = group_list(t);
+                    }
+                    let first_in_cluster = last_cid != Some(d.cluster_id);
+                    last_cid = Some(d.cluster_id);
+                    cluster_list = cluster_list.child(
+                        self.cleanup_item_row(idx, Some(d), pending, locked, t, cx)
+                            .when(!first_in_cluster && row_i > 0, |el| {
+                                el.border_t_1().border_color(t.border)
+                            }),
+                    );
+                }
+                pane = pane.child(cluster_list);
             }
         } else {
             for tier in [
@@ -775,8 +1017,15 @@ impl SpaceCleanerApp {
                 let mut tier_list = group_list(t);
                 for (row_i, (idx, _)) in rows.into_iter().enumerate() {
                     tier_list = tier_list.child(
-                        self.cleanup_item_row(idx, pending, locked, t, cx)
-                            .when(row_i > 0, |el| el.border_t_1().border_color(t.border)),
+                        self.cleanup_item_row(
+                            idx,
+                            dup_map.get(idx).and_then(|v| v.as_ref()),
+                            pending,
+                            locked,
+                            t,
+                            cx,
+                        )
+                        .when(row_i > 0, |el| el.border_t_1().border_color(t.border)),
                     );
                 }
                 pane = pane.child(tier_list);

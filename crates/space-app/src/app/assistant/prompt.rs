@@ -82,9 +82,14 @@ pub(super) fn prepare(
     selection: &[u32],
     local_items: &[SelectableCleanupItem],
 ) -> Prompt {
-    let mut blocked = prefs.protected.clone();
+    let blocked = {
+        let mut b = prefs.protected.clone();
+        b.extend(prefs.ignored.clone());
+        b
+    };
     let focus = Focus::from(report);
-    blocked.extend(prefs.ignored.clone());
+    let (dup_map, dup_clusters, dup_extra_bytes) =
+        crate::app::smart_clean::compute_suspected_duplicates(local_items);
     let tokens = if selection.is_empty() && report.goal == 0 {
         focus::query_tokens(&report.question)
     } else {
@@ -125,6 +130,20 @@ pub(super) fn prepare(
             .and_then(|e| e.candidates.iter().find(|c| Path::new(&c.path) == path))
             .or_else(|| local_items.iter().find(|c| Path::new(&c.path) == path));
         if let Some(c) = candidate {
+            if let Some(idx) = local_items.iter().position(|i| i.path == c.path)
+                && let Some(dup) = dup_map.get(idx).and_then(|d| d.as_ref())
+            {
+                row["疑似重复"] = json!(format!(
+                    "同组 {} 份 · {}（保留最新可省 {}）",
+                    dup.count,
+                    if dup.is_newest {
+                        "当前为最新副本，建议保留"
+                    } else {
+                        "疑似旧/重复副本，可优先清理"
+                    },
+                    space_core::model::format_bytes(dup.extra_bytes)
+                ));
+            }
             let manual = c.manual_file()
                 || tree.nodes[c.node as usize].is_dir()
                     && matches!(kind, "目标" | "选中")
@@ -416,6 +435,12 @@ pub(super) fn prepare(
         }
     }
     let mut data = json!({"项目":rows});
+    if dup_clusters > 0 && selection.is_empty() && !report.chat {
+        data["疑似重复缓存汇总"] = json!({
+            "组数": dup_clusters,
+            "保留最新可省B": dup_extra_bytes,
+        });
+    }
     if !tokens.is_empty() && keyword_hits == 0 && report.policy.is_none() {
         data["本机关键词检索"] = json!(format!(
             "在当前扫描范围内未发现名称匹配 {} 的目录或缓存项",
