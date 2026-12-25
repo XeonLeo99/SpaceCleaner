@@ -250,7 +250,7 @@ mod tests {
 
     #[test]
     fn archives_and_common_types_keep_arke_style_distinction() {
-        let t = AppleTheme::from_mode(ThemeMode::Light, space_ai::store::Density::Standard);
+        let t = AppleTheme::from_mode(ThemeMode::Light);
         let zip = classify_file_badge("bundle.zip", t);
         let rar = classify_file_badge("bundle.rar", t);
         let seven = classify_file_badge("bundle.7z", t);
